@@ -109,7 +109,7 @@ pub(crate) async fn serve_stream(
     let mut send = match ready.await {
         Ok(Ok(send)) => send,
         Ok(Err(why)) => return answer(&mut respond, UNAVAILABLE, why, access),
-        Err(_) => return crate::access_log::emit_grpc(access, 0, None, None),
+        Err(_) => return crate::access_log::emit_grpc(access, 0, None, Some(backend.socket_addr)),
     };
     let ended = body.is_end_stream();
     let (response, to_backend) = match send.send_request(request, ended) {
@@ -144,6 +144,8 @@ pub(crate) async fn serve_stream(
             let in_head = ended.then(|| status_of(&head.headers)).flatten();
             let sent = head.status.as_u16();
             let to_client = respond.send_response(http::Response::from_parts(head, ()), ended)?;
+            // See REQUEST_DURATION: a streaming call's head, not its end.
+            crate::metrics::REQUEST_DURATION.observe(started.elapsed());
             (status, grpc_status) = (sent, in_head);
             if !ended {
                 grpc_status = pump(body, to_client).await?;
@@ -173,7 +175,6 @@ pub(crate) async fn serve_stream(
             .unwrap_or(h2::Reason::INTERNAL_ERROR);
         respond.send_reset(reason);
     }
-    crate::metrics::REQUEST_DURATION.observe(started.elapsed());
     crate::access_log::emit_grpc(access, status, grpc_status, Some(backend.socket_addr));
 }
 
@@ -217,8 +218,11 @@ fn answer(
         .header("grpc-message", message)
         .body(())
         .expect("a static head");
-    let _ = respond.send_response(response, true);
-    crate::access_log::emit_grpc(access, 200, Some(code.into()), None);
+    // A client gone already heard nothing.
+    match respond.send_response(response, true) {
+        Ok(_) => crate::access_log::emit_grpc(access, 200, Some(code.into()), None),
+        Err(_) => crate::access_log::emit_grpc(access, 0, None, None),
+    }
 }
 
 /// The request as the backend gets it: the client's, with the rule's and

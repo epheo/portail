@@ -139,14 +139,23 @@ response, in a data plane or standalone:
 
 `host` is the request's Host header; `backend` is `null` for responses the
 proxy answered itself (redirects, direct errors); `duration_us` runs from
-headers-complete to the response leaving the proxy. A gRPC call's line also
-carries `grpc_status`, the code it ended with, and is written however the
-call ends: one reset before its answer has `status` 0 and no `grpc_status`. Method, path, and host
+headers-complete to the response leaving the proxy. Method, path, and host
 are attacker-controlled and JSON-escaped. The log never slows the data
 path: lines go to a dedicated writer through a bounded queue, and a sink
 slower than the request rate sheds lines, counted in
 `portail_access_log_dropped_total`. Requests aborted mid-response (client
 gone, backend died with headers already sent) produce no line.
+
+A gRPC call's line is written however the call ends, as a cancelled call
+is gRPC's routine end:
+- `host` is its `:authority`;
+- `grpc_status` is the code it ended with: its backend's, or the proxy's
+  own when it answered itself (`backend` `null`);
+- one ended before its answer's head has `status` 0 and no `grpc_status`;
+- one cut after its head has the head's `status` and no `grpc_status`.
+
+`portail_request_duration_seconds` observes a proxied gRPC call as its
+answer's head leaves: a streaming call may last hours.
 
 ## Request Paths
 
