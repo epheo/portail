@@ -504,8 +504,14 @@ pub(super) fn validate_gateway(
         }
     }
 
-    if cond.ok && !listener_statuses.is_empty() && listener_statuses.values().all(|ls| !ls.accepted)
-    {
+    // The Gateway's own listeners: a ListenerSet's speak in its own status.
+    let own = |name: &str| crate::kubernetes::listener_sets::owner(name).is_none();
+    let mut own_statuses = listener_statuses
+        .iter()
+        .filter(|(name, _)| own(name))
+        .peekable();
+    let has_own = own_statuses.peek().is_some();
+    if cond.ok && has_own && own_statuses.all(|(_, ls)| !ls.accepted) {
         cond = status::GatewayCondition {
             ok: false,
             reason: "ListenersNotValid".to_string(),
@@ -518,6 +524,7 @@ pub(super) fn validate_gateway(
             .spec
             .listeners
             .iter()
+            .filter(|l| own(&l.name))
             .filter_map(|l| {
                 let ls = listener_statuses.get(&l.name).filter(|ls| !ls.accepted)?;
                 Some(format!("{} ({})", l.name, ls.accepted_reason))

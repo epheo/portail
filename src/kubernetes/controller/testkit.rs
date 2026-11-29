@@ -168,6 +168,10 @@ fn object_at(path: &str) -> Value {
         ),
         "httproutes" => ("HTTPRoute", json!({})),
         "grpcroutes" => ("GRPCRoute", json!({})),
+        "listenersets" => (
+            "ListenerSet",
+            json!({"parentRef": {"name": "gw"}, "listeners": []}),
+        ),
         "tcproutes" => ("TCPRoute", json!({"rules": []})),
         "tlsroutes" => ("TLSRoute", json!({"hostnames": [], "rules": []})),
         "udproutes" => ("UDPRoute", json!({"rules": []})),

@@ -17,6 +17,7 @@ mod gatewayclass;
 mod hub;
 mod issuer;
 mod leader;
+mod listener_set_status;
 mod params;
 mod programmed;
 mod provision;

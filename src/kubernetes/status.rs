@@ -295,6 +295,11 @@ fn gateway_status_current(observed: &Value, desired: &Value) -> bool {
     if !conditions_current(observed, desired) {
         return false;
     }
+    if desired.get("attachedListenerSets") != observed.get("attachedListenerSets")
+        && desired.get("attachedListenerSets").is_some()
+    {
+        return false;
+    }
     let empty = json!([]);
     match desired.get("addresses") {
         Some(addresses) => observed.get("addresses").unwrap_or(&empty) == addresses,
@@ -424,6 +429,33 @@ pub(crate) async fn write_gateway_status(
     apply_status(
         Api::<Gateway>::namespaced(client.clone(), &ns),
         gateway,
+        desired,
+    )
+    .await
+    .map_or(Write::Failed, |_| Write::Patched)
+}
+
+/// Bring a ListenerSet's status to `desired`, from the set's Gateway's
+/// pass: compared, stamped and applied as a Gateway's is, both having
+/// `conditions` and `listeners`.
+pub(crate) async fn write_listener_set_status(
+    client: &Client,
+    set: &gateway_api::listenersets::ListenerSet,
+    mut desired: Value,
+) -> Write {
+    let observed = set
+        .status
+        .as_ref()
+        .and_then(|s| serde_json::to_value(s).ok())
+        .unwrap_or_else(|| json!({}));
+    if gateway_status_current(&observed, &desired) {
+        return Write::Current;
+    }
+    stamp_status(&mut desired, &observed, &now());
+    let ns = set.namespace().unwrap_or_else(|| "default".to_string());
+    apply_status(
+        Api::<gateway_api::listenersets::ListenerSet>::namespaced(client.clone(), &ns),
+        set,
         desired,
     )
     .await

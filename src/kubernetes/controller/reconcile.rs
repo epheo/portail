@@ -392,6 +392,10 @@ pub(super) struct Pass {
     /// Which IPAddress values the Gateway's Service carries, and why not
     /// the others.
     addresses: Assignment,
+    /// The Gateway as served: its own listeners, then its admitted sets'.
+    served: Gateway,
+    /// The ListenerSets naming it, admitted or not: each gets its status.
+    sets: Vec<crate::kubernetes::listener_sets::Attached>,
 }
 
 /// The first half of a pass: translate, provision, publish.
@@ -648,6 +652,8 @@ pub(super) async fn publish(gateway: &Gateway, ctx: &ControllerCtx) -> Step {
         published,
         pending_until,
         addresses,
+        served,
+        sets,
     }))
 }
 
@@ -666,6 +672,8 @@ pub(super) async fn finish(
         published,
         pending_until,
         addresses,
+        served,
+        sets,
     } = pass;
     let (statuses, error): (Statuses, Option<String>) = match plan {
         Ok(plan) => (plan.statuses, None),
@@ -680,8 +688,8 @@ pub(super) async fn finish(
     // Status is compared with what the store holds, object by object, so a
     // spec bump, a recreated Gateway or a wiped status is written again, and
     // the echo of our own write is not.
-    let listener_route_counts = count_attached_routes(&gateway.spec.listeners, &statuses.routes);
-    let gateway_status = programmed::gateway_status(
+    let listener_route_counts = count_attached_routes(&served.spec.listeners, &statuses.routes);
+    let mut gateway_status = programmed::gateway_status(
         ctx,
         gateway,
         &key,
@@ -692,8 +700,56 @@ pub(super) async fn finish(
         addresses.not_usable().as_deref(),
     );
     let is_programmed = gateway_status.programmed;
+    // The sets' listener entries are the merged Gateway's, computed as the
+    // Gateway's own are; each set takes its own.
+    let set_statuses: Vec<(&gateway_api::listenersets::ListenerSet, serde_json::Value)> =
+        if sets.is_empty() {
+            Vec::new()
+        } else {
+            let merged = programmed::gateway_status(
+                ctx,
+                &served,
+                &key,
+                &statuses,
+                &listener_route_counts,
+                provisioned.problem.as_deref(),
+                unpublished.as_ref(),
+                addresses.not_usable().as_deref(),
+            );
+            let entries = merged.desired["listeners"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            sets.iter()
+                .map(|a| {
+                    let desired = super::listener_set_status::desired(
+                        &a.set,
+                        a.admitted,
+                        statuses.accepted.ok,
+                        is_programmed,
+                        &entries,
+                    );
+                    (&*a.set, desired)
+                })
+                .collect()
+        };
+    let attached_sets = set_statuses
+        .iter()
+        .filter(|(_, desired)| super::listener_set_status::attached(desired))
+        .count();
+    if attached_sets > 0
+        || gateway
+            .status
+            .as_ref()
+            .is_some_and(|s| s.attached_listener_sets.is_some())
+    {
+        gateway_status.desired["attachedListenerSets"] = serde_json::json!(attached_sets);
+    }
     let mut writes = Writes::default();
     writes.record(status::write_gateway_status(&ctx.client, gateway, gateway_status.desired).await);
+    for (set, desired) in set_statuses {
+        writes.record(status::write_listener_set_status(&ctx.client, set, desired).await);
+    }
     // Route entries name the Gateway, not its uid: none from a pass of a
     // Gateway deleted or recreated since.
     let current = ctx
@@ -1380,6 +1436,19 @@ mod tests {
             .map(|l| l["name"].clone())
             .collect();
         assert_eq!(listed, ["http"], "a set's listener is the set's to report");
+        assert_eq!(patch["status"]["attachedListenerSets"], 1);
+        let set = p
+            .api
+            .status_patch("listenersets", "web")
+            .expect("the set's status");
+        let conditions: HashMap<String, serde_json::Value> = set["status"]["conditions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["type"].as_str().unwrap().to_string(), c.clone()))
+            .collect();
+        assert_eq!(conditions["Accepted"]["status"], "True", "{set}");
+        assert_eq!(set["status"]["listeners"][0]["name"], "extra", "{set}");
     }
 
     /// A route naming a ListenerSet attaches to the set's listeners alone,
@@ -3222,6 +3291,8 @@ mod tests {
             published: false,
             pending_until: None,
             addresses: Assignment::default(),
+            served: gw.clone(),
+            sets: Vec::new(),
         };
         finish(&gw, &p.ctx, pass).await.unwrap();
         assert!(p.api.status_patch("httproutes", "r").is_none());
