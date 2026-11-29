@@ -105,6 +105,15 @@ fn config(base: u16, grpc: SocketAddr, http: SocketAddr) -> String {
 }
 
 fn spawn(base: u16, grpc: SocketAddr, http: SocketAddr) -> Option<PortailProcess> {
+    spawn_args(base, grpc, http, &[])
+}
+
+fn spawn_args(
+    base: u16,
+    grpc: SocketAddr,
+    http: SocketAddr,
+    args: &[&str],
+) -> Option<PortailProcess> {
     let (cert, key) = generate_test_cert(HOST)?;
     let (www_cert, www_key) = generate_test_cert(WWW)?;
     let proxy = PortailProcess::spawn_with_certs(
@@ -114,7 +123,7 @@ fn spawn(base: u16, grpc: SocketAddr, http: SocketAddr) -> Option<PortailProcess
             ("www", WWW, &www_cert, &www_key),
         ],
         base,
-        &[],
+        args,
     );
     for port in base + 1..base + 4 {
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
@@ -142,13 +151,21 @@ async fn call<S>(io: S) -> Result<(Vec<u8>, String), h2::Error>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    call_to(io, HOST).await
+}
+
+/// [`call`] with `host` as its authority.
+async fn call_to<S>(io: S, host: &str) -> Result<(Vec<u8>, String), h2::Error>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let (send, conn) = h2::client::handshake(io).await?;
     tokio::spawn(async move {
         let _ = conn.await;
     });
     let request = http::Request::builder()
         .method("POST")
-        .uri(format!("http://{HOST}/test.Echo/Say"))
+        .uri(format!("http://{host}/test.Echo/Say"))
         .header("content-type", "application/grpc")
         .header("te", "trailers")
         .body(())
@@ -232,4 +249,50 @@ async fn h2_is_offered_by_the_hostname_a_client_names() {
     assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
     let tls = tls_connect(base + 1, HOST).await;
     assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+}
+
+/// A gRPC call has its access log line, with the code it ended with: a
+/// proxied one its backend's, one no route takes UNIMPLEMENTED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grpc_call_is_logged_with_its_status() {
+    let grpc = echo_backend().await;
+    let http = TestBackend::spawn("http");
+    let base = grpc_port(30);
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let path = log.path().to_str().unwrap();
+    let Some(mut proxy) = spawn_args(base, grpc, http.addr, &["--access-log", path]) else {
+        return;
+    };
+    let plain = TcpStream::connect(("127.0.0.1", base)).await.unwrap();
+    within(call(plain)).await.expect("h2c call");
+    let plain = TcpStream::connect(("127.0.0.1", base)).await.unwrap();
+    within(call_to(plain, "nope.example.test"))
+        .await
+        .expect("unrouted call");
+    // Lines are written before the process leaves.
+    proxy.terminate();
+    proxy
+        .wait_exit(Duration::from_secs(10))
+        .expect("exits on SIGTERM");
+
+    let text = std::fs::read_to_string(log.path()).unwrap();
+    let line = |host: &str| {
+        text.lines()
+            .find(|l| l.contains(&format!("\"host\":\"{host}\"")))
+            .unwrap_or_else(|| panic!("no line for {host}: {text}"))
+            .to_string()
+    };
+    let proxied = line(HOST);
+    for field in [
+        "\"method\":\"POST\"".to_string(),
+        "\"path\":\"/test.Echo/Say\"".to_string(),
+        "\"status\":200".to_string(),
+        "\"grpc_status\":0".to_string(),
+        format!("\"backend\":\"{grpc}\""),
+    ] {
+        assert!(proxied.contains(&field), "{field} missing: {proxied}");
+    }
+    let unrouted = line("nope.example.test");
+    assert!(unrouted.contains("\"grpc_status\":12"), "{unrouted}");
+    assert!(unrouted.contains("\"backend\":null"), "{unrouted}");
 }

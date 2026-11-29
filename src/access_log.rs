@@ -111,6 +111,30 @@ pub fn capture(
     }))
 }
 
+/// [`capture`] for an h2 stream, its fields already apart.
+pub fn capture_fields(
+    method: &str,
+    path: &str,
+    host: &str,
+    start: Instant,
+    peer: IpAddr,
+    listener: u16,
+    tls: bool,
+) -> Option<Box<AccessCapture>> {
+    if !enabled() {
+        return None;
+    }
+    Some(Box::new(AccessCapture {
+        start,
+        peer,
+        listener,
+        tls,
+        method: method.to_string(),
+        path: path.to_string(),
+        host: host.to_string(),
+    }))
+}
+
 fn host_header(headers: &[u8]) -> Option<String> {
     for line in headers.split(|&b| b == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -128,6 +152,25 @@ fn host_header(headers: &[u8]) -> Option<String> {
 /// buffer. `backend` is None for responses the proxy answered itself
 /// (redirects, direct errors).
 pub fn emit(cap: Option<Box<AccessCapture>>, status: u16, backend: Option<SocketAddr>) {
+    emit_line(cap, status, None, backend);
+}
+
+/// [`emit`] for a gRPC call, with the `grpc-status` it ended with, if any.
+pub fn emit_grpc(
+    cap: Option<Box<AccessCapture>>,
+    status: u16,
+    grpc_status: Option<u16>,
+    backend: Option<SocketAddr>,
+) {
+    emit_line(cap, status, grpc_status, backend);
+}
+
+fn emit_line(
+    cap: Option<Box<AccessCapture>>,
+    status: u16,
+    grpc_status: Option<u16>,
+    backend: Option<SocketAddr>,
+) {
     let Some(cap) = cap else { return };
     let Some(tx) = SENDER.get() else { return };
     let dur_us = u64::try_from(cap.start.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -148,6 +191,7 @@ pub fn emit(cap: Option<Box<AccessCapture>>, status: u16, backend: Option<Socket
             &mut pending,
             &cap,
             status,
+            grpc_status,
             backend,
             ts.as_secs(),
             ts.subsec_millis(),
@@ -219,10 +263,12 @@ fn drop_lines(lines: &str) {
         .add(lines.matches('\n').count() as u64);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_line(
     out: &mut String,
     cap: &AccessCapture,
     status: u16,
+    grpc_status: Option<u16>,
     backend: Option<SocketAddr>,
     secs: u64,
     millis: u32,
@@ -248,6 +294,9 @@ fn write_line(
         }
         None => out.push_str("null"),
     }
+    if let Some(grpc_status) = grpc_status {
+        let _ = write!(out, ",\"grpc_status\":{grpc_status}");
+    }
     let _ = writeln!(out, ",\"duration_us\":{dur_us}}}");
 }
 
@@ -261,7 +310,7 @@ fn format_line(
     dur_us: u64,
 ) -> String {
     let mut out = String::new();
-    write_line(&mut out, cap, status, backend, secs, millis, dur_us);
+    write_line(&mut out, cap, status, None, backend, secs, millis, dur_us);
     out
 }
 
@@ -407,6 +456,21 @@ mod tests {
         assert_eq!(
             line,
             "{\"ts\":1700.042,\"client\":\"192.0.2.7\",\"listener\":443,\"tls\":true,\"method\":\"GET\",\"path\":\"/api\",\"host\":\"a.example.com\",\"status\":200,\"backend\":null,\"duration_us\":1234}\n"
+        );
+    }
+
+    /// A gRPC call's line names the status it ended with, after the
+    /// backend.
+    #[test]
+    fn a_grpc_line_carries_its_status() {
+        let mut out = String::new();
+        let call = cap("POST", "/echo.Echo/Say", "grpc.example.com");
+        write_line(&mut out, &call, 200, Some(14), None, 1700, 42, 1234);
+        assert!(
+            out.ends_with(
+                "\"status\":200,\"backend\":null,\"grpc_status\":14,\"duration_us\":1234}\n"
+            ),
+            "{out}"
         );
     }
 
