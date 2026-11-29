@@ -7,12 +7,13 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
 /// Everything the child wrote to stdout and stderr, interleaved.
-type Captured = Arc<Mutex<Vec<u8>>>;
+/// The output so far, and a signal each time a pipe reader adds to it.
+type Captured = Arc<(Mutex<Vec<u8>>, Condvar)>;
 
 /// Piped child output must be drained or a full pipe (64 KiB) blocks the
 /// process: a tokio worker stuck in write(2) on stderr wedged the h2 e2e
@@ -30,7 +31,9 @@ fn drain_child_pipes(child: &mut Child) -> (Captured, Vec<thread::JoinHandle<()>
         readers.push(thread::spawn(move || {
             let mut chunk = [0u8; 8192];
             while let Ok(n @ 1..) = pipe.read(&mut chunk) {
-                captured.lock().unwrap().extend_from_slice(&chunk[..n]);
+                let (output, grew) = &*captured;
+                output.lock().unwrap().extend_from_slice(&chunk[..n]);
+                grew.notify_all();
             }
         }));
     }
@@ -420,7 +423,19 @@ impl PortailProcess {
 
     /// The process logs so far (stdout and stderr).
     pub fn output(&self) -> String {
-        String::from_utf8_lossy(&self.output.lock().unwrap()).into_owned()
+        String::from_utf8_lossy(&self.output.0.lock().unwrap()).into_owned()
+    }
+
+    /// Wait up to `timeout` for the logs to contain `needle`. A line can
+    /// reach us after the answer that caused it: the pipe readers copy it
+    /// in, and wake this wait when they do.
+    pub fn wait_logged(&self, needle: &str, timeout: Duration) -> bool {
+        let logged = |seen: &Vec<u8>| seen.windows(needle.len()).any(|w| w == needle.as_bytes());
+        let (output, grew) = &*self.output;
+        let (seen, _) = grew
+            .wait_timeout_while(output.lock().unwrap(), timeout, |seen| !logged(seen))
+            .unwrap();
+        logged(&seen)
     }
 
     /// Spawn a Kubernetes mode, `mode` being the subcommand and its flags,

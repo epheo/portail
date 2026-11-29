@@ -136,18 +136,12 @@ fn wait_serving(dp: &DataPlane, port: u16, body: &str) {
     }
 }
 
-/// Wait until the data plane has logged `needle`: its output reaches us
-/// through pipe readers, after the answer that caused it.
 fn wait_logged(dp: &DataPlane, needle: &str) {
-    let deadline = Instant::now() + SETTLE;
-    while !dp.process.output().contains(needle) {
-        assert!(
-            Instant::now() < deadline,
-            "never logged {needle:?}:\n{}",
-            dp.process.output()
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    assert!(
+        dp.process.wait_logged(needle, SETTLE),
+        "never logged {needle:?}:\n{}",
+        dp.process.output()
+    );
 }
 
 fn refuses(port: u16) -> bool {
