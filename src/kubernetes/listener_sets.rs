@@ -159,10 +159,21 @@ pub(crate) fn merged<'a>(
         let set_name = set.name_any();
         for entry in &set.spec.listeners {
             // The two generated types are one JSON shape.
-            let Ok(mut listener) =
-                serde_json::to_value(entry).and_then(serde_json::from_value::<GatewayListeners>)
-            else {
-                continue;
+            let mut listener = match serde_json::to_value(entry)
+                .and_then(serde_json::from_value::<GatewayListeners>)
+            {
+                Ok(listener) => listener,
+                Err(e) => {
+                    // A drift between the two generated types: never served.
+                    tracing::warn!(
+                        "ListenerSet {}/{} listener {} not served: {}",
+                        set_ns,
+                        set_name,
+                        entry.name,
+                        e
+                    );
+                    continue;
+                }
             };
             listener.name = internal_name(&set_ns, &set_name, &entry.name);
             for cert in listener

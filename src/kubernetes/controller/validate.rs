@@ -275,17 +275,12 @@ pub(super) fn resolve_gateway_certs(
             if resolved.valid.contains_key(&key) || resolved.errors.contains_key(&key) {
                 continue; // same Secret referenced by several listeners
             }
-            let cross_ns_allowed = true;
             let secret_ref = ObjectRef::<Secret>::new(&cert_ref.name).within(secret_ns);
             let secret = store_secrets.get(&secret_ref);
 
             let uid = secret.as_ref().and_then(|s| s.metadata.uid.clone());
-            match resolve_cert_ref(
-                secret.as_deref(),
-                cross_ns_allowed,
-                secret_ns,
-                &cert_ref.name,
-            ) {
+            // Permitted: decided above, for this listener's referrer.
+            match resolve_cert_ref(secret.as_deref(), true, secret_ns, &cert_ref.name) {
                 Ok(pair) => {
                     if let Some(secret) = &secret {
                         last_good.record(&key, secret, &pair, store_secrets);
