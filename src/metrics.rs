@@ -298,7 +298,10 @@ impl Histogram {
 /// Request-headers-complete to response flushed to the client, for proxied
 /// HTTP requests. Upgrade tunnels are excluded: a WebSocket's lifetime is a
 /// connection duration, not a request latency, and one long tunnel would
-/// dominate the sum forever.
+/// dominate the sum forever. A proxied gRPC call is observed as its answer's
+/// head leaves, for the same reason: a streaming call may last hours, and
+/// the proxy cannot tell one from a unary call, whose head comes with its
+/// answer.
 pub static REQUEST_DURATION: Histogram = Histogram::new();
 
 /// Route match to backend response headers received: pool acquire, connect,

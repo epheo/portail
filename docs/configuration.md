@@ -146,6 +146,17 @@ slower than the request rate sheds lines, counted in
 `portail_access_log_dropped_total`. Requests aborted mid-response (client
 gone, backend died with headers already sent) produce no line.
 
+A gRPC call's line is written however the call ends, as a cancelled call
+is gRPC's routine end:
+- `host` is its `:authority`;
+- `grpc_status` is the code it ended with: its backend's, or the proxy's
+  own when it answered itself (`backend` `null`);
+- one ended before its answer's head has `status` 0 and no `grpc_status`;
+- one cut after its head has the head's `status` and no `grpc_status`.
+
+`portail_request_duration_seconds` observes a proxied gRPC call as its
+answer's head leaves: a streaming call may last hours.
+
 ## Request Paths
 
 Routes match the request path with its dot-segments removed (RFC 3986
