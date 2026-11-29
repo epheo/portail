@@ -213,8 +213,8 @@ fn check_grpc_rule(rule: &GrpcRouteRule) -> Result<(), RouteError> {
             }
             _ => {
                 return Err(RouteError::unsupported(format!(
-                    "filter {i}: a gRPC rule takes RequestHeaderModifier, \
-                     ResponseHeaderModifier or RequestMirror only"
+                    "filter {i}: a gRPC rule takes RequestHeaderModifier \
+                     or ResponseHeaderModifier only"
                 )))
             }
         }
