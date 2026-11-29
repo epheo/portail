@@ -504,22 +504,54 @@ pub(super) fn map_route_to_gateways<R>(
     route: &R,
     parent_refs: &Option<Vec<impl ParentRefAccess>>,
     store: &Store<Gateway>,
+    sets: &Store<gateway_api::listenersets::ListenerSet>,
     controller: &str,
 ) -> Vec<ObjectRef<Gateway>>
 where
     R: kube::Resource<Scope = k8s_openapi::NamespaceResourceScope> + StatusReports,
 {
     let route_ns = route.meta().namespace.as_deref().unwrap_or_default();
-    let targeted = parent_refs
+    let ours = |pr: &&dyn ParentRefAccess| {
+        pr.ref_group()
+            .is_none_or(|g| g == "gateway.networking.k8s.io")
+    };
+    let refs: Vec<&dyn ParentRefAccess> = parent_refs
         .iter()
         .flatten()
-        .filter(|pr| {
-            pr.ref_group()
-                .is_none_or(|g| g == "gateway.networking.k8s.io")
-                && pr.ref_kind().is_none_or(|k| k == "Gateway")
+        .map(|pr| pr as &dyn ParentRefAccess)
+        .filter(ours)
+        .collect();
+    fn named<'a>(
+        refs: &'a [&'a dyn ParentRefAccess],
+        route_ns: &'a str,
+        kind: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a str)> + 'a {
+        refs.iter()
+            .filter(move |pr| pr.ref_kind().unwrap_or("Gateway") == kind)
+            .map(move |pr| (pr.ref_namespace().unwrap_or(route_ns), pr.ref_name()))
+    }
+    // A ref to a ListenerSet, in the spec or in our status, is its
+    // Gateway's: the set says which.
+    let reported: Vec<(&str, &str)> = route.reported_gateways(controller).collect();
+    let set_parents: Vec<(String, String)> = named(&refs, route_ns, "ListenerSet")
+        .chain(reported.iter().copied())
+        .filter_map(|(ns, name)| sets.get(&ObjectRef::new(name).within(ns)))
+        .map(|set| {
+            let ns = set.metadata.namespace.clone().unwrap_or_default();
+            let parent = &set.spec.parent_ref;
+            (parent.namespace.clone().unwrap_or(ns), parent.name.clone())
         })
-        .map(|pr| (pr.ref_namespace().unwrap_or(route_ns), pr.ref_name()));
-    served(targeted.chain(route.reported_gateways(controller)), store)
+        .collect();
+    served(
+        named(&refs, route_ns, "Gateway")
+            .chain(reported.iter().copied())
+            .chain(
+                set_parents
+                    .iter()
+                    .map(|(ns, name)| (ns.as_str(), name.as_str())),
+            ),
+        store,
+    )
 }
 
 /// Map a RateLimitPolicy to the Gateway its targetRef names (GEP-713 direct
@@ -686,7 +718,9 @@ mod tests {
             ]}))
             .unwrap(),
         );
-        let refs = map_route_to_gateways(&route, &route.spec.parent_refs, &store, CONTROLLER);
+        let sets = kube::runtime::reflector::store::Writer::default().as_reader();
+        let refs =
+            map_route_to_gateways(&route, &route.spec.parent_refs, &store, &sets, CONTROLLER);
         assert_eq!(names(&refs), vec!["b", "a"]);
     }
 

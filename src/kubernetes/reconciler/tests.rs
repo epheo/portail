@@ -73,6 +73,7 @@ fn test_snapshot(
         tcp_routes: tcp_routes.into_iter().map(Arc::new).collect(),
         tls_routes: tls_routes.into_iter().map(Arc::new).collect(),
         grpc_routes: vec![],
+        listener_sets: vec![],
         udp_routes: udp_routes.into_iter().map(Arc::new).collect(),
         namespaces: reads::namespaces(ns_labels),
         reference_grants: reads::grants(reference_grants),
@@ -4229,6 +4230,11 @@ fn an_unreadable_gateway_backend_name_is_not_found() {
     let cx = RouteCollectCtx {
         gateway_name: "multi-gw",
         gateway_ns: "default",
+        parents: crate::kubernetes::parent_ref::Parents {
+            gateway_name: "multi-gw",
+            gateway_ns: "default",
+            sets: &[],
+        },
         on_network: true,
         gateways: &gateways,
         watched: Default::default(),

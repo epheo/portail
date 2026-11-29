@@ -123,6 +123,7 @@ pub(crate) fn is_route_allowed_by_listener(
 /// (NotAllowedByListeners > NoMatchingListenerHostname > NoMatchingParent).
 pub(crate) fn listeners_for_parent_ref<T: ParentRefAccess>(
     pr: &T,
+    named: &super::parent_ref::Named,
     listeners: &[GatewayListeners],
     gateway_ns: &str,
     route_ns: &str,
@@ -137,9 +138,16 @@ pub(crate) fn listeners_for_parent_ref<T: ParentRefAccess>(
     };
     let mut allowed = Vec::new();
     let mut best_reason: &'static str = "NoMatchingParent";
-    for listener in listeners {
+    // A ref to the Gateway selects its own listeners, a ref to a set the
+    // set's, by the name the set gave it.
+    let selected = listeners
+        .iter()
+        .filter(|l| super::parent_ref::listener_of(named, &l.name));
+    for listener in selected {
+        let own_name = super::listener_sets::owner(&listener.name)
+            .map_or(listener.name.as_str(), |o| o.listener);
         if let Some(section) = pr.ref_section_name() {
-            if section != listener.name {
+            if section != own_name {
                 continue;
             }
         }

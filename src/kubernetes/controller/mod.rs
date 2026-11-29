@@ -317,6 +317,8 @@ pub async fn run(args: ControllerArgs, shutdown: CancellationToken) -> anyhow::R
         provision::ControllerEndpoint::new(&args, &ca),
     );
 
+    // The route watches find the Gateway of a route's ListenerSet here.
+    let [rs1, rs2, rs3, rs4, rs5] = std::array::from_fn::<_, 5, _>(|_| store_listener_sets.clone());
     let ctx = Arc::new(ControllerCtx {
         client: client.clone(),
         controller_name: args.controller_name.clone(),
@@ -486,19 +488,19 @@ pub async fn run(args: ControllerArgs, shutdown: CancellationToken) -> anyhow::R
         // Routes: targeted, to the Gateway(s) its parentRefs name and the
         // ones its status says we reported on.
         .watches_stream(http_route_stream, move |route: HttpRoute| {
-            map_route_to_gateways(&route, &route.spec.parent_refs, &gw1, &cn1)
+            map_route_to_gateways(&route, &route.spec.parent_refs, &gw1, &rs1, &cn1)
         })
         .watches_stream(grpc_route_stream, move |route: GrpcRoute| {
-            map_route_to_gateways(&route, &route.spec.parent_refs, &gw14, &cn6)
+            map_route_to_gateways(&route, &route.spec.parent_refs, &gw14, &rs2, &cn6)
         })
         .watches_stream(tcp_route_stream, move |route: TcpRoute| {
-            map_route_to_gateways(&route, &route.spec.parent_refs, &gw2, &cn2)
+            map_route_to_gateways(&route, &route.spec.parent_refs, &gw2, &rs3, &cn2)
         })
         .watches_stream(tls_route_stream, move |route: TlsRoute| {
-            map_route_to_gateways(&route, &route.spec.parent_refs, &gw3, &cn3)
+            map_route_to_gateways(&route, &route.spec.parent_refs, &gw3, &rs4, &cn3)
         })
         .watches_stream(udp_route_stream, move |route: UdpRoute| {
-            map_route_to_gateways(&route, &route.spec.parent_refs, &gw4, &cn4)
+            map_route_to_gateways(&route, &route.spec.parent_refs, &gw4, &rs5, &cn4)
         })
         // Secret: targeted — only reconcile Gateways referencing this secret in TLS
         .watches_stream(secret_stream, move |secret: Secret| {

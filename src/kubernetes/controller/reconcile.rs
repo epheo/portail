@@ -29,6 +29,7 @@ use super::{
 use crate::config::ProxyProtocolConfig;
 use crate::kubernetes::crds::{ExternalNameBackends, RateLimitPolicy};
 use crate::kubernetes::naming::FIELD_MANAGER;
+use crate::kubernetes::parent_ref::Named;
 use crate::kubernetes::reconciler::{PolicyAcceptance, RouteAcceptance};
 use crate::kubernetes::status;
 use crate::logging::{debug, info, warn};
@@ -79,6 +80,7 @@ impl Writes {
 async fn write_route_statuses(
     ctx: &ControllerCtx,
     gateway: &GatewayKey,
+    sets: &[(String, String)],
     route_status: &[RouteAcceptance],
     observed: &[Observed],
     programmed: bool,
@@ -88,6 +90,7 @@ async fn write_route_statuses(
         controller: &ctx.controller_name,
         gw_name: &gateway.name,
         gw_ns: &gateway.namespace,
+        sets,
     };
     let mut desired: HashMap<(&str, &str, &str), Vec<serde_json::Value>> = HashMap::new();
     for ra in route_status {
@@ -96,8 +99,18 @@ async fn write_route_statuses(
             .or_default()
             .push(status::route_parent_entry(&status::RouteParentStatus {
                 controller_name: ctx.controller_name.clone(),
-                gateway_name: gateway.name.clone(),
-                gateway_namespace: gateway.namespace.clone(),
+                parent_kind: match &ra.parent {
+                    Named::Gateway => "Gateway",
+                    Named::Set(..) => "ListenerSet",
+                },
+                gateway_name: match &ra.parent {
+                    Named::Gateway => gateway.name.clone(),
+                    Named::Set(_, set) => set.clone(),
+                },
+                gateway_namespace: match &ra.parent {
+                    Named::Gateway => gateway.namespace.clone(),
+                    Named::Set(ns, _) => ns.clone(),
+                },
                 section_name: ra.section_name.clone(),
                 port: ra.port,
                 accepted: ra.accepted,
@@ -154,6 +167,7 @@ async fn write_policy_statuses(
         controller: &ctx.controller_name,
         gw_name: &gateway.name,
         gw_ns: &gateway.namespace,
+        sets: &[],
     };
     for o in observed {
         let entries: Vec<serde_json::Value> = policy_status
@@ -200,6 +214,7 @@ async fn write_backend_tls_statuses(
         controller: &ctx.controller_name,
         gw_name: &gateway.name,
         gw_ns: &gateway.namespace,
+        sets: &[],
     };
     for o in observed {
         let entries: Vec<serde_json::Value> = judged
@@ -690,6 +705,7 @@ pub(super) async fn finish(
         write_route_statuses(
             ctx,
             &key,
+            &statuses.listener_sets,
             &statuses.routes,
             &statuses.observed_routes,
             is_programmed,
@@ -1364,6 +1380,102 @@ mod tests {
             .map(|l| l["name"].clone())
             .collect();
         assert_eq!(listed, ["http"], "a set's listener is the set's to report");
+    }
+
+    /// A route naming a ListenerSet attaches to the set's listeners alone,
+    /// and its status names the set; one naming the Gateway never reaches
+    /// them; a section the set has not is no parent.
+    #[tokio::test]
+    async fn a_route_naming_a_listener_set_attaches_to_its_listeners() {
+        let mut p = Pipeline::new();
+        let mut gw = testkit::gateway("gw", 1);
+        gw.spec.listeners[0].port = 80;
+        gw.spec.allowed_listeners = Some(
+            serde_json::from_value(serde_json::json!({"namespaces": {"from": "Same"}})).unwrap(),
+        );
+        apply(&mut p.cluster.gateways, gw.clone());
+        apply(
+            &mut p.cluster.listener_sets,
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "ListenerSet",
+                "metadata": {"name": "web", "namespace": "default", "generation": 1},
+                "spec": {
+                    "parentRef": {"name": "gw"},
+                    "listeners": [{"name": "extra", "port": 8081, "protocol": "HTTP"}],
+                },
+            }))
+            .unwrap(),
+        );
+        let route = |name: &str, parent: serde_json::Value| -> HttpRoute {
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "HTTPRoute",
+                "metadata": {"name": name, "namespace": "default", "generation": 1, "resourceVersion": "1"},
+                "spec": {"parentRefs": [parent], "rules": [{}]},
+            }))
+            .unwrap()
+        };
+        apply(
+            &mut p.cluster.http_routes,
+            route(
+                "on-set",
+                serde_json::json!({"kind": "ListenerSet", "name": "web", "sectionName": "extra"}),
+            ),
+        );
+        apply(
+            &mut p.cluster.http_routes,
+            route("on-gw", serde_json::json!({"name": "gw"})),
+        );
+        apply(
+            &mut p.cluster.http_routes,
+            route(
+                "no-section",
+                serde_json::json!({"kind": "ListenerSet", "name": "web", "sectionName": "nope"}),
+            ),
+        );
+
+        p.pass(&gw).await.unwrap();
+        let parent = |name: &str| {
+            let patch = p
+                .api
+                .status_patch("httproutes", name)
+                .expect("a status write");
+            patch["status"]["parents"][0].clone()
+        };
+        let accepted = |entry: &serde_json::Value| {
+            entry["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["type"] == "Accepted")
+                .map(|c| (c["status"].clone(), c["reason"].clone()))
+                .unwrap()
+        };
+        let on_set = parent("on-set");
+        assert_eq!(on_set["parentRef"]["kind"], "ListenerSet");
+        assert_eq!(on_set["parentRef"]["name"], "web");
+        assert_eq!(accepted(&on_set), ("True".into(), "Accepted".into()));
+        assert_eq!(
+            accepted(&parent("on-gw")),
+            ("True".into(), "Accepted".into())
+        );
+        assert_eq!(
+            accepted(&parent("no-section")),
+            ("False".into(), "NoMatchingParent".into())
+        );
+
+        // Each served on its own parent's listener.
+        let served = p.served(&gw).unwrap();
+        let mut on: Vec<String> = served
+            .config
+            .http_routes
+            .iter()
+            .flat_map(|r| r.parent_refs.iter())
+            .filter_map(|pr| pr.section_name.clone())
+            .collect();
+        on.sort();
+        assert_eq!(on, ["http", "ls/default/web/extra"]);
     }
 
     /// A BackendTLSPolicy naming a Service the Gateway routes to gets the
@@ -3333,6 +3445,7 @@ mod tests {
 
     fn accepted_ra(name: &str, section: Option<&str>, listeners: &[&str]) -> RouteAcceptance {
         RouteAcceptance {
+            parent: Named::Gateway,
             name: name.to_string(),
             namespace: "default".to_string(),
             kind: "HTTPRoute",
