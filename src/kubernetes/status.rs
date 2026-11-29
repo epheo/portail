@@ -295,6 +295,11 @@ fn gateway_status_current(observed: &Value, desired: &Value) -> bool {
     if !conditions_current(observed, desired) {
         return false;
     }
+    if desired.get("attachedListenerSets") != observed.get("attachedListenerSets")
+        && desired.get("attachedListenerSets").is_some()
+    {
+        return false;
+    }
     let empty = json!([]);
     match desired.get("addresses") {
         Some(addresses) => observed.get("addresses").unwrap_or(&empty) == addresses,
@@ -424,6 +429,33 @@ pub(crate) async fn write_gateway_status(
     apply_status(
         Api::<Gateway>::namespaced(client.clone(), &ns),
         gateway,
+        desired,
+    )
+    .await
+    .map_or(Write::Failed, |_| Write::Patched)
+}
+
+/// Bring a ListenerSet's status to `desired`, from the set's Gateway's
+/// pass: compared, stamped and applied as a Gateway's is, both having
+/// `conditions` and `listeners`.
+pub(crate) async fn write_listener_set_status(
+    client: &Client,
+    set: &gateway_api::listenersets::ListenerSet,
+    mut desired: Value,
+) -> Write {
+    let observed = set
+        .status
+        .as_ref()
+        .and_then(|s| serde_json::to_value(s).ok())
+        .unwrap_or_else(|| json!({}));
+    if gateway_status_current(&observed, &desired) {
+        return Write::Current;
+    }
+    stamp_status(&mut desired, &observed, &now());
+    let ns = set.namespace().unwrap_or_else(|| "default".to_string());
+    apply_status(
+        Api::<gateway_api::listenersets::ListenerSet>::namespaced(client.clone(), &ns),
+        set,
         desired,
     )
     .await
@@ -566,6 +598,9 @@ pub(crate) async fn write_class_status(
 /// Per-parent status entry for a route.
 pub struct RouteParentStatus {
     pub controller_name: String,
+    /// "Gateway", or "ListenerSet" for a ref to one of the Gateway's sets;
+    /// `gateway_name` and `gateway_namespace` are then the set's.
+    pub parent_kind: &'static str,
     pub gateway_name: String,
     pub gateway_namespace: String,
     pub section_name: Option<String>,
@@ -585,7 +620,7 @@ pub struct RouteParentStatus {
 pub(crate) fn route_parent_entry(p: &RouteParentStatus) -> Value {
     let mut parent_ref = json!({
         "group": "gateway.networking.k8s.io",
-        "kind": "Gateway",
+        "kind": p.parent_kind,
         "name": p.gateway_name,
         "namespace": p.gateway_namespace,
     });
@@ -664,15 +699,25 @@ pub(crate) struct Owner<'a> {
     pub controller: &'a str,
     pub gw_name: &'a str,
     pub gw_ns: &'a str,
+    /// The ListenerSets naming the Gateway, by (namespace, name): a route's
+    /// entry for one of them is this Gateway's pass's too.
+    pub sets: &'a [(String, String)],
 }
 
 impl Owner<'_> {
     /// `ref_field` is "parentRef" on routes and "ancestorRef" on policies.
     pub fn owns(&self, entry: &Value, ref_field: &str) -> bool {
-        let gateway = &entry[ref_field];
+        let parent = &entry[ref_field];
+        let (name, ns) = (parent["name"].as_str(), parent["namespace"].as_str());
         entry["controllerName"].as_str() == Some(self.controller)
-            && gateway["name"].as_str() == Some(self.gw_name)
-            && gateway["namespace"].as_str() == Some(self.gw_ns)
+            && match parent["kind"].as_str().unwrap_or("Gateway") {
+                "Gateway" => name == Some(self.gw_name) && ns == Some(self.gw_ns),
+                "ListenerSet" => self
+                    .sets
+                    .iter()
+                    .any(|(set_ns, set)| ns == Some(set_ns) && name == Some(set)),
+                _ => false,
+            }
     }
 }
 
@@ -973,6 +1018,7 @@ mod tests {
             controller: "portail",
             gw_name: "gw",
             gw_ns: "default",
+            sets: &[],
         }
     }
 
@@ -1047,6 +1093,7 @@ mod tests {
     fn rps(generation: Option<i64>) -> RouteParentStatus {
         RouteParentStatus {
             controller_name: "portail".into(),
+            parent_kind: "Gateway",
             gateway_name: "gw".into(),
             gateway_namespace: "default".into(),
             section_name: Some("http".into()),

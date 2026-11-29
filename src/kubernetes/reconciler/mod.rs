@@ -21,7 +21,7 @@ use super::converters::{
     convert_udp_route, parse_backend_dns_name, route_namespace, CertData,
 };
 use super::crds::{ExternalNameBackends, RateLimitPolicy};
-use super::parent_ref::{parent_ref_matches_gateway, route_targets_gateway, ParentRefAccess};
+use super::parent_ref::ParentRefAccess;
 use super::reads::Recorded;
 use super::reference_grants::{is_reference_allowed, listeners_for_parent_ref};
 use super::services::{
@@ -38,11 +38,14 @@ use k8s_openapi::api::core::v1::Namespace;
 /// held as `Arc`s straight out of the reflector stores — snapshotting is
 /// pointer work, not a deep copy of every object in the cluster. Routes may
 /// additionally be pre-filtered to this Gateway by the snapshot builder;
-/// `collect_routes` re-checks `route_targets_gateway` either way.
+/// `collect_routes` re-checks `Parents::targeted` either way.
 pub(crate) struct ClusterSnapshot {
     pub http_routes: Vec<Arc<HttpRoute>>,
     pub tcp_routes: Vec<Arc<TcpRoute>>,
     pub tls_routes: Vec<Arc<TlsRoute>>,
+    /// The ListenerSets naming this Gateway by (namespace, name), admitted
+    /// or not: what a route's ref of kind ListenerSet may name.
+    pub listener_sets: Vec<(String, String)>,
     pub grpc_routes: Vec<Arc<GrpcRoute>>,
     pub udp_routes: Vec<Arc<UdpRoute>>,
     /// Read through: a label lookup is a read of that namespace.
@@ -303,6 +306,8 @@ pub struct PolicyAcceptance {
 
 #[derive(Debug)]
 pub struct RouteAcceptance {
+    /// What its parentRef names: the Gateway, or one of its ListenerSets.
+    pub parent: crate::kubernetes::parent_ref::Named,
     pub name: String,
     pub namespace: String,
     pub kind: &'static str,
@@ -326,6 +331,7 @@ type Verdict = Result<(), RouteError>;
 
 /// One Gateway-matching parentRef of a route, evaluated on its own.
 struct ParentOutcome {
+    parent: crate::kubernetes::parent_ref::Named,
     section_name: Option<String>,
     port: Option<i32>,
     /// The listeners it attaches to by allowedRoutes, before an older
@@ -429,6 +435,11 @@ pub(crate) fn reconcile_to_config(
     let cx = RouteCollectCtx {
         gateway_name,
         gateway_ns,
+        parents: crate::kubernetes::parent_ref::Parents {
+            gateway_name,
+            gateway_ns,
+            sets: &snapshot.listener_sets,
+        },
         on_network: dials_out
             || gateway.spec.addresses.iter().flatten().any(|a| {
                 a.r#type.as_deref() == Some(crate::kubernetes::addresses::NETWORK_ADDRESS_TYPE)
@@ -689,7 +700,25 @@ mod policy_tests {
 /// not serve conflicts with none: it is rejected alone, as
 /// GatewaySpec.listeners has it for TCP listeners an implementation does
 /// not support ("the previous rule does not apply").
+///
+/// Across objects, the merged Gateway's listeners (its own, then each
+/// ListenerSet's in turn) have an order, and the earlier keeps its port:
+/// only the later of two indistinct listeners of different objects is
+/// rejected (ListenerSetSpec.listeners).
 pub(crate) fn listener_conflicts(listeners: &[GatewayListeners]) -> HashMap<&str, &'static str> {
+    fn reject<'a>(
+        conflicts: &mut HashMap<&'a str, &'static str>,
+        l: &'a GatewayListeners,
+        reason: &'static str,
+    ) {
+        let slot = conflicts.entry(l.name.as_str()).or_insert(reason);
+        if reason == "ProtocolConflict" {
+            *slot = reason;
+        }
+    }
+    fn object(l: &GatewayListeners) -> Option<(&str, &str)> {
+        crate::kubernetes::listener_sets::owner(&l.name).map(|o| (o.namespace, o.set))
+    }
     fn family(protocol: &str) -> &str {
         match protocol {
             "HTTPS" => "TLS",
@@ -697,28 +726,52 @@ pub(crate) fn listener_conflicts(listeners: &[GatewayListeners]) -> HashMap<&str
         }
     }
     let udp = |l: &GatewayListeners| l.protocol == "UDP";
+    let conflict = |a: &GatewayListeners, b: &GatewayListeners| -> Option<&'static str> {
+        if a.port != b.port || udp(a) != udp(b) {
+            None
+        } else if family(&a.protocol) != family(&b.protocol) {
+            Some("ProtocolConflict")
+        } else if matches!(a.protocol.as_str(), "TCP" | "UDP") || a.hostname == b.hostname {
+            Some("HostnameConflict")
+        } else {
+            None
+        }
+    };
+    let mut conflicts: HashMap<&str, &'static str> = HashMap::new();
+    // Objects in precedence order, the Gateway's listeners first: one that
+    // loses to a listener of an earlier object is out before its own
+    // siblings are compared, so it takes none of them down with it.
     let served: Vec<&GatewayListeners> =
         listeners.iter().filter(|l| listener_is_served(l)).collect();
-    let mut conflicts: HashMap<&str, &'static str> = HashMap::new();
-    for (i, a) in served.iter().enumerate() {
-        for b in served[i + 1..]
-            .iter()
-            .filter(|b| b.port == a.port && udp(a) == udp(b))
-        {
-            let reason = if family(&a.protocol) != family(&b.protocol) {
-                "ProtocolConflict"
-            } else if matches!(a.protocol.as_str(), "TCP" | "UDP") || a.hostname == b.hostname {
-                "HostnameConflict"
-            } else {
-                continue;
-            };
-            for l in [a, b] {
-                let slot = conflicts.entry(l.name.as_str()).or_insert(reason);
-                if reason == "ProtocolConflict" {
-                    *slot = reason;
+    let mut kept: Vec<&GatewayListeners> = Vec::new();
+    for group in served.chunk_by(|a, b| object(a) == object(b)) {
+        let mut standing: Vec<&GatewayListeners> = Vec::new();
+        for l in group {
+            let lost: Vec<&'static str> = kept.iter().filter_map(|k| conflict(k, l)).collect();
+            if lost.is_empty() {
+                standing.push(l);
+            }
+            for reason in lost {
+                reject(&mut conflicts, l, reason);
+            }
+        }
+        let mut out = vec![false; standing.len()];
+        for (i, a) in standing.iter().enumerate() {
+            for (j, b) in standing.iter().enumerate().skip(i + 1) {
+                if let Some(reason) = conflict(a, b) {
+                    reject(&mut conflicts, a, reason);
+                    reject(&mut conflicts, b, reason);
+                    (out[i], out[j]) = (true, true);
                 }
             }
         }
+        kept.extend(
+            standing
+                .iter()
+                .zip(&out)
+                .filter(|(_, out)| !**out)
+                .map(|(l, _)| *l),
+        );
     }
     conflicts
 }
@@ -741,6 +794,8 @@ pub(crate) fn listener_is_served(l: &GatewayListeners) -> bool {
 struct RouteCollectCtx<'a> {
     gateway_name: &'a str,
     gateway_ns: &'a str,
+    /// The Gateway and the ListenerSets naming it: what a parentRef may name.
+    parents: crate::kubernetes::parent_ref::Parents<'a>,
     /// The Gateway has a portail.epheo.eu/Network address, or a network its
     /// parameters attach to dial out on: the only ways it shares a network
     /// with a Gateway backend.
@@ -859,14 +914,7 @@ fn collect_routes<R: GatewayRoute>(
     let mut ordered: Vec<&R> = routes
         .iter()
         .map(|r| &**r)
-        .filter(|r| {
-            route_targets_gateway(
-                r.parent_refs(),
-                r.route_namespace(),
-                cx.gateway_name,
-                cx.gateway_ns,
-            )
-        })
+        .filter(|r| cx.parents.targeted(r.parent_refs(), r.route_namespace()))
         .collect();
     ordered.sort_by(|a, b| precedence(*a, *b));
 
@@ -895,12 +943,11 @@ fn collect_routes<R: GatewayRoute>(
             .as_ref()
             .map(|refs| {
                 refs.iter()
-                    .filter(|pr| {
-                        parent_ref_matches_gateway(*pr, route_ns, cx.gateway_name, cx.gateway_ns)
-                    })
-                    .map(|pr| {
+                    .filter_map(|pr| cx.parents.named(pr, route_ns).map(|parent| (pr, parent)))
+                    .map(|(pr, parent)| {
                         let mut served = listeners_for_parent_ref(
                             pr,
+                            &parent,
                             cx.listeners,
                             cx.gateway_ns,
                             route_ns,
@@ -918,6 +965,7 @@ fn collect_routes<R: GatewayRoute>(
                             }
                         }
                         ParentOutcome {
+                            parent,
                             section_name: pr.ref_section_name().map(String::from),
                             port: pr.ref_port(),
                             attached,
@@ -929,7 +977,10 @@ fn collect_routes<R: GatewayRoute>(
             })
             .unwrap_or_default();
 
-        let rejection = |section_name: &Option<String>, port, reason: &'static str| {
+        let rejection = |parent: &crate::kubernetes::parent_ref::Named,
+                         section_name: &Option<String>,
+                         port,
+                         reason: &'static str| {
             let message = match reason {
                 "NoMatchingListenerHostname" => {
                     "Route hostnames do not intersect with any listener hostname"
@@ -938,6 +989,7 @@ fn collect_routes<R: GatewayRoute>(
                 _ => "Route not allowed by any listener policy (namespace/hostname/kind)",
             };
             RouteAcceptance {
+                parent: parent.clone(),
                 name: name.to_string(),
                 namespace: route_ns.to_string(),
                 kind,
@@ -964,7 +1016,7 @@ fn collect_routes<R: GatewayRoute>(
                     .unwrap_or("NoMatchingParent");
                 route_status.push(RouteAcceptance {
                     listener_names: p.attached.clone(),
-                    ..rejection(&p.section_name, p.port, reason)
+                    ..rejection(&p.parent, &p.section_name, p.port, reason)
                 });
             }
             continue;
@@ -1101,6 +1153,7 @@ fn collect_routes<R: GatewayRoute>(
                 // A parentRef the listeners admit. One they reject keeps
                 // its own rejection reason.
                 Ok(_) => route_status.push(RouteAcceptance {
+                    parent: p.parent.clone(),
                     name: name.to_string(),
                     namespace: route_ns.to_string(),
                     kind,
@@ -1123,7 +1176,7 @@ fn collect_routes<R: GatewayRoute>(
                 }),
                 Err(reason) => route_status.push(RouteAcceptance {
                     listener_names: p.attached.clone(),
-                    ..rejection(&p.section_name, p.port, reason)
+                    ..rejection(&p.parent, &p.section_name, p.port, reason)
                 }),
             }
         }

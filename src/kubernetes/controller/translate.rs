@@ -12,14 +12,14 @@ use gateway_api::gateways::Gateway;
 
 use super::gateway_backends;
 use super::reconcile::{class_owner, ClassOwner};
-use super::validate::{resolve_gateway_certs, validate_gateway};
+use super::validate::{resolve_gateway_certs, served_gateway, validate_gateway};
 use super::watch::StatusReports;
 use super::{ControllerCtx, ResourceCache};
 use crate::config::PortailConfig;
 use crate::kubernetes::addresses::resolve_network_cidrs;
 use crate::kubernetes::backend_tls;
 use crate::kubernetes::crds::{ExternalNameBackends, RateLimitPolicy};
-use crate::kubernetes::parent_ref::route_targets_gateway;
+use crate::kubernetes::parent_ref::Parents;
 use crate::kubernetes::reconciler::{
     reconcile_to_config, ClusterSnapshot, GatewayRoute, PolicyAcceptance, RouteAcceptance,
 };
@@ -59,6 +59,9 @@ pub(crate) struct Statuses {
     /// Every BackendTLSPolicy this pass owes status: those, and the ones
     /// still carrying our entry for this Gateway.
     pub observed_backend_tls: Vec<Observed>,
+    /// The ListenerSets naming the Gateway: route entries for them are this
+    /// pass's to write.
+    pub listener_sets: Vec<(String, String)>,
 }
 
 impl Statuses {
@@ -76,6 +79,7 @@ impl Statuses {
             observed_policies: Vec::new(),
             backend_tls: Vec::new(),
             observed_backend_tls: Vec::new(),
+            listener_sets: Vec::new(),
         }
     }
 }
@@ -106,7 +110,7 @@ impl Unplanned {
 /// Routes from a reflector store that target this Gateway, as `Arc`s straight
 /// out of the store — the per-Gateway filter runs before anything is copied,
 /// so a cluster full of other Gateways' routes costs pointer moves only.
-fn gateway_routes<R>(store: &Store<R>, gw_name: &str, gw_ns: &str) -> Vec<Arc<R>>
+fn gateway_routes<R>(store: &Store<R>, parents: &Parents) -> Vec<Arc<R>>
 where
     R: GatewayRoute + kube::Resource + Clone,
     R::DynamicType: Default + Eq + std::hash::Hash + Clone,
@@ -114,7 +118,7 @@ where
     store
         .state()
         .into_iter()
-        .filter(|r| route_targets_gateway(r.parent_refs(), r.route_namespace(), gw_name, gw_ns))
+        .filter(|r| parents.targeted(r.parent_refs(), r.route_namespace()))
         .collect()
 }
 
@@ -196,24 +200,35 @@ fn observed_routes(
         out: &mut Vec<Observed>,
         targeting: &[Arc<R>],
         store: &Store<R>,
-        (controller, gw_name, gw_ns): (&str, &str, &str),
+        (controller, parents): (&str, &Parents),
     ) where
         R: GatewayRoute + StatusReports + kube::Resource + Clone,
         R::DynamicType: Default + Eq + std::hash::Hash + Clone,
     {
         out.extend(targeting.iter().map(|r| observed_route(&**r)));
+        // An entry of ours for the Gateway or one of its sets, on a route
+        // that names neither any more.
+        let reports = |r: &R| {
+            r.reports(controller, parents.gateway_ns, parents.gateway_name)
+                || parents
+                    .sets
+                    .iter()
+                    .any(|(ns, set)| r.reports(controller, ns, set))
+        };
         out.extend(
             store
                 .state()
                 .iter()
-                .filter(|r| {
-                    !route_targets_gateway(r.parent_refs(), r.route_namespace(), gw_name, gw_ns)
-                        && r.reports(controller, gw_ns, gw_name)
-                })
+                .filter(|r| !parents.targeted(r.parent_refs(), r.route_namespace()) && reports(r))
                 .map(|r| observed_route(&**r)),
         );
     }
-    let owner = (controller, gw_name, gw_ns);
+    let parents = Parents {
+        gateway_name: gw_name,
+        gateway_ns: gw_ns,
+        sets: &snapshot.listener_sets,
+    };
+    let owner = (controller, &parents);
     let mut out = Vec::new();
     push(&mut out, &snapshot.http_routes, &cache.http_routes, owner);
     push(&mut out, &snapshot.grpc_routes, &cache.grpc_routes, owner);
@@ -329,19 +344,40 @@ pub(crate) async fn translate(
     // Snapshot reflector caches in one shot — no API server calls, and no deep
     // copies: routes are filtered to this Gateway before anything is cloned,
     // and Services ride along as `Arc`s.
+    // The ListenerSets naming this Gateway, admitted or not: a route's ref
+    // to one is this Gateway's to answer.
+    let listener_sets: Vec<(String, String)> = crate::kubernetes::listener_sets::attached(
+        gateway,
+        &gw_ns,
+        &ctx.cache.listener_sets.all(),
+        &ctx.cache.namespaces,
+    )
+    .iter()
+    .map(|a| (a.set.namespace().unwrap_or_default(), a.set.name_any()))
+    .collect();
+    let parents = Parents {
+        gateway_name: &gw_name,
+        gateway_ns: &gw_ns,
+        sets: &listener_sets,
+    };
     let snapshot = ClusterSnapshot {
-        http_routes: gateway_routes(&ctx.cache.http_routes, &gw_name, &gw_ns),
-        grpc_routes: gateway_routes(&ctx.cache.grpc_routes, &gw_name, &gw_ns),
-        tcp_routes: gateway_routes(&ctx.cache.tcp_routes, &gw_name, &gw_ns),
-        tls_routes: gateway_routes(&ctx.cache.tls_routes, &gw_name, &gw_ns),
-        udp_routes: gateway_routes(&ctx.cache.udp_routes, &gw_name, &gw_ns),
+        http_routes: gateway_routes(&ctx.cache.http_routes, &parents),
+        grpc_routes: gateway_routes(&ctx.cache.grpc_routes, &parents),
+        tcp_routes: gateway_routes(&ctx.cache.tcp_routes, &parents),
+        tls_routes: gateway_routes(&ctx.cache.tls_routes, &parents),
+        udp_routes: gateway_routes(&ctx.cache.udp_routes, &parents),
+        listener_sets: listener_sets.clone(),
         namespaces: ctx.cache.namespaces.clone(),
         reference_grants: ctx.cache.reference_grants.clone(),
         rate_limit_policies: gateway_policies(&ctx.cache.rate_limit_policies, &gw_name, &gw_ns),
         gateways: served_gateways(ctx),
     };
 
-    ctx.certs.retain_referenced(&ctx.cache.gateways.state());
+    // Bookkeeping, no output of this pass: the sets read unrecorded.
+    ctx.certs.retain_referenced(
+        &ctx.cache.gateways.state(),
+        &ctx.cache.listener_sets.all_unrecorded(),
+    );
     ctx.ca_bundles.retain(&ctx.cache.gateways.state());
     ctx.read_retries.retain(&ctx.cache.gateways.state());
     let resolved_certs = resolve_gateway_certs(
@@ -354,7 +390,7 @@ pub(crate) async fn translate(
     let (listeners, accepted) = validate_gateway(gateway, &gw_ns, &resolved_certs);
 
     let mut result = match reconcile_to_config(
-        gateway,
+        &served_gateway(gateway, &resolved_certs),
         &snapshot,
         &resolved_certs.valid,
         &ctx.cache.services,
@@ -483,6 +519,7 @@ pub(crate) async fn translate(
             &gw_ns,
         ),
         backend_tls: backend_tls.statuses,
+        listener_sets: snapshot.listener_sets.clone(),
         routes: result.route_status,
         policies: result.policy_status,
     };

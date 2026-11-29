@@ -99,32 +99,64 @@ impl_l4_backend_ref_access!(UdpRouteRulesBackendRefs);
 // Utility functions operating on ParentRefAccess
 // ---------------------------------------------------------------------------
 
-/// Check if a parentRef names this gateway (name + group + kind + namespace).
-/// An unset namespace is the route's own (ParentReference.namespace), so a
-/// route elsewhere naming a same-named Gateway never lands on this one.
-pub(crate) fn parent_ref_matches_gateway<T: ParentRefAccess>(
-    pr: &T,
-    route_ns: &str,
-    gateway_name: &str,
-    gateway_ns: &str,
-) -> bool {
-    pr.ref_name() == gateway_name
-        && pr
-            .ref_group()
-            .is_none_or(|g| g == "gateway.networking.k8s.io")
-        && pr.ref_kind().is_none_or(|k| k == "Gateway")
-        && pr.ref_namespace().unwrap_or(route_ns) == gateway_ns
+/// What a route's parentRef names of one Gateway's pass.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Named {
+    Gateway,
+    /// One of the ListenerSets naming the Gateway, by (namespace, name).
+    Set(String, String),
 }
 
-/// Check if any parentRef in the route targets the given gateway.
-pub(crate) fn route_targets_gateway<T: ParentRefAccess>(
-    parent_refs: &Option<Vec<T>>,
-    route_ns: &str,
-    gateway_name: &str,
-    gateway_ns: &str,
-) -> bool {
-    parent_refs.as_ref().is_some_and(|refs| {
-        refs.iter()
-            .any(|pr| parent_ref_matches_gateway(pr, route_ns, gateway_name, gateway_ns))
-    })
+/// What a route may attach to in one Gateway's pass: the Gateway, and the
+/// ListenerSets naming it, admitted or not (a ref to one not admitted is
+/// answered, not ignored).
+#[derive(Clone, Copy)]
+pub(crate) struct Parents<'a> {
+    pub gateway_name: &'a str,
+    pub gateway_ns: &'a str,
+    pub sets: &'a [(String, String)],
+}
+
+impl Parents<'_> {
+    /// What `pr`, a ref of a route in `route_ns`, names of these.
+    pub(crate) fn named<T: ParentRefAccess>(&self, pr: &T, route_ns: &str) -> Option<Named> {
+        if pr
+            .ref_group()
+            .is_some_and(|g| g != "gateway.networking.k8s.io")
+        {
+            return None;
+        }
+        let ns = pr.ref_namespace().unwrap_or(route_ns);
+        match pr.ref_kind().unwrap_or("Gateway") {
+            "Gateway" => (pr.ref_name() == self.gateway_name && ns == self.gateway_ns)
+                .then_some(Named::Gateway),
+            "ListenerSet" => self
+                .sets
+                .iter()
+                .any(|(set_ns, set)| set_ns == ns && set == pr.ref_name())
+                .then(|| Named::Set(ns.to_string(), pr.ref_name().to_string())),
+            _ => None,
+        }
+    }
+
+    /// Whether any parentRef of a route in `route_ns` names one of these.
+    pub(crate) fn targeted<T: ParentRefAccess>(
+        &self,
+        parent_refs: &Option<Vec<T>>,
+        route_ns: &str,
+    ) -> bool {
+        parent_refs
+            .iter()
+            .flatten()
+            .any(|pr| self.named(pr, route_ns).is_some())
+    }
+}
+
+/// Whether merged listener `listener` is of the object `named` names.
+pub(crate) fn listener_of(named: &Named, listener: &str) -> bool {
+    match (named, crate::kubernetes::listener_sets::owner(listener)) {
+        (Named::Gateway, None) => true,
+        (Named::Set(ns, set), Some(owner)) => owner.namespace == ns && owner.set == set,
+        _ => false,
+    }
 }

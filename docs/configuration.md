@@ -287,6 +287,20 @@ Standalone mode:
 - TCP and UDP routes use their first rule only.
 - Listeners on one port share its routes, whatever address each binds: HTTP, TCP, and HTTPS with TLS are three families, and two families on one port fail the load (`Protocol conflict`).
 
+## ListenerSets
+
+A ListenerSet adds listeners to a Gateway from another object, often another namespace.
+
+- A Gateway admits sets by `allowedListeners.namespaces.from`: none by default, `Same`, `All`, or `Selector` on the set's namespace labels.
+- An admitted set's listeners are served with the Gateway's own: same data planes, same addresses.
+- Precedence: the Gateway's listeners, then the sets by `creationTimestamp`, then by `{namespace}/{name}`.
+- A listener conflicting with one of an earlier object is `Conflicted` and not served; it takes none of its siblings with it. Two conflicting listeners of one object are both `Conflicted`.
+- A route reaches a set's listeners by a parentRef of kind `ListenerSet`, its `sectionName` the set's name for the listener. A parentRef to the Gateway selects the Gateway's own listeners only.
+- A set listener's `certificateRefs` default to the set's namespace and refer as kind `ListenerSet` from it: a Secret in any other namespace, the Gateway's included, needs a ReferenceGrant from `ListenerSet`.
+- A set's status: `Accepted=False` with `NotAllowed` when its Gateway does not admit it, `ListenersNotValid` when none of its listeners is accepted with its references resolved; `Programmed` once its valid listeners are.
+- The Gateway counts its accepted sets in `status.attachedListenerSets`.
+- Without the ListenerSet CRD installed, Gateways are served without sets.
+
 ## HTTPRoute Rules
 
 Kubernetes HTTPRoutes and the `httpRoutes` of a config file are checked by the same rules.

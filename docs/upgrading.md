@@ -16,6 +16,8 @@
 - With the experimental Gateway API CRDs, an HTTPRoute rule with `sessionPersistence` was served without it. It is now `Accepted=False`, reason `UnsupportedValue`.
 - So is one with an `ExternalAuth` filter. Until now such a route was never seen: it got no status, or, edited in, its last version went on being served.
 - The backend connect timeout (`backendTimeout`) defaults to 10 s, from 30 s: a backend that does not accept a connection fails over in a third of the time. A backend's answer still has 30 s, or a rule's `timeouts.backendRequest`.
+- ListenerSet is served: the controller's ClusterRole gains ListenerSet read and status patch, so apply this release's `deploy/install`.
+- A `Conflicted` listener's `Programmed=False` reason is its conflict, `HostnameConflict` or `ProtocolConflict`, instead of `Invalid`.
 
 ## From 0.2.1
 

@@ -46,16 +46,18 @@ pub(crate) fn is_route_allowed_by_listener(
             }
         }
     }
+    // A ListenerSet's listener is of the set's namespace.
+    let own_ns = super::listener_sets::namespace_of(&listener.name, gateway_ns);
     let allowed = match &listener.allowed_routes {
-        None => return route_ns == gateway_ns,
+        None => return route_ns == own_ns,
         Some(ar) => ar,
     };
     let namespaces = match &allowed.namespaces {
-        None => return route_ns == gateway_ns,
+        None => return route_ns == own_ns,
         Some(ns) => ns,
     };
     match &namespaces.from {
-        None | Some(GatewayListenersAllowedRoutesNamespacesFrom::Same) => route_ns == gateway_ns,
+        None | Some(GatewayListenersAllowedRoutesNamespacesFrom::Same) => route_ns == own_ns,
         Some(GatewayListenersAllowedRoutesNamespacesFrom::All) => true,
         Some(GatewayListenersAllowedRoutesNamespacesFrom::Selector) => {
             // A read of this namespace alone: a label elsewhere selects
@@ -121,6 +123,7 @@ pub(crate) fn is_route_allowed_by_listener(
 /// (NotAllowedByListeners > NoMatchingListenerHostname > NoMatchingParent).
 pub(crate) fn listeners_for_parent_ref<T: ParentRefAccess>(
     pr: &T,
+    named: &super::parent_ref::Named,
     listeners: &[GatewayListeners],
     gateway_ns: &str,
     route_ns: &str,
@@ -135,9 +138,16 @@ pub(crate) fn listeners_for_parent_ref<T: ParentRefAccess>(
     };
     let mut allowed = Vec::new();
     let mut best_reason: &'static str = "NoMatchingParent";
-    for listener in listeners {
+    // A ref to the Gateway selects its own listeners, a ref to a set the
+    // set's, by the name the set gave it.
+    let selected = listeners
+        .iter()
+        .filter(|l| super::parent_ref::listener_of(named, &l.name));
+    for listener in selected {
+        let own_name = super::listener_sets::owner(&listener.name)
+            .map_or(listener.name.as_str(), |o| o.listener);
         if let Some(section) = pr.ref_section_name() {
-            if section != listener.name {
+            if section != own_name {
                 continue;
             }
         }
