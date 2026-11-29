@@ -495,15 +495,48 @@ In Kubernetes mode these are not read from a file; the defaults apply.
 - Set `udpMaxSessions` to isolate listeners: each gets that many slots of its own.
 - Their caps then add up: keep the sum within a quarter of the fd limit.
 
+## GRPCRoute
+
+A GRPCRoute attaches to HTTP and HTTPS listeners, as an HTTPRoute does.
+
+gRPC is served h2 on the ports that have gRPC routes, whatever the [HTTP/2](#http2) opt-in:
+
+- A plain port takes h2c by prior knowledge, checked once per connection before its first request.
+- A TLS port offers ALPN `h2` to a client whose SNI names a hostname with gRPC routes on that port: exact, under a wildcard, or catch-all. A client with no SNI is offered it wherever the port serves gRPC.
+- Without `--http2`, other hostnames stay HTTP/1.1.
+- A hostname with both kinds is served h2: its HTTP requests go through the HTTP/2 bridge, at about twice the CPU per request.
+- Ports without gRPC routes are unchanged.
+
+Calls:
+
+- An h2 stream whose `content-type` is `application/grpc`, or one of its `+` forms, parameters allowed, goes to the gRPC routes only.
+- gRPC-Web is not gRPC here: its trailers are in the body, and it rides the bridge as HTTP.
+- A method match is a path match on `/{service}/{method}`, ranked by GRPCRoute's precedence.
+- No match is `UNIMPLEMENTED`, never an HTTP route. A backend that cannot be reached is `UNAVAILABLE`. Both are trailers-only answers.
+- Backends are spoken h2: over TLS, ALPN `h2`, when the port has a BackendTLSPolicy or `appProtocol: https` (unverified); h2c otherwise.
+- Each client connection has its own connection to each gRPC backend: a client that stops reading stalls only its own streams.
+- No timeout of the proxy's bounds a call: gRPC's deadlines are the client's. `backendTimeout` bounds the connect and the TLS and h2 handshakes.
+
+Refused, the route `Accepted=False` with reason `UnsupportedValue`:
+
+- a `RequestMirror` filter, or any filter but the two header modifiers;
+- a Gateway backend: it is reached over HTTP/1 behind a PROXY header;
+- `sessionPersistence`;
+- an `Exact` method match naming neither service nor method.
+
+A Service port that asks for PROXY protocol v2 is `UNAVAILABLE` to gRPC: one backend h2 connection carries many clients' calls.
+
 ## HTTP/2
 
 Opt-in via `portail dataplane --http2`, or `--http2` or
 `performance.http2: true` standalone. When enabled, TLS-terminate listeners advertise `h2` ahead of
 `http/1.1` via ALPN; the client's negotiation picks the protocol, so h1 and
 h2 clients share the same port. Plain-HTTP and passthrough listeners are
-unaffected, and with the flag off the data path is byte-for-byte unchanged.
+unaffected. With the flag off, ports without gRPC routes are unchanged;
+ports with them speak h2 for gRPC (see [GRPCRoute](#grpcroute)).
 
-Each h2 stream is bridged through the same HTTP/1.1 engine that serves h1
+Each h2 stream, but a gRPC call on a port with gRPC routes, is bridged
+through the same HTTP/1.1 engine that serves h1
 clients - routing, filters, timeouts, backend pooling, metrics, and access
 logs behave identically. The bridge costs one in-memory hop per direction,
 paid only by h2 connections. Negotiation volume is visible in
@@ -514,8 +547,8 @@ The streams of one h2 connection share one backend pool, like keepalive requests
 
 Limits to know about:
 
-- Trailers do not survive the bridge, so gRPC cannot ride it; GRPCRoute
-  support requires the future native h2 path.
+- Trailers do not survive the bridge: gRPC calls take a native h2 path
+  of their own, to an h2 backend (see [GRPCRoute](#grpcroute)).
 - WebSocket/CONNECT streams are refused over h2; h2-capable browsers fall
   back to HTTP/1.1 for WebSocket automatically. A refused stream gets
   `400` and counts in `portail_http_requests_rejected_total`, as an h1

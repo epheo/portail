@@ -9,14 +9,17 @@
 ## From 0.3.0
 
 - BackendTLSPolicy needs data planes of this release: an older one refuses a configuration carrying one and keeps serving its last. Managed data planes follow the controller's `--dataplane-image`; upgrade Unmanaged ones before writing a policy.
-- The controller's ClusterRole gains BackendTLSPolicy read and status patch, and ConfigMap read: apply this release's `deploy/install`.
+- Apply this release's `deploy/install`: the controller's ClusterRole gains read and status patch for GRPCRoute, BackendTLSPolicy and ListenerSet, and ConfigMap read.
 - A request mirror to a port with appProtocol `https` is sent over TLS: it went out in the clear.
 - A `CORS` filter on an HTTPRoute needs data planes of this release, for the same reason: an older one refuses the configuration and keeps serving its last. Until now such a route was `Accepted=False`, reason `UnsupportedValue`.
 - So does a rule's `retry`: until now the stanza was ignored, and a request was sent once. With data planes of this release a rule that has one retries, once by default, as the API defines it.
 - With the experimental Gateway API CRDs, an HTTPRoute rule with `sessionPersistence` was served without it. It is now `Accepted=False`, reason `UnsupportedValue`.
 - So is one with an `ExternalAuth` filter. Until now such a route was never seen: it got no status, or, edited in, its last version went on being served.
 - The backend connect timeout (`backendTimeout`) defaults to 10 s, from 30 s: a backend that does not accept a connection fails over in a third of the time. A backend's answer still has 30 s, or a rule's `timeouts.backendRequest`.
-- ListenerSet is served: the controller's ClusterRole gains ListenerSet read and status patch, so apply this release's `deploy/install`.
+- GRPCRoute is served: one naming a portail Gateway, ignored until now, attaches and gets its status.
+- It needs data planes of this release too: an older one refuses a configuration carrying one and keeps serving its last. Upgrade Unmanaged data planes before writing a GRPCRoute.
+- On a hostname with gRPC routes, TLS clients are offered h2 whatever `--http2`, and the hostname's HTTP requests then ride the h2 bridge. A plain port with gRPC routes takes h2c. Ports without gRPC routes are unchanged.
+- ListenerSet is served: a Gateway admits none until its `allowedListeners` says so.
 - A `Conflicted` listener's `Programmed=False` reason is its conflict, `HostnameConflict` or `ProtocolConflict`, instead of `Invalid`.
 
 ## From 0.2.1
