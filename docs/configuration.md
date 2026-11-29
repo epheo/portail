@@ -503,7 +503,7 @@ gRPC is served h2 on the ports that have gRPC routes, whatever the [HTTP/2](#htt
 
 - A plain port takes h2c by prior knowledge, checked once per connection before its first request.
 - A TLS port offers ALPN `h2` to a client whose SNI names a hostname with gRPC routes on that port: exact, under a wildcard, or catch-all. A client with no SNI is offered it wherever the port serves gRPC.
-- Other hostnames stay HTTP/1.1.
+- Without `--http2`, other hostnames stay HTTP/1.1.
 - A hostname with both kinds is served h2: its HTTP requests go through the HTTP/2 bridge, at about twice the CPU per request.
 - Ports without gRPC routes are unchanged.
 
@@ -513,7 +513,7 @@ Calls:
 - gRPC-Web is not gRPC here: its trailers are in the body, and it rides the bridge as HTTP.
 - A method match is a path match on `/{service}/{method}`, ranked by GRPCRoute's precedence.
 - No match is `UNIMPLEMENTED`, never an HTTP route. A backend that cannot be reached is `UNAVAILABLE`. Both are trailers-only answers.
-- Backends are spoken h2 whatever their port's `appProtocol`: h2c in the clear, ALPN `h2` over TLS under the port's BackendTLSPolicy.
+- Backends are spoken h2: over TLS, ALPN `h2`, when the port has a BackendTLSPolicy or `appProtocol: https` (unverified); h2c otherwise.
 - Each client connection has its own connection to each gRPC backend: a client that stops reading stalls only its own streams.
 - No timeout of the proxy's bounds a call: gRPC's deadlines are the client's. `backendTimeout` bounds the connect and the TLS and h2 handshakes.
 
