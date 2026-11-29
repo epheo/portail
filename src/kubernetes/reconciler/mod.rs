@@ -706,6 +706,16 @@ mod policy_tests {
 /// only the later of two indistinct listeners of different objects is
 /// rejected (ListenerSetSpec.listeners).
 pub(crate) fn listener_conflicts(listeners: &[GatewayListeners]) -> HashMap<&str, &'static str> {
+    fn reject<'a>(
+        conflicts: &mut HashMap<&'a str, &'static str>,
+        l: &'a GatewayListeners,
+        reason: &'static str,
+    ) {
+        let slot = conflicts.entry(l.name.as_str()).or_insert(reason);
+        if reason == "ProtocolConflict" {
+            *slot = reason;
+        }
+    }
     fn object(l: &GatewayListeners) -> Option<(&str, &str)> {
         crate::kubernetes::listener_sets::owner(&l.name).map(|o| (o.namespace, o.set))
     }
@@ -716,33 +726,52 @@ pub(crate) fn listener_conflicts(listeners: &[GatewayListeners]) -> HashMap<&str
         }
     }
     let udp = |l: &GatewayListeners| l.protocol == "UDP";
+    let conflict = |a: &GatewayListeners, b: &GatewayListeners| -> Option<&'static str> {
+        if a.port != b.port || udp(a) != udp(b) {
+            None
+        } else if family(&a.protocol) != family(&b.protocol) {
+            Some("ProtocolConflict")
+        } else if matches!(a.protocol.as_str(), "TCP" | "UDP") || a.hostname == b.hostname {
+            Some("HostnameConflict")
+        } else {
+            None
+        }
+    };
+    let mut conflicts: HashMap<&str, &'static str> = HashMap::new();
+    // Objects in precedence order, the Gateway's listeners first: one that
+    // loses to a listener of an earlier object is out before its own
+    // siblings are compared, so it takes none of them down with it.
     let served: Vec<&GatewayListeners> =
         listeners.iter().filter(|l| listener_is_served(l)).collect();
-    let mut conflicts: HashMap<&str, &'static str> = HashMap::new();
-    for (i, a) in served.iter().enumerate() {
-        for b in served[i + 1..]
-            .iter()
-            .filter(|b| b.port == a.port && udp(a) == udp(b))
-        {
-            let reason = if family(&a.protocol) != family(&b.protocol) {
-                "ProtocolConflict"
-            } else if matches!(a.protocol.as_str(), "TCP" | "UDP") || a.hostname == b.hostname {
-                "HostnameConflict"
-            } else {
-                continue;
-            };
-            let rejected: &[&&GatewayListeners] = if object(a) == object(b) {
-                &[a, b]
-            } else {
-                &[b]
-            };
-            for l in rejected {
-                let slot = conflicts.entry(l.name.as_str()).or_insert(reason);
-                if reason == "ProtocolConflict" {
-                    *slot = reason;
+    let mut kept: Vec<&GatewayListeners> = Vec::new();
+    for group in served.chunk_by(|a, b| object(a) == object(b)) {
+        let mut standing: Vec<&GatewayListeners> = Vec::new();
+        for l in group {
+            let lost: Vec<&'static str> = kept.iter().filter_map(|k| conflict(k, l)).collect();
+            if lost.is_empty() {
+                standing.push(l);
+            }
+            for reason in lost {
+                reject(&mut conflicts, l, reason);
+            }
+        }
+        let mut out = vec![false; standing.len()];
+        for (i, a) in standing.iter().enumerate() {
+            for (j, b) in standing.iter().enumerate().skip(i + 1) {
+                if let Some(reason) = conflict(a, b) {
+                    reject(&mut conflicts, a, reason);
+                    reject(&mut conflicts, b, reason);
+                    (out[i], out[j]) = (true, true);
                 }
             }
         }
+        kept.extend(
+            standing
+                .iter()
+                .zip(&out)
+                .filter(|(_, out)| !**out)
+                .map(|(l, _)| *l),
+        );
     }
     conflicts
 }

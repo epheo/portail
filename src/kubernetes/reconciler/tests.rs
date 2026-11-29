@@ -4296,3 +4296,36 @@ fn only_routed_cluster_ip_names_are_marked() {
         ["127.0.0.1.other-ns.svc"]
     );
 }
+
+/// ListenerSetProtocolConflict's layout: a set's listener losing to the
+/// Gateway's is out before its siblings are compared, and a later set's
+/// loses to an earlier set's; within one object both lose.
+#[test]
+fn a_listener_loses_to_an_earlier_object_before_its_siblings() {
+    let l = |name: &str, protocol: &str, hostname: Option<&str>| -> GatewayListeners {
+        serde_json::from_value(serde_json::json!({
+            "name": name, "port": 80, "protocol": protocol, "hostname": hostname,
+        }))
+        .unwrap()
+    };
+    let listeners = [
+        l("gw", "HTTP", Some("gw.example")),
+        l("ls/ns/a/web", "HTTP", Some("a.example")),
+        l("ls/ns/a/tcp", "TCP", None),
+        l("ls/ns/a/other", "HTTP", Some("other.example")),
+        l("ls/ns/b/other", "HTTP", Some("other.example")),
+        l("ls/ns/c/x", "HTTP", Some("same.example")),
+        l("ls/ns/c/y", "HTTP", Some("same.example")),
+    ];
+    let mut got: Vec<(&str, &str)> = listener_conflicts(&listeners).into_iter().collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            ("ls/ns/a/tcp", "ProtocolConflict"),
+            ("ls/ns/b/other", "HostnameConflict"),
+            ("ls/ns/c/x", "HostnameConflict"),
+            ("ls/ns/c/y", "HostnameConflict"),
+        ]
+    );
+}

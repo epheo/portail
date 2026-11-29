@@ -466,7 +466,13 @@ pub(super) fn validate_gateway(
             ls.programmed_message = "Programmed".into();
         } else {
             ls.programmed = false;
-            ls.programmed_reason = "Invalid".into();
+            // A conflict says so on Programmed too (ListenerSet conformance
+            // asks it of a set's listener; a Gateway's says the same).
+            ls.programmed_reason = if ls.conflicted {
+                ls.conflicted_reason.clone()
+            } else {
+                "Invalid".into()
+            };
             ls.programmed_message = if !ls.accepted {
                 "Listener not programmed due to acceptance failure".into()
             } else {

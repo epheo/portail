@@ -70,7 +70,11 @@ pub(super) fn desired(
             .flatten()
             .any(|c| c["type"] == cond && c["status"] == "True")
     };
-    let accepted: Vec<&Value> = listeners.iter().filter(|l| is(l, "Accepted")).collect();
+    // Valid: accepted, its references resolved (ListenerSetReferenceGrant).
+    let accepted: Vec<&Value> = listeners
+        .iter()
+        .filter(|l| is(l, "Accepted") && is(l, "ResolvedRefs"))
+        .collect();
     if accepted.is_empty() {
         let why = "No listener of this ListenerSet is valid";
         return status(
@@ -126,6 +130,7 @@ mod tests {
             "conditions": [
                 {"type": "Accepted", "status": flag(accepted), "reason": "x", "observedGeneration": 1},
                 {"type": "Programmed", "status": flag(programmed), "reason": "x", "observedGeneration": 1},
+                {"type": "ResolvedRefs", "status": "True", "reason": "x", "observedGeneration": 1},
             ],
         })
     }
