@@ -60,13 +60,23 @@ pub(crate) async fn serve_stream(
     ctx: Arc<H2Ctx>,
     routes: Arc<RouteTable>,
 ) {
+    let started = std::time::Instant::now();
     let (parts, body) = req.into_parts();
+    let access = crate::access_log::capture_fields(
+        parts.method.as_str(),
+        parts.uri.path(),
+        parts.uri.authority().map_or("", |a| a.as_str()),
+        started,
+        ctx.peer.ip(),
+        ctx.server_port,
+        ctx.is_tls,
+    );
     let Some(host) = parts.uri.authority().map(|a| a.host()) else {
         METRICS.http_requests_rejected_total.inc();
-        return answer(&mut respond, INTERNAL, "no authority");
+        return answer(&mut respond, INTERNAL, "no authority", access);
     };
     let Some(rule) = route(&routes, host, &parts, ctx.server_port) else {
-        return answer(&mut respond, UNIMPLEMENTED, "no route");
+        return answer(&mut respond, UNIMPLEMENTED, "no route", access);
     };
     rule.requests.fetch_add(1, Ordering::Relaxed);
     ctx.listener_stats.http_requests.inc();
@@ -75,22 +85,22 @@ pub(crate) async fn serve_stream(
         .select_healthy_weighted_backend(rule, &ctx.health)
         .map(|index| &rule.backends[index])
     else {
-        return answer(&mut respond, UNAVAILABLE, "no backend");
+        return answer(&mut respond, UNAVAILABLE, "no backend", access);
     };
     match backend.action {
         BackendAction::Forward => {}
-        BackendAction::Reject => return answer(&mut respond, INTERNAL, "backend refused"),
+        BackendAction::Reject => return answer(&mut respond, INTERNAL, "backend refused", access),
         // A PROXY header goes on a connection of one client's: a backend's
         // h2 connection carries many.
         BackendAction::ForwardProxied | BackendAction::Unavailable => {
-            return answer(&mut respond, UNAVAILABLE, "backend unavailable")
+            return answer(&mut respond, UNAVAILABLE, "backend unavailable", access)
         }
     }
     let request = match backend_request(&parts, rule, backend, &ctx) {
         Ok(request) => request,
         Err(e) => {
             debug!("gRPC request from {} not forwardable: {}", ctx.peer, e);
-            return answer(&mut respond, INTERNAL, "request not forwardable");
+            return answer(&mut respond, INTERNAL, "request not forwardable", access);
         }
     };
     // A connect waits out the client's reset: its slot frees on it.
@@ -98,21 +108,24 @@ pub(crate) async fn serve_stream(
     let ready = unless_reset(connected, |cx| respond.poll_reset(cx));
     let mut send = match ready.await {
         Ok(Ok(send)) => send,
-        Ok(Err(why)) => return answer(&mut respond, UNAVAILABLE, why),
-        Err(_) => return,
+        Ok(Err(why)) => return answer(&mut respond, UNAVAILABLE, why, access),
+        Err(_) => return crate::access_log::emit_grpc(access, 0, None, None),
     };
     let ended = body.is_end_stream();
     let (response, to_backend) = match send.send_request(request, ended) {
         Ok(sent) => sent,
         Err(e) => {
             debug!("gRPC request to {} failed: {}", backend.socket_addr, e);
-            return answer(&mut respond, UNAVAILABLE, "backend failed");
+            return answer(&mut respond, UNAVAILABLE, "backend failed", access);
         }
     };
 
     // The client's messages go on while the backend answers: a streaming
     // call's answer may begin before its request ends. The answer's end ends
     // the call: what the client still sends is dropped with its stream.
+    // What the call ended with, for its log line: the status sent, 0 for
+    // none, and the backend's grpc-status.
+    let (mut status, mut grpc_status) = (0, None);
     let downloaded = {
         let mut upload = std::pin::pin!(async move {
             if !ended {
@@ -127,9 +140,13 @@ pub(crate) async fn serve_stream(
                 apply_mods(&mut head.headers, &mods);
             }
             let ended = body.is_end_stream();
+            // Trailers only: the status is in the head.
+            let in_head = ended.then(|| status_of(&head.headers)).flatten();
+            let sent = head.status.as_u16();
             let to_client = respond.send_response(http::Response::from_parts(head, ()), ended)?;
+            (status, grpc_status) = (sent, in_head);
             if !ended {
-                pump(body, to_client).await?;
+                grpc_status = pump(body, to_client).await?;
             }
             Ok::<_, anyhow::Error>(())
         });
@@ -156,6 +173,16 @@ pub(crate) async fn serve_stream(
             .unwrap_or(h2::Reason::INTERNAL_ERROR);
         respond.send_reset(reason);
     }
+    crate::metrics::REQUEST_DURATION.observe(started.elapsed());
+    crate::access_log::emit_grpc(access, status, grpc_status, Some(backend.socket_addr));
+}
+
+/// A head's or trailers' `grpc-status`.
+fn status_of(headers: &HeaderMap) -> Option<u16> {
+    std::str::from_utf8(headers.get("grpc-status")?.as_bytes())
+        .ok()?
+        .parse()
+        .ok()
 }
 
 /// The rule a gRPC request takes, by its host and `/{service}/{method}`
@@ -178,7 +205,12 @@ fn route<'a>(
 }
 
 /// An answer of the proxy's own, trailers only: the call ends with `code`.
-fn answer(respond: &mut h2::server::SendResponse<Bytes>, code: u8, message: &'static str) {
+fn answer(
+    respond: &mut h2::server::SendResponse<Bytes>,
+    code: u8,
+    message: &'static str,
+    access: Option<Box<crate::access_log::AccessCapture>>,
+) {
     let response = http::Response::builder()
         .header(http::header::CONTENT_TYPE, "application/grpc")
         .header("grpc-status", u16::from(code))
@@ -186,6 +218,7 @@ fn answer(respond: &mut h2::server::SendResponse<Bytes>, code: u8, message: &'st
         .body(())
         .expect("a static head");
     let _ = respond.send_response(response, true);
+    crate::access_log::emit_grpc(access, 200, Some(code.into()), None);
 }
 
 /// The request as the backend gets it: the client's, with the rule's and
@@ -266,9 +299,13 @@ fn apply_mods(headers: &mut HeaderMap, mods: &HeaderModifications<'_>) {
 }
 
 /// Every frame of `from` sent on to `to` under `to`'s flow control, then
-/// its trailers or its end. A frame's window is given back to the sender
-/// only once it is sent on: a reader that stops reading holds the writer.
-async fn pump(mut from: h2::RecvStream, mut to: h2::SendStream<Bytes>) -> Result<(), h2::Error> {
+/// its trailers or its end, and the trailers' grpc-status. A frame's window
+/// is given back to the sender only once it is sent on: a reader that stops
+/// reading holds the writer.
+async fn pump(
+    mut from: h2::RecvStream,
+    mut to: h2::SendStream<Bytes>,
+) -> Result<Option<u16>, h2::Error> {
     while let Some(chunk) = from.data().await {
         let mut chunk = chunk?;
         let read = chunk.len();
@@ -286,8 +323,12 @@ async fn pump(mut from: h2::RecvStream, mut to: h2::SendStream<Bytes>) -> Result
         from.flow_control().release_capacity(read)?;
     }
     match from.trailers().await? {
-        Some(trailers) => to.send_trailers(trailers),
-        None => to.send_data(Bytes::new(), true),
+        Some(trailers) => {
+            let status = status_of(&trailers);
+            to.send_trailers(trailers)?;
+            Ok(status)
+        }
+        None => to.send_data(Bytes::new(), true).map(|()| None),
     }
 }
 

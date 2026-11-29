@@ -139,7 +139,9 @@ response, in a data plane or standalone:
 
 `host` is the request's Host header; `backend` is `null` for responses the
 proxy answered itself (redirects, direct errors); `duration_us` runs from
-headers-complete to the response leaving the proxy. Method, path, and host
+headers-complete to the response leaving the proxy. A gRPC call's line also
+carries `grpc_status`, the code it ended with, and is written however the
+call ends: one reset before its answer has `status` 0 and no `grpc_status`. Method, path, and host
 are attacker-controlled and JSON-escaped. The log never slows the data
 path: lines go to a dedicated writer through a bounded queue, and a sink
 slower than the request rate sheds lines, counted in
