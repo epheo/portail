@@ -136,6 +136,14 @@ fn wait_serving(dp: &DataPlane, port: u16, body: &str) {
     }
 }
 
+fn wait_logged(dp: &DataPlane, needle: &str) {
+    assert!(
+        dp.process.wait_logged(needle, SETTLE),
+        "never logged {needle:?}:\n{}",
+        dp.process.output()
+    );
+}
+
 fn refuses(port: u16) -> bool {
     TcpStream::connect(("127.0.0.1", port)).is_err()
 }
@@ -280,11 +288,7 @@ fn a_backend_is_verified_as_the_snapshot_says() {
     wait_serving(&dp, ok, "verified");
     let (status, _) = get(refused, "/").unwrap();
     assert_eq!(status, 502, "{}", dp.process.output());
-    assert!(
-        dp.process.output().contains("invalid peer certificate"),
-        "{}",
-        dp.process.output()
-    );
+    wait_logged(&dp, "invalid peer certificate");
 }
 
 /// A new version is applied; an unchanged one loops on 204s; a 404 closes
@@ -511,15 +515,7 @@ fn an_apiserver_refusal_is_a_configuration_error() {
     let stub = ControllerStub::start(SHORT_HOLD, Mode::Serve(None));
     let apiserver = ApiserverStub::start(PROXY_PREFIX, "api-token", stub.addr);
     let (dp, _api) = start_proxied_dataplane(&stub, &apiserver, "another-token");
-    let deadline = Instant::now() + SETTLE;
-    while !dp.process.output().contains("configuration error") {
-        assert!(
-            Instant::now() < deadline,
-            "no configuration error logged:\n{}",
-            dp.process.output()
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    wait_logged(&dp, "configuration error");
     assert_eq!(dp.readyz(), Some(503));
     assert!(stub.requests().is_empty(), "nothing reached the controller");
 }
