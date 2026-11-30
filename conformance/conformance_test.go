@@ -26,7 +26,7 @@ const (
 	clusterName       = "portail"
 	gatewayAPIVersion = "v1.7.0"
 	// scripts/release.sh sets it; publish.yml refuses a tag it does not match.
-	portailVersion = "v0.3.0"
+	portailVersion = "v0.4.0"
 	portailImage   = "ghcr.io/epheo/portail:latest"
 	controllerNS   = "portail-system"
 )

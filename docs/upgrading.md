@@ -5,9 +5,15 @@
 - A controller drops the conditions of its own domain (`portail.epheo.eu/...`) it no longer writes on its first pass.
 - One released before that, such as 0.2.1, leaves them as they were. After downgrading to it, a GatewayClass keeps a stale `portail.epheo.eu/GatewaysIsolated=True` that a console may trust.
 - Remove it by hand, `kubectl patch gatewayclass <name> --subresource=status --type=json -p '[{"op":"remove","path":"/status/conditions/<index>"}]'`, or edit the class so the older controller rewrites its conditions.
+- 0.3.0 and older watch TLSRoute, TCPRoute and UDPRoute at alpha versions: downgrading to one needs the experimental channel's CRDs, the only ones that still serve them.
+- An older controller ignores GRPCRoute and ListenerSet: their traffic stops, and their statuses stay as last written.
 
 ## From 0.3.0
 
+- Install Gateway API CRDs v1.7.0 first, standard or experimental channel. TLSRoute, TCPRoute and UDPRoute are watched at v1, which v1.4.1 does not serve: there these routes wait for their CRD, unserved, while HTTPRoute is served.
+- The experimental channel serves both: 0.3.0 runs on it, so its CRDs can go first with 0.3.0 still running.
+- The standard channel serves those kinds at v1 only: manifests written as `v1alpha2` or `v1alpha3` are refused on it. Rewrite them as `v1`, or keep the experimental channel.
+- v1.7.0 installs ValidatingAdmissionPolicy `safe-upgrades.gateway.networking.k8s.io`: it refuses Gateway API CRDs older than v1.5, and experimental over standard. Reverting to v1.4.1 CRDs means deleting it first.
 - BackendTLSPolicy needs data planes of this release: an older one refuses a configuration carrying one and keeps serving its last. Managed data planes follow the controller's `--dataplane-image`; upgrade Unmanaged ones before writing a policy.
 - Apply this release's `deploy/install`: the controller's ClusterRole gains read and status patch for GRPCRoute, BackendTLSPolicy and ListenerSet, and ConfigMap read.
 - A request mirror to a port with appProtocol `https` is sent over TLS: it went out in the clear.
