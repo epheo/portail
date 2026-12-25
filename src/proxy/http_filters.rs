@@ -10,7 +10,7 @@ use tokio::net::TcpStream;
 
 use crate::logging::warn;
 use crate::proxy::http_parser::{is_forwarding_claim, StripSpans};
-use crate::routing::{HttpFilter, HttpHeader, URLRewritePath};
+use crate::routing::{Backend, HttpFilter, HttpHeader, HttpRouteRule, URLRewritePath};
 
 /// Borrowed header modification parameters — zero per-request allocation.
 /// References point into the `Arc<Vec<...>>` fields in `HttpFilter` variants.
@@ -542,6 +542,16 @@ pub fn extract_header_mods<'a>(
     None
 }
 
+/// The response modifiers of a request answered by `backend`, in the order
+/// they apply: the rule's last, whose word is final, as the answer meets it
+/// last.
+pub fn response_header_mods<'a>(
+    rule: &'a HttpRouteRule,
+    backend: &'a Backend,
+) -> [Option<HeaderModifications<'a>>; 2] {
+    [&backend.filters, &rule.filters].map(|filters| extract_header_mods(filters, true))
+}
+
 /// Extract URL rewrite parameters from rule filters. Only a prefix
 /// replacement allocates: the rest is the rule's, borrowed.
 pub fn extract_url_rewrite<'a>(
@@ -696,7 +706,10 @@ fn apply_header_mods_inner(
                 .enumerate()
                 .find(|(_, h)| h.name.as_bytes().eq_ignore_ascii_case(name))
             {
-                set_applied[idx] = true;
+                // One line for all the header had.
+                if std::mem::replace(&mut set_applied[idx], true) {
+                    continue;
+                }
                 out.extend_from_slice(set_header.name.as_bytes());
                 out.extend_from_slice(b": ");
                 out.extend_from_slice(set_header.value.as_bytes());
@@ -1456,6 +1469,28 @@ mod tests {
         let result_str = std::str::from_utf8(&result).unwrap();
         assert!(result_str.contains("Server: portail"));
         assert!(!result_str.contains("old-server"));
+    }
+
+    /// `set` overwrites the header, however many lines it came in: each
+    /// became one with the value.
+    #[test]
+    fn a_set_header_is_left_once() {
+        let headers = b"HTTP/1.1 200 OK\r\nVary: a\r\nX: 1\r\nvary: b\r\nVARY: c\r\n\r\n";
+        let header = |name: &str, value: &str| HttpHeader {
+            name: name.to_string(),
+            value: value.to_string(),
+        };
+        let mods = HeaderModifications {
+            add: &[header("Vary", "added")],
+            set: &[header("Vary", "set"), header("X", "2")],
+            remove: &[],
+        };
+        let mut out = Vec::new();
+        apply_response_header_mods(headers, &mods, &mut out);
+        assert_eq!(
+            std::str::from_utf8(&out).unwrap(),
+            "HTTP/1.1 200 OK\r\nVary: set\r\nX: 2\r\nVary: added\r\n\r\n"
+        );
     }
 
     /// A copy goes out as a request to that backend would, or not at

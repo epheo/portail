@@ -28,7 +28,7 @@ use crate::metrics::METRICS;
 use crate::proxy::backend_pool::{connect_tcp, BackendProto, ConnectError};
 use crate::proxy::h2_bridge::{unless_reset, H2Ctx};
 use crate::proxy::health::HealthRegistry;
-use crate::proxy::http_filters::{extract_header_mods, HeaderModifications};
+use crate::proxy::http_filters::{extract_header_mods, response_header_mods, HeaderModifications};
 use crate::proxy::http_parser::is_forwarding_claim;
 use crate::routing::{Backend, BackendAction, HttpRouteRule, RouteTable};
 
@@ -145,7 +145,7 @@ pub(crate) async fn serve_stream(
         let mut download = std::pin::pin!(async {
             let response = unless_reset(response, |cx| respond.poll_reset(cx)).await?;
             let (mut head, body) = response.into_parts();
-            if let Some(mods) = response_mods(rule, backend) {
+            for mods in response_header_mods(rule, backend).into_iter().flatten() {
                 apply_mods(&mut head.headers, &mods);
             }
             let ended = body.is_end_stream();
@@ -280,14 +280,6 @@ fn backend_request(
         apply_mods(headers, &mods);
     }
     Ok(request)
-}
-
-/// The rule's response modifier, else its backend's, as HTTP/1 takes one.
-fn response_mods<'a>(
-    rule: &'a HttpRouteRule,
-    backend: &'a Backend,
-) -> Option<HeaderModifications<'a>> {
-    extract_header_mods(&rule.filters, true).or_else(|| extract_header_mods(&backend.filters, true))
 }
 
 /// A header modifier applied to h2 headers: remove, then set, then add, as
@@ -680,7 +672,13 @@ mod tests {
                 "rules": [{
                     "matches": [{"method": {"service": "test.Echo"}}],
                     "filters": filters,
-                    "backendRefs": [{"name": backend.ip().to_string(), "port": backend.port()}]
+                    "backendRefs": [{
+                        "name": backend.ip().to_string(),
+                        "port": backend.port(),
+                        "filters": [{"type": "ResponseHeaderModifier", "responseHeaderModifier": {
+                            "add": [{"name": "x-backend-added", "value": "yes"}]
+                        }}]
+                    }]
                 }]
             }]
         }))
@@ -786,6 +784,7 @@ mod tests {
         let response = within(response).await.unwrap();
         assert_eq!(response.status(), 200);
         assert_eq!(response.headers()["x-added"], "yes");
+        assert_eq!(response.headers()["x-backend-added"], "yes");
         let mut answer = response.into_body();
         let mut got = Vec::new();
         while let Some(chunk) = within(answer.data()).await {

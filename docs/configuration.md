@@ -179,6 +179,9 @@ URLRewrite and RequestRedirect path modifiers replace the path only. The
 query string is kept as sent, in the forwarded request and in a
 redirect's `Location`.
 
+- A RequestRedirect without `port` goes to its `scheme`'s well-known port, 80 or 443. Without `scheme` either, to the listener's.
+- A ResponseHeaderModifier on a backendRef applies before the rule's: where both set a header, the rule's value stays.
+
 ## Rate Limiting
 
 Per-client token bucket, attached per listener. Clients are keyed by source

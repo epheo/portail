@@ -13,6 +13,9 @@
 - An HTTPS listener whose Gateway sets a client certificate `validation` in `spec.tls.frontend` was served to any client. It is now `Accepted=False`, reason `UnsupportedValue`, and closed, in mode `AllowInsecureFallback` too.
 - Find them first: `kubectl get gateways -A -o json | jq -r '.items[] | select(.spec.tls.frontend) | "\(.metadata.namespace)/\(.metadata.name)"'`.
 
+- A RequestRedirect with `scheme` and no `port` goes to that scheme's well-known port, 80 or 443. It kept the listener's when the request came by the same scheme. To keep a port such as 8443, write `port`.
+- A ResponseHeaderModifier on a backendRef now applies when its rule has one too.
+
 ## From 0.3.0
 
 - Install Gateway API CRDs v1.7.0 first, standard or experimental channel. TLSRoute, TCPRoute and UDPRoute are watched at v1, which v1.4.1 does not serve: there these routes wait for their CRD, unserved, while HTTPRoute is served.
