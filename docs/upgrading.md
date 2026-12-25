@@ -18,6 +18,7 @@
 - Where two entries of a `set` name one header, in any case, the first counts. HTTP/1 sent both, gRPC the last. Two of `Host` were refused, and still are by an older data plane: upgrade it before writing them.
 - A rule's `timeouts.backendRequest` runs to the answer's last byte. It stopped at the first: a download or a stream that outlasts it is now cut. Raise it there, or unset it.
 - `backendRequest: 0s` is no limit. It meant the default, 30 s to the first byte.
+- A request mirror's backend now does its work: its connection closed as soon as the copy was sent, and many servers cancel a request then. Expect more load on it.
 - A backendRef's `weight` is its share of the traffic. Each of its addresses had all of it: a headless Service of three pods drew three times its share.
 
 ## From 0.3.0

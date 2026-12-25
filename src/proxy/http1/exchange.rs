@@ -439,10 +439,7 @@ pub(super) async fn proxy_http_request(
         // Both are Some iff has_mirrors: pairing them here keeps any fallback to
         // the raw (unsanitized) client headers structurally impossible.
         if let (Some(body), Some(header_bytes)) = (&mirror_body, &mirror_header_data) {
-            let mut full_request = Vec::with_capacity(header_bytes.len() + body.len());
-            full_request.extend_from_slice(header_bytes);
-            full_request.extend_from_slice(body);
-            dispatch_mirrors(&rule.filters, &full_request);
+            dispatch_mirrors(&rule.filters, header_bytes, body);
             once.mirrored = true;
         }
 
@@ -2667,6 +2664,28 @@ mod tests {
         }
         _engine.await.unwrap().unwrap();
         assert_eq!(copies.load(Ordering::SeqCst), 1);
+    }
+
+    /// An HTTP/1.0 client asking to keep the connection open gets a close it
+    /// is told of: it was left open unsaid, and the client waited for its
+    /// end. No interim answer either, which HTTP/1.0 does not know.
+    #[tokio::test]
+    async fn an_http_1_0_client_gets_its_answer_and_the_close() {
+        let (addr, _rx) = backend(OK.as_bytes()).await;
+        for (host, status) in [("a.test", "200"), ("nope.test", "404")] {
+            let request = format!(
+                "POST / HTTP/1.0\r\nHost: {host}\r\nConnection: keep-alive\r\n\
+                 Expect: 100-continue\r\nContent-Length: 2\r\n\r\nhi"
+            );
+            let (mut client, _task) = serve(routes(addr));
+            client.write_all(request.as_bytes()).await.unwrap();
+            let mut out = Vec::new();
+            let ended = tokio::time::timeout(Duration::from_secs(4), client.read_to_end(&mut out));
+            ended.await.expect("left open").unwrap();
+            let out = String::from_utf8(out).unwrap();
+            assert!(out.starts_with(&format!("HTTP/1.1 {status} ")), "{out}");
+            assert!(out.contains("\r\nConnection: close\r\n"), "{out}");
+        }
     }
 
     /// Doubled from the base, at most ten times it, and never under half

@@ -426,6 +426,7 @@ In Kubernetes mode, HTTP, TCP, UDP and TLS passthrough backends and `RequestMirr
 - Headless: every ready pod DNS returns, on the `targetPort`, as DNS carries no port. A named `targetPort` is read from the Service's EndpointSlices.
 - ExternalName: its external name, on the Service port, at one address of the set each pod picks by hash, so pods spread over the set.
 - A mirror sends its copies to one address: the smallest the Service resolves to.
+- A copy goes out with `Connection: close` and waits for its answer, which is dropped. It has 5 s in all: past them its connection closes, and a server may then cancel the work.
 - These single addresses change only when the address set does; a reordered DNS answer changes nothing.
 
 ## Backend TLS
