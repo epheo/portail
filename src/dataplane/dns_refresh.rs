@@ -1,15 +1,15 @@
 //! DNS-layer refresh of resolved backends (STRICT_DNS-style).
 //!
-//! Each portail pod serves a single Gateway and resolves backend Service FQDNs
-//! to all of their A-records at config-build time
-//! (see [`crate::routing::Backend::all_with_weight`]). Headless pods come and go
-//! without any Gateway/Route/EndpointSlice change, so freshness is bounded by
-//! DNS, not the apiserver: this task periodically re-runs `to_route_table()`
-//! (which re-resolves every FQDN) and swaps the live route table **only when the
-//! resolved address set actually changes**.
+//! Each portail pod serves a single Gateway and dials every address its
+//! backends' names resolve to. Headless pods come and go without any
+//! Gateway/Route/EndpointSlice change, so freshness is bounded by DNS, not the
+//! apiserver: this task asks again, on an interval, for each name the live table
+//! was built from, and builds and swaps a new table **only when a name's set of
+//! addresses changed**. A name DNS does not answer for keeps its last addresses
+//! (see [`Answers`]): an outage of DNS is not one of the backends.
 //!
 //! It deliberately reuses the existing `Arc<ArcSwap<RouteTable>>` swap that
-//! already backs config reload — a DNS change triggers the same atomic swap an
+//! already backs config reload - a DNS change triggers the same atomic swap an
 //! apply would, with no apiserver call and no hot-path change (every
 //! resolved address is an ordinary fixed-`socket_addr` backend). Health state is
 //! keyed by `socket_addr` and lives outside the table: a swap prunes the pods
@@ -28,22 +28,63 @@
 //! From two cells, a tick could pair an older config with a newer table and
 //! CAS a table built from the older config into place.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use tokio_util::sync::CancellationToken;
 
+use crate::config::core::BuildPolicy;
 use crate::config::PortailConfig;
+use crate::dns::{Answers, LookupError};
 use crate::logging::{debug, info, warn};
 use crate::metrics::METRICS;
 use crate::proxy::health::HealthRegistry;
 use crate::routing::RouteTable;
 
-/// A config and the route table the Applier built from it.
+/// A config, and the route table built from it and from `answers`.
 pub struct Published {
     pub config: Arc<PortailConfig>,
     pub table: Arc<RouteTable>,
+    pub answers: Arc<Answers>,
+}
+
+impl Published {
+    /// Build `config`'s table, a name that `resolve` gets no answer for at
+    /// its `last` addresses. Blocks: DNS, and regex compilation.
+    pub(super) fn build(
+        config: Arc<PortailConfig>,
+        last: &Answers,
+        resolve: impl Fn(&str, u16) -> Result<Vec<SocketAddr>, LookupError>,
+    ) -> anyhow::Result<Self> {
+        let mut answers = Answers::default();
+        let table = config.build_route_table(BuildPolicy::Lenient, &mut |name, port| {
+            Ok(answers.ask(last, name, port, &resolve)?)
+        })?;
+        Ok(Self {
+            config,
+            table: Arc::new(table),
+            answers: Arc::new(answers),
+        })
+    }
+
+    /// This config built on what DNS says now. `None`: every name has the
+    /// addresses it had, and nothing was built. Blocks, as
+    /// [`build`](Self::build) does.
+    fn refreshed(
+        &self,
+        resolve: impl Fn(&str, u16) -> Result<Vec<SocketAddr>, LookupError>,
+    ) -> anyhow::Result<Option<Self>> {
+        let now = self.answers.again(resolve);
+        if now.same_sets(&self.answers) {
+            return Ok(None);
+        }
+        Self::build(self.config.clone(), &Answers::default(), |name, port| {
+            now.get(name, port)
+        })
+        .map(Some)
+    }
 }
 
 /// Spawn the background DNS-refresh task.
@@ -92,17 +133,15 @@ pub fn spawn_dns_refresh(
             let Some(pair) = published.load_full() else {
                 continue;
             };
-            let cfg = pair.config.clone();
-
-            // to_route_table() does blocking DNS resolution + regex compilation;
-            // keep it off the async runtime. Each pod rebuilds only its own
-            // Gateway's table, so this is cheap.
-            // TODO(dns-refresh-cost): the common no-change tick still recompiles
-            // every path/header regex just to discard the rebuild on a matching
-            // signature. Split "re-resolve addresses" from "rebuild table" so an
-            // unchanged address set skips regex compilation entirely.
-            let built = match tokio::task::spawn_blocking(move || cfg.to_route_table()).await {
-                Ok(Ok(table)) => table,
+            let was = pair.clone();
+            let refreshed =
+                tokio::task::spawn_blocking(move || was.refreshed(crate::dns::resolve)).await;
+            let built = match refreshed {
+                Ok(Ok(Some(built))) => built,
+                Ok(Ok(None)) => {
+                    METRICS.dns_refresh_unchanged_total.inc();
+                    continue;
+                }
                 Ok(Err(e)) => {
                     warn!(
                         "DNS refresh: route-table rebuild failed, keeping current table: {}",
@@ -127,7 +166,6 @@ pub fn spawn_dns_refresh(
                     METRICS.dns_refresh_superseded_total.inc();
                     debug!("DNS refresh: an apply swapped concurrently; dropping re-resolved table")
                 }
-                SwapOutcome::Unchanged => METRICS.dns_refresh_unchanged_total.inc(),
             }
         }
     });
@@ -136,48 +174,32 @@ pub fn spawn_dns_refresh(
 /// Outcome of one DNS-refresh swap attempt.
 #[derive(Debug, PartialEq, Eq)]
 enum SwapOutcome {
-    /// Resolved backend set unchanged since the snapshot — no swap.
-    Unchanged,
     /// Re-resolved table installed.
     Swapped,
     /// A concurrent writer (the Applier) swapped first — re-resolve dropped.
     Superseded,
 }
 
-/// Install `built`, re-resolved from `pair.config`, in place of `pair.table`,
-/// but only if (a) the resolved backend set actually changed and (b) no other
-/// writer swapped in the meantime.
+/// Install `built`, refreshed from `pair`, in place of `pair`, but only if no
+/// other writer swapped in the meantime.
 ///
 /// The compare-and-swap against `pair.table` is what stops a slow re-resolve
 /// from clobbering a fresh apply: if the Applier stored a newer table
 /// while we were resolving, the CAS leaves it in place and we drop our
-/// (now-stale) rebuild. The pair is an immutable snapshot, so its
-/// `dns_signature` is stable; comparing against it detects DNS drift relative
-/// to what was live at snapshot time. A churny resolver that merely reorders
-/// records is a no-op (the signature is order-independent).
+/// (now-stale) rebuild.
 fn apply_refresh(
     published: &ArcSwapOption<Published>,
     routes: &ArcSwap<RouteTable>,
     pair: &Arc<Published>,
-    built: RouteTable,
+    built: Published,
 ) -> SwapOutcome {
-    if built.dns_signature() == pair.table.dns_signature() {
-        return SwapOutcome::Unchanged;
-    }
-    let built = Arc::new(built);
-    let prev = routes.compare_and_swap(&pair.table, built.clone());
+    let prev = routes.compare_and_swap(&pair.table, built.table.clone());
     if !Arc::ptr_eq(&pair.table, &prev) {
         return SwapOutcome::Superseded;
     }
-    // The next tick must compare against the table now live. An apply
+    // The next tick must compare against what is now live. An apply
     // that published since keeps its newer pair.
-    published.compare_and_swap(
-        &Some(pair.clone()),
-        Some(Arc::new(Published {
-            config: pair.config.clone(),
-            table: built,
-        })),
-    );
+    published.compare_and_swap(&Some(pair.clone()), Some(Arc::new(built)));
     SwapOutcome::Swapped
 }
 
@@ -185,28 +207,63 @@ fn apply_refresh(
 mod tests {
     use super::*;
 
-    fn table_with_tcp_backend(ip: &str) -> RouteTable {
-        let mut t = RouteTable::new();
-        t.add_tcp_route(
-            7000,
-            vec![crate::routing::Backend::new(ip.to_string(), 8001).unwrap()],
-        );
-        t
+    /// Two hostnames, each to its own Service.
+    fn config() -> Arc<PortailConfig> {
+        let route = |host: &str, backend: &str| {
+            serde_json::json!({
+                "parentRefs": [{"name": "g", "sectionName": "h"}],
+                "hostnames": [host],
+                "rules": [{"backendRefs": [{"name": backend, "port": 8001}]}]
+            })
+        };
+        let config = serde_json::json!({
+            "gateway": {"name": "g", "listeners": [{"name": "h", "protocol": "HTTP", "port": 80}]},
+            "httpRoutes": [route("a.example", "a.svc"), route("b.example", "b.svc")]
+        });
+        Arc::new(serde_json::from_value(config).unwrap())
     }
 
-    /// The cells as an apply leaves them: `table` live and published with
-    /// the config it was built from.
-    fn reconciled(
-        ip: &str,
+    type Found = Result<Vec<SocketAddr>, LookupError>;
+
+    /// DNS answering `a` for a.svc and `b` for b.svc.
+    fn dns(a: &'static [u8], b: &'static [u8]) -> impl Fn(&str, u16) -> Found {
+        move |name, port| {
+            let ips = if name == "a.svc" { a } else { b };
+            Ok(ips.iter().map(|&i| ([10, 0, 0, i], port).into()).collect())
+        }
+    }
+
+    fn down(_: &str, _: u16) -> Found {
+        Err(LookupError::NoAnswer("SERVFAIL".into()))
+    }
+
+    fn gone(_: &str, _: u16) -> Found {
+        Err(LookupError::NoAddress("NXDOMAIN".into()))
+    }
+
+    fn built(resolve: impl Fn(&str, u16) -> Found) -> Published {
+        Published::build(config(), &Answers::default(), resolve).unwrap()
+    }
+
+    /// Where `host`'s requests go, in address order.
+    fn backends(table: &RouteTable, host: &str) -> Vec<String> {
+        let rule = table
+            .find_http_route(host, "GET", "/", &[], "", 80)
+            .unwrap();
+        let mut addrs: Vec<_> = rule.backends.iter().map(|b| b.socket_addr).collect();
+        addrs.sort();
+        addrs.iter().map(ToString::to_string).collect()
+    }
+
+    /// The cells as an apply leaves them.
+    fn applied(
+        published: Published,
     ) -> (
         ArcSwapOption<Published>,
         ArcSwap<RouteTable>,
         Arc<Published>,
     ) {
-        let pair = Arc::new(Published {
-            config: Arc::new(PortailConfig::default()),
-            table: Arc::new(table_with_tcp_backend(ip)),
-        });
+        let pair = Arc::new(published);
         (
             ArcSwapOption::new(Some(pair.clone())),
             ArcSwap::new(pair.table.clone()),
@@ -215,31 +272,76 @@ mod tests {
     }
 
     #[test]
-    fn unchanged_set_does_not_swap() {
-        let (published, routes, pair) = reconciled("10.0.0.1");
-        // Re-resolve returns the same address set → no swap, same table instance.
-        let built = table_with_tcp_backend("10.0.0.1");
-        assert_eq!(
-            apply_refresh(&published, &routes, &pair, built),
-            SwapOutcome::Unchanged
-        );
-        assert!(Arc::ptr_eq(&routes.load_full(), &pair.table));
+    fn reordered_records_build_nothing() {
+        let was = built(dns(&[1, 2], &[3]));
+        assert!(was.refreshed(dns(&[2, 1], &[3])).unwrap().is_none());
     }
 
     #[test]
-    fn changed_set_swaps() {
-        let (published, routes, pair) = reconciled("10.0.0.1");
-        // A pod was replaced (different address) → swap.
-        let built = table_with_tcp_backend("10.0.0.2");
+    fn a_replaced_pod_is_built_in() {
+        let was = built(dns(&[1, 2], &[3]));
+        let now = was.refreshed(dns(&[1, 4], &[3])).unwrap().unwrap();
         assert_eq!(
-            apply_refresh(&published, &routes, &pair, built),
+            backends(&now.table, "a.example"),
+            ["10.0.0.1:8001", "10.0.0.4:8001"]
+        );
+        // The next refresh compares against these answers.
+        assert!(now.refreshed(dns(&[1, 4], &[3])).unwrap().is_none());
+    }
+
+    /// The addresses overall are the same, and each Service's are not.
+    #[test]
+    fn addresses_moved_between_two_services_are_seen() {
+        let was = built(dns(&[1], &[2]));
+        let now = was.refreshed(dns(&[2], &[1])).unwrap().unwrap();
+        assert_eq!(backends(&now.table, "a.example"), ["10.0.0.2:8001"]);
+        assert_eq!(backends(&now.table, "b.example"), ["10.0.0.1:8001"]);
+    }
+
+    #[test]
+    fn a_dns_outage_changes_nothing_and_a_name_gone_empties_its_backend() {
+        let was = built(dns(&[1, 2], &[3]));
+        assert!(was.refreshed(down).unwrap().is_none());
+
+        // One name unanswered, the other moved: only the other changes.
+        let half = |name: &str, port| match name {
+            "a.svc" => down(name, port),
+            _ => dns(&[], &[5])(name, port),
+        };
+        let now = was.refreshed(half).unwrap().unwrap();
+        assert_eq!(
+            backends(&now.table, "a.example"),
+            ["10.0.0.1:8001", "10.0.0.2:8001"]
+        );
+        assert_eq!(backends(&now.table, "b.example"), ["10.0.0.5:8001"]);
+
+        let now = was.refreshed(gone).unwrap().unwrap();
+        assert!(backends(&now.table, "a.example").is_empty());
+        // And back, once it has addresses again.
+        let now = now.refreshed(dns(&[6], &[3])).unwrap().unwrap();
+        assert_eq!(backends(&now.table, "a.example"), ["10.0.0.6:8001"]);
+    }
+
+    /// A config applied during an outage dials the names it shares with the
+    /// last one where they were.
+    #[test]
+    fn an_apply_during_an_outage_keeps_known_backends() {
+        let was = built(dns(&[1], &[2]));
+        let now = Published::build(config(), &was.answers, down).unwrap();
+        assert_eq!(backends(&now.table, "a.example"), ["10.0.0.1:8001"]);
+        assert_eq!(backends(&now.table, "b.example"), ["10.0.0.2:8001"]);
+    }
+
+    #[test]
+    fn a_refresh_swaps_table_and_pair() {
+        let (published, routes, pair) = applied(built(dns(&[1], &[2])));
+        let now = pair.refreshed(dns(&[3], &[2])).unwrap().unwrap();
+        assert_eq!(
+            apply_refresh(&published, &routes, &pair, now),
             SwapOutcome::Swapped
         );
         let live = routes.load_full();
-        assert_eq!(
-            live.dns_signature(),
-            table_with_tcp_backend("10.0.0.2").dns_signature()
-        );
+        assert_eq!(backends(&live, "a.example"), ["10.0.0.3:8001"]);
         // The pair follows, so the next tick compares against the live table.
         let now = published.load_full().unwrap();
         assert!(Arc::ptr_eq(&now.table, &live));
@@ -249,28 +351,23 @@ mod tests {
     /// A swap is reported: the backends' pods changed.
     #[tokio::test]
     async fn swap_runs_on_swap() {
-        let config: PortailConfig = serde_json::from_str(
-            r#"{
-                "gateway": {"name": "g", "listeners": [{"name": "h", "protocol": "HTTP", "port": 80}]},
-                "httpRoutes": [{
-                    "parentRefs": [{"name": "g", "sectionName": "h"}],
-                    "hostnames": ["a.example"],
-                    "rules": [{"backendRefs": [{"name": "127.0.0.1", "port": 8001}]}]
-                }]
-            }"#,
-        )
-        .unwrap();
-        // The live table resolved elsewhere: the next tick's rebuild differs.
-        let pair = Arc::new(Published {
-            config: Arc::new(config),
-            table: Arc::new(table_with_tcp_backend("10.0.0.1")),
+        // Resolved elsewhere when applied: the hosts file differs.
+        let config = serde_json::json!({
+            "gateway": {"name": "g", "listeners": [{"name": "h", "protocol": "HTTP", "port": 80}]},
+            "httpRoutes": [{
+                "parentRefs": [{"name": "g", "sectionName": "h"}],
+                "hostnames": ["a.example"],
+                "rules": [{"backendRefs": [{"name": "localhost", "port": 8001}]}]
+            }]
         });
-        let routes = Arc::new(ArcSwap::new(pair.table.clone()));
+        let config = Arc::new(serde_json::from_value(config).unwrap());
+        let (published, routes, _) =
+            applied(Published::build(config, &Answers::default(), dns(&[], &[1])).unwrap());
         let (swapped, mut on_swap) = tokio::sync::mpsc::unbounded_channel();
         let shutdown = CancellationToken::new();
         spawn_dns_refresh(
-            Arc::new(ArcSwapOption::new(Some(pair))),
-            routes,
+            Arc::new(published),
+            Arc::new(routes),
             Arc::new(HealthRegistry::new()),
             Duration::from_millis(10),
             shutdown.clone(),
@@ -283,31 +380,20 @@ mod tests {
         assert!(matches!(called, Ok(Some(()))));
     }
 
-    /// A reconcile stores its table, then its pair. A tick reading between
-    /// the two sees the old pair, whose table is no longer live. With config
-    /// and table in two cells, that tick read the old config with the new
-    /// table and swapped a table built from the old config into place.
+    /// An apply stores its table, then its pair. A tick reading between the
+    /// two sees the old pair, whose table is no longer live: its rebuild from
+    /// the old config must not take the place of the apply's table.
     #[test]
-    fn concurrent_reconcile_is_not_clobbered() {
-        // The race: the DNS task reads its pair, then a reconcile stores a
-        // fresher table, then the (stale) re-resolve tries to swap. The CAS must
-        // leave the reconcile's table in place — never revert to the stale build.
-        let (published, routes, snapshot) = reconciled("10.0.0.1");
+    fn a_concurrent_apply_is_not_clobbered() {
+        let (published, routes, pair) = applied(built(dns(&[1], &[2])));
+        let fresher = built(dns(&[9], &[2])).table;
+        routes.store(fresher.clone());
 
-        // Reconcile lands during our rebuild: a different, fresher table.
-        let reconciled = Arc::new(table_with_tcp_backend("10.0.0.9"));
-        routes.store(reconciled.clone());
-
-        // Our re-resolve (from the old config) differs from the snapshot but must
-        // NOT overwrite the reconcile's table.
-        let stale_built = table_with_tcp_backend("10.0.0.2");
+        let stale = pair.refreshed(dns(&[3], &[2])).unwrap().unwrap();
         assert_eq!(
-            apply_refresh(&published, &routes, &snapshot, stale_built),
+            apply_refresh(&published, &routes, &pair, stale),
             SwapOutcome::Superseded
         );
-        assert!(
-            Arc::ptr_eq(&routes.load_full(), &reconciled),
-            "reconcile's table must survive the stale DNS-refresh swap"
-        );
+        assert!(Arc::ptr_eq(&routes.load_full(), &fresher));
     }
 }

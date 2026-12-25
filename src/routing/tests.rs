@@ -1,7 +1,5 @@
 use super::*;
 
-use super::build::resolve_socket_addrs;
-
 fn query_string_contains_param(query: &str, name: &str, value: &str) -> bool {
     find_query_param_value(query, name).is_some_and(|v| v == value)
 }
@@ -28,15 +26,6 @@ fn rule(path_type: PathMatchType, path: &str, backends: Vec<Backend>) -> HttpRou
     )
 }
 
-// --- STRICT_DNS multi-A resolution + refresh signature ---------------------
-// Tests stay hermetic: IP literals only, never the system resolver.
-
-#[test]
-fn resolve_socket_addrs_ip_literal_is_single_and_resolver_free() {
-    let addrs = resolve_socket_addrs("192.168.1.1", 443).unwrap();
-    assert_eq!(addrs, vec!["192.168.1.1:443".parse().unwrap()]);
-}
-
 #[test]
 fn all_with_weight_ip_literal_yields_one_weighted_backend() {
     let backends = Backend::all_with_weight("10.0.0.5".to_string(), 8080, 3).unwrap();
@@ -45,75 +34,6 @@ fn all_with_weight_ip_literal_yields_one_weighted_backend() {
     assert_eq!(backends[0].weight, 3);
     // Original address is retained for TLS SNI.
     assert_eq!(backends[0].server_name, "10.0.0.5");
-}
-
-#[test]
-fn dns_signature_is_order_independent() {
-    // The resolver may return the same A-records in a different order; that
-    // must not look like a change (no spurious table swap).
-    let mut a = RouteTable::new();
-    a.add_http_route(
-        "h",
-        rule(
-            PathMatchType::Prefix,
-            "/",
-            vec![backend(1), backend(2), backend(3)],
-        ),
-    );
-    let mut b = RouteTable::new();
-    b.add_http_route(
-        "h",
-        rule(
-            PathMatchType::Prefix,
-            "/",
-            vec![backend(3), backend(1), backend(2)],
-        ),
-    );
-    assert_eq!(a.dns_signature(), b.dns_signature());
-    // Empty table folds to 0.
-    assert_eq!(RouteTable::new().dns_signature(), 0);
-}
-
-#[test]
-fn dns_signature_changes_when_pod_set_changes() {
-    let mut base = RouteTable::new();
-    base.add_http_route(
-        "h",
-        rule(PathMatchType::Prefix, "/", vec![backend(1), backend(2)]),
-    );
-    // A pod scaled in (added address) changes the signature.
-    let mut added = RouteTable::new();
-    added.add_http_route(
-        "h",
-        rule(
-            PathMatchType::Prefix,
-            "/",
-            vec![backend(1), backend(2), backend(3)],
-        ),
-    );
-    assert_ne!(base.dns_signature(), added.dns_signature());
-    // A pod replaced (same count, different address) changes the signature —
-    // wrapping_add does not cancel like XOR would.
-    let mut replaced = RouteTable::new();
-    replaced.add_http_route(
-        "h",
-        rule(PathMatchType::Prefix, "/", vec![backend(1), backend(9)]),
-    );
-    assert_ne!(base.dns_signature(), replaced.dns_signature());
-}
-
-#[test]
-fn dns_signature_covers_l4_and_tls_backends() {
-    // DNS churn on a TCP/UDP/TLS backend must also trigger a refresh swap.
-    let mut tcp_a = RouteTable::new();
-    tcp_a.add_tcp_route(7000, vec![backend(1)]);
-    let mut tcp_b = RouteTable::new();
-    tcp_b.add_tcp_route(7000, vec![backend(2)]);
-    assert_ne!(tcp_a.dns_signature(), tcp_b.dns_signature());
-
-    let mut tls = RouteTable::new();
-    tls.add_tls_route(0, "svc.example.com", vec![backend(1)]);
-    assert_ne!(RouteTable::new().dns_signature(), tls.dns_signature());
 }
 
 #[test]

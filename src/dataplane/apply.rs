@@ -469,19 +469,16 @@ impl Applier {
             };
         }
 
-        let build_error = match build_route_table(served.config.clone()).await {
-            Ok(route_table) => {
-                let table = Arc::new(route_table);
-                self.routes.store(table.clone());
-                lock(&self.data_plane).health().prune(&table);
+        let last = self.published.load_full();
+        let build_error = match build(served.config.clone(), last).await {
+            Ok(built) => {
+                self.routes.store(built.table.clone());
+                lock(&self.data_plane).health().prune(&built.table);
                 // Publish only after the table is live: the DNS-refresh task
                 // re-resolves from this pair and must never pick up a config
                 // whose build failed. Its CAS against the pair's table drops a
                 // tick that read the previous pair.
-                self.published.store(Some(Arc::new(Published {
-                    config: served.config.clone(),
-                    table,
-                })));
+                self.published.store(Some(Arc::new(built)));
                 None
             }
             Err(e) => Some(e.to_string()),
@@ -629,12 +626,18 @@ fn required_endpoints(listeners: &[ListenerConfig], bind_addresses: &[String]) -
     }
 }
 
-/// Build the RouteTable on a blocking thread (`to_route_table` compiles
-/// regexes and resolves backend DNS, both sync).
-async fn build_route_table(config: Arc<PortailConfig>) -> anyhow::Result<RouteTable> {
-    tokio::task::spawn_blocking(move || config.to_route_table())
-        .await
-        .map_err(|e| anyhow::anyhow!("route table build panicked: {}", e))?
+/// Build the route table on a blocking thread, a name DNS does not answer for
+/// where `last` had it.
+async fn build(
+    config: Arc<PortailConfig>,
+    last: Option<Arc<Published>>,
+) -> anyhow::Result<Published> {
+    tokio::task::spawn_blocking(move || {
+        let last = last.map(|l| l.answers.clone()).unwrap_or_default();
+        Published::build(config, &last, crate::dns::resolve)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("route table build panicked: {}", e))?
 }
 
 /// Fingerprint of what the data plane runs: the config (its JSON plus the

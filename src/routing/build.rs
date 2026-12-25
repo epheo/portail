@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use fnv::FnvHashMap;
 
 use super::*;
@@ -158,50 +158,6 @@ impl RouteTable {
             tls_scopes: FnvHashMap::with_capacity_and_hasher(16, Default::default()),
             proxy_sources: Default::default(),
         }
-    }
-
-    /// Order-independent fingerprint of every backend and mirror socket
-    /// address in the table.
-    ///
-    /// The DNS-refresh task re-resolves and rebuilds the table on an interval but
-    /// swaps it only when this signature changes, so a churny resolver that merely
-    /// reorders records (or returns an unchanged set) costs nothing. `wrapping_add`
-    /// (commutative, and unlike XOR does not cancel duplicate addresses) makes the
-    /// fold independent of record order across rules and route kinds.
-    /// Mirrors count too: a build drops a mirror DNS cannot resolve, and only
-    /// a changed signature brings it back once it resolves.
-    pub fn dns_signature(&self) -> u64 {
-        let http_rules = self.rule_scopes().flat_map(|scope| {
-            scope
-                .http_routes
-                .values()
-                .chain(scope.wildcard_http_routes.values())
-                .chain(scope.catch_all_http_routes.iter())
-                .flat_map(|he| he.iter())
-        });
-        let http_addrs = http_rules.flat_map(|rule| {
-            let mirrors = rule.filters.iter().filter_map(|f| match f {
-                HttpFilter::RequestMirror { backend_addr, .. } => Some(*backend_addr),
-                _ => None,
-            });
-            rule.backends.iter().map(|b| b.socket_addr).chain(mirrors)
-        });
-        let l4_backends = self
-            .tcp_routes
-            .values()
-            .chain(self.udp_routes.values())
-            .chain(
-                self.tls_scopes
-                    .values()
-                    .flatten()
-                    .flat_map(TlsScope::backends),
-            )
-            .flatten()
-            .map(|b| b.socket_addr);
-        http_addrs
-            .chain(l4_backends)
-            .map(|addr| backend_addr_hash(&addr))
-            .fold(0u64, |acc, h| acc.wrapping_add(h))
     }
 
     /// Add an HTTP route scoped to a specific listener (port + hostname).
@@ -370,43 +326,6 @@ impl Default for RouteTable {
     }
 }
 
-/// Resolve `address` (IP literal or DNS name) to socket addresses for `port`.
-///
-/// An IP literal yields exactly one address. A DNS name resolves to every
-/// record the resolver returns (deduped, resolver order preserved) — this is
-/// the STRICT_DNS contract: a headless Service publishes one A-record per ready
-/// pod at `<svc>.<ns>.svc`, a ClusterIP Service one VIP, an ExternalName a
-/// CNAME chain. Errors if a DNS name resolves to nothing.
-pub(crate) fn resolve_socket_addrs(address: &str, port: u16) -> Result<Vec<std::net::SocketAddr>> {
-    if let Ok(ip) = address.parse::<std::net::IpAddr>() {
-        return Ok(vec![std::net::SocketAddr::new(ip, port)]);
-    }
-    use std::net::ToSocketAddrs;
-    let mut seen = std::collections::HashSet::new();
-    let addrs: Vec<std::net::SocketAddr> = format!("{}:{}", address, port)
-        .to_socket_addrs()
-        .map_err(|e| anyhow!("Failed to resolve hostname {}:{}: {}", address, port, e))?
-        .filter(|sa| seen.insert(*sa))
-        .collect();
-    if addrs.is_empty() {
-        return Err(anyhow!(
-            "No addresses found for hostname {}:{}",
-            address,
-            port
-        ));
-    }
-    Ok(addrs)
-}
-
-/// Stable per-address hash for [`RouteTable::dns_signature`]. Uses fnv (not the
-/// process-seeded default) so the fingerprint is deterministic across resolves.
-fn backend_addr_hash(addr: &std::net::SocketAddr) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = fnv::FnvHasher::default();
-    addr.hash(&mut h);
-    h.finish()
-}
-
 impl Backend {
     pub fn new(address: String, port: u16) -> Result<Self> {
         Self::with_weight(address, port, 1)
@@ -417,7 +336,7 @@ impl Backend {
     /// overrides). For DNS-based load balancing across all records, use
     /// [`Backend::all_with_weight`].
     pub fn with_weight(address: String, port: u16, weight: u32) -> Result<Self> {
-        let socket_addr = resolve_socket_addrs(&address, port)?[0];
+        let socket_addr = crate::dns::resolve(&address, port)?[0];
         Ok(Self {
             socket_addr,
             weight,
@@ -459,7 +378,7 @@ impl Backend {
     /// plane treats every resolved address as an ordinary fixed-`socket_addr`
     /// backend, so health and pooling are unchanged.
     pub fn all_with_weight(address: String, port: u16, weight: u32) -> Result<Vec<Self>> {
-        let addrs = resolve_socket_addrs(&address, port)?;
+        let addrs = crate::dns::resolve(&address, port)?;
         Ok(addrs
             .into_iter()
             .map(|socket_addr| Self {
@@ -540,40 +459,5 @@ mod tests {
         assert_eq!(Fraction::new(50, 100), Fraction::new(1, 2));
         assert_eq!(Fraction::new(0, 0), None);
         assert_eq!(Fraction::new(2, 1), None);
-    }
-
-    /// A mirror the build dropped for a DNS miss comes back only through a
-    /// signature change once it resolves.
-    #[test]
-    fn dns_signature_covers_mirror_addresses() {
-        let signature = |mirror: Option<&str>| {
-            let filters = mirror
-                .map(|addr| HttpFilter::RequestMirror {
-                    backend_addr: addr.parse().unwrap(),
-                    fraction: Fraction::ALL,
-                    proto: crate::proxy::backend_pool::BackendProto::Plain,
-                })
-                .into_iter()
-                .collect();
-            let backend = Backend::new("127.0.0.1".to_string(), 8001).unwrap();
-            let mut table = RouteTable::new();
-            table.add_http_route(
-                "m.example.com",
-                HttpRouteRule::new(
-                    PathMatchType::Prefix,
-                    "/".to_string(),
-                    vec![],
-                    vec![],
-                    filters,
-                    vec![backend],
-                ),
-            );
-            table.dns_signature()
-        };
-        assert_ne!(signature(None), signature(Some("10.0.0.1:9999")));
-        assert_ne!(
-            signature(Some("10.0.0.1:9999")),
-            signature(Some("10.0.0.2:9999"))
-        );
     }
 }
