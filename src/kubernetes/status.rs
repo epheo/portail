@@ -495,7 +495,8 @@ pub(crate) async fn release_listener_set_status(client: &Client, set: &ListenerS
 /// requires.
 /// Says one namespace's data planes never delay another Gateway's
 /// configuration: a share of held polls is each Gateway's own (pods past it
-/// draw on a reserve anyone may empty), and sync tokens are verified
+/// draw on a reserve anyone may empty, and shares and reserve must fit the
+/// controller's 1024 connections), and sync tokens are verified
 /// against the cluster's issuer keys before any review, reviews budgeted by
 /// the ServiceAccount they prove. A console may then let tenants' data
 /// planes poll through the apiserver, where they share one address.
@@ -506,8 +507,8 @@ pub(crate) const GATEWAYS_ISOLATED: &str = "portail.epheo.eu/GatewaysIsolated";
 /// and one missing rented IP must not take the other listeners down.
 pub(crate) const ADDRESSES_ASSIGNED: &str = "portail.epheo.eu/AddressesAssigned";
 
-/// `isolated`: sync tokens are verified locally (the per-Gateway poll cap
-/// always holds).
+/// `isolated`: sync tokens are verified locally (each Gateway always has its
+/// share of held polls).
 pub(crate) fn desired_class_status(
     class: &GatewayClass,
     accepted: &GatewayCondition,
@@ -519,7 +520,7 @@ pub(crate) fn desired_class_status(
     let (reason, message) = if isolated {
         (
             "Isolated",
-            "One namespace's data planes never delay another Gateway's configuration, up to its --sync-gateway-polls pods",
+            "One namespace's data planes never delay another Gateway's configuration, up to its --sync-gateway-polls pods and 1024 held polls in all",
         )
     } else {
         (

@@ -252,10 +252,10 @@ Two replicas spread across nodes when there are several.
 
 `replicas` unset starts at one, and leaves the number to an autoscaler on the Deployment, `portail-<gateway>`.
 Set, in the GatewayClass's parameters too, the controller puts it back.
-Unsetting it goes to one pod, unless another field manager holds the number: first `kubectl apply --server-side --field-manager=<yours>` the Deployment with only its `replicas`.
+Unsetting it goes to one pod, unless another field manager holds the number: first `kubectl apply --server-side --field-manager=<yours>` the Deployment with only its current `replicas`.
 Scaled to 0 by hand, it stays there.
+Pods of an unset `replicas` spread as two do. Their PodDisruptionBudget is yours to add: the controller writes none, as two on one pod block its eviction.
 Static `ips` still hold it to one, with `Recreate`: an autoscaler left there fights the controller.
-Such pods spread as two do. Their PodDisruptionBudget is yours to add: the controller writes none, as two on one pod block its eviction.
 
 ### Networks to dial out on
 
@@ -563,8 +563,8 @@ Trust:
 Scale:
 
 - On OVN-Kubernetes every proxied poll reaches the controller from an apiserver node's management address (`ovn-k8s-mp0`), not from the pod.
-- A held poll counts against its Gateway, not that address: each is sure of `--sync-gateway-polls` (default 8), and more come out of a reserve of 256 all share, first come. One namespace's data planes cannot take another's share, but can take the reserve.
-- Past both, a poll gets 503: a new pod does not turn ready, a running one serves its last configuration. Set the flag to the most pods an autoscaled Gateway may have.
+- A held poll counts against its Gateway, not that address: each is sure of `--sync-gateway-polls` (default 8), and more come out of a reserve of 256 all share, first come. One namespace's data planes can take the reserve, and another's share only once 1024 polls are held in all.
+- Past both, a poll gets 503: a new pod does not turn ready, a running one serves its last configuration. Set the flag to the most pods an autoscaled Gateway may have, plus one for a rollout. It is every Gateway's share: 768 divided by it is how many full ones fit beside the reserve.
 - Held polls still take the controller's 1024 connections: 96 Gateways at their share and the reserve fill it. Whoever creates Gateways bounds that.
 - A token is checked against the cluster's issuer keys before any review, and reviewed from its ServiceAccount's budget, not that address's: a forged one costs no review, and one namespace's flood never delays another Gateway's first poll.
 - Without the keys, reviews of new tokens are shared per address, two at once and five a second: a poll over that share gets a 503 and retries.
@@ -615,7 +615,7 @@ Controller failover: data planes reconnect to the new leader within a retry; an 
 - A TokenReview then says whether the token's pod still runs. It is budgeted per ServiceAccount, one per Gateway; while that budget or the shared pool is busy, the signature serves a Managed Gateway's token until its next poll, so no namespace delays another's configuration.
 - An unknown key id reads the keys again at most every 30s: a rotation is seen, a forged id costs one read per period.
 - Without the keys (discovery off, or no RBAC on its URLs) tokens go to TokenReview unverified, budgeted per address, and each GatewayClass says so.
-- Each GatewayClass carries `portail.epheo.eu/GatewaysIsolated`: `True` while one namespace's data planes cannot delay another Gateway's configuration (tokens verified locally, and a share of held polls for each: pods past `--sync-gateway-polls` are not covered), `False` with why otherwise.
+- Each GatewayClass carries `portail.epheo.eu/GatewaysIsolated`: `True` while one namespace's data planes cannot delay another Gateway's configuration (tokens verified locally, and a share of held polls for each: pods past `--sync-gateway-polls` are not covered, nor any once 1024 polls are held), `False` with why otherwise.
 - A Gateway's configuration goes only to its own ServiceAccount, `portail-<gateway>` in its namespace: the trust boundary is the namespace.
 - Its own by uid, not only by name: a Gateway deleted and recreated under its name gets a new ServiceAccount, and the old one's pods never receive the new one's configuration, TLS keys included.
 - The cache of ServiceAccounts the controller provisioned decides first, whatever the parameters say: one labeled this install's and controlled by the Gateway is compared by uid on every request, before any review and over a cached verdict. One still controlled by a deleted Gateway of that name, or none for a Managed Gateway: refused, `portail_sync_auth_rejected_total{stage="serviceaccount"}`.
