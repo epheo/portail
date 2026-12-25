@@ -21,8 +21,9 @@
 - A request mirror's backend now does its work: its connection closed as soon as the copy was sent, and many servers cancel a request then. Expect more load on it, and its answers' bytes, dropped, on the data plane's network.
 - An HTTP/1.0 client asking for keep-alive gets `Connection: close` and the close: a connection per request. It was left open without being told.
 - An error a backend answers before it has the whole request body goes to the client at once, and the upload stops there. It waited for the upload's end. A backend that sends an error's head and still reads the rest before its body is cut short. HTTP/1 closes the connection after it, HTTP/2 the stream.
-- A warning a request sets off is logged once per 10 s, with the count of those left out, whichever backend they met. An alert that counts log lines must add those counts, or read the access log. Connect and send errors have metrics; other warnings have none.
+- A warning a request sets off is logged once per 10 s, with the count of those left out, whichever backend they met. An alert that counts log lines must add those counts. Connect and send errors have metrics; other warnings have none.
 - The line for a backend marked UNHEALTHY ends with its last error.
+- A failed gRPC connect counts in `portail_upstream_connect_errors_total`, as an HTTP/1 one does.
 - A backendRef's `weight` is its share of the traffic. Each of its addresses had all of it: a headless Service of three pods drew three times its share.
 
 ## From 0.3.0

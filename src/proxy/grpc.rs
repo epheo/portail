@@ -32,6 +32,7 @@ use crate::proxy::h2_bridge::{unless_reset, H2Ctx};
 use crate::proxy::health::HealthRegistry;
 use crate::proxy::http_filters::{extract_header_mods, response_header_mods, HeaderModifications};
 use crate::proxy::http_parser::is_forwarding_claim;
+use crate::proxy::upstream::connect::backend_metric_label;
 use crate::routing::{Backend, BackendAction, HttpRouteRule, RouteTable};
 
 /// gRPC status codes the proxy answers with itself.
@@ -445,6 +446,8 @@ async fn connect(
         }
         Err(ConnectError::Backend(e)) => {
             warn_throttled!("gRPC backend {} connect failed: {}", addr, e);
+            crate::metrics::record_backend_connect_error(&backend_metric_label(backend));
+            ctx.listener_stats.upstream_connect_errors.inc();
             if ctx.health.record_failure(addr, &e) {
                 HealthRegistry::spawn_probe(ctx.health.clone(), addr, backend.proto.clone(), true);
             }
@@ -1074,11 +1077,12 @@ mod tests {
     #[tokio::test]
     async fn a_refusing_backend_is_unavailable() {
         let (_socket, refusing) = crate::proxy::testkit::refusing_backend();
-        let send = client(table(refusing)).await;
+        let (send, stats) = client_and_stats(table(refusing)).await;
         let mut send = send.ready().await.unwrap();
         let (response, _) = send.send_request(call("/test.Echo/Say"), true).unwrap();
         let response = within(response).await.unwrap();
         assert_eq!(response.headers()["grpc-status"], "14");
+        assert_eq!(stats.upstream_connect_errors.get(), 1);
     }
 
     /// A client that stops reading holds its own backend connection only:

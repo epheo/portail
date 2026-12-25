@@ -67,7 +67,8 @@ pub(super) async fn fail_send(
 ) -> Result<()> {
     crate::metrics::record_backend_send_error(&backend_metric_label(backend_ref));
     state.listener_stats.upstream_send_errors.inc();
-    fail_backend(state, client, backend_ref, 502, why).await
+    let why = format!("send failed: {why}");
+    fail_backend(state, client, backend_ref, 502, &why).await
 }
 
 /// Record a backend failure (spawning a health probe if this newly trips the
