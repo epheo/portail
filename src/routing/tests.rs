@@ -28,7 +28,7 @@ fn rule(path_type: PathMatchType, path: &str, backends: Vec<Backend>) -> HttpRou
     )
 }
 
-// --- STRICT_DNS multi-A resolution + refresh signature ---------------------
+// --- STRICT_DNS multi-A resolution + refresh comparison ---------------------
 // Tests stay hermetic: IP literals only, never the system resolver.
 
 #[test]
@@ -48,72 +48,37 @@ fn all_with_weight_ip_literal_yields_one_weighted_backend() {
 }
 
 #[test]
-fn dns_signature_is_order_independent() {
-    // The resolver may return the same A-records in a different order; that
-    // must not look like a change (no spurious table swap).
-    let mut a = RouteTable::new();
-    a.add_http_route(
-        "h",
-        rule(
-            PathMatchType::Prefix,
-            "/",
-            vec![backend(1), backend(2), backend(3)],
-        ),
-    );
-    let mut b = RouteTable::new();
-    b.add_http_route(
-        "h",
-        rule(
-            PathMatchType::Prefix,
-            "/",
-            vec![backend(3), backend(1), backend(2)],
-        ),
-    );
-    assert_eq!(a.dns_signature(), b.dns_signature());
-    // Empty table folds to 0.
-    assert_eq!(RouteTable::new().dns_signature(), 0);
+fn dials_as_compares_each_rules_addresses_whatever_their_order() {
+    let table = |a: &[u16], b: &[u16]| {
+        let mut t = RouteTable::new();
+        for (host, ports) in [("a", a), ("b", b)] {
+            let backends = ports.iter().map(|&p| backend(p)).collect();
+            t.add_http_route(host, rule(PathMatchType::Prefix, "/", backends));
+        }
+        t
+    };
+    let was = table(&[1, 2], &[3]);
+    assert!(was.dials_as(&table(&[2, 1], &[3])));
+    assert!(!was.dials_as(&table(&[1, 2, 4], &[3])));
+    assert!(!was.dials_as(&table(&[1, 4], &[3])));
+    // The same addresses overall, under other hosts.
+    assert!(!was.dials_as(&table(&[3], &[1, 2])));
 }
 
 #[test]
-fn dns_signature_changes_when_pod_set_changes() {
-    let mut base = RouteTable::new();
-    base.add_http_route(
-        "h",
-        rule(PathMatchType::Prefix, "/", vec![backend(1), backend(2)]),
-    );
-    // A pod scaled in (added address) changes the signature.
-    let mut added = RouteTable::new();
-    added.add_http_route(
-        "h",
-        rule(
-            PathMatchType::Prefix,
-            "/",
-            vec![backend(1), backend(2), backend(3)],
-        ),
-    );
-    assert_ne!(base.dns_signature(), added.dns_signature());
-    // A pod replaced (same count, different address) changes the signature —
-    // wrapping_add does not cancel like XOR would.
-    let mut replaced = RouteTable::new();
-    replaced.add_http_route(
-        "h",
-        rule(PathMatchType::Prefix, "/", vec![backend(1), backend(9)]),
-    );
-    assert_ne!(base.dns_signature(), replaced.dns_signature());
-}
-
-#[test]
-fn dns_signature_covers_l4_and_tls_backends() {
-    // DNS churn on a TCP/UDP/TLS backend must also trigger a refresh swap.
-    let mut tcp_a = RouteTable::new();
-    tcp_a.add_tcp_route(7000, vec![backend(1)]);
-    let mut tcp_b = RouteTable::new();
-    tcp_b.add_tcp_route(7000, vec![backend(2)]);
-    assert_ne!(tcp_a.dns_signature(), tcp_b.dns_signature());
-
-    let mut tls = RouteTable::new();
-    tls.add_tls_route(0, "svc.example.com", vec![backend(1)]);
-    assert_ne!(RouteTable::new().dns_signature(), tls.dns_signature());
+fn dials_as_covers_l4_and_tls_backends() {
+    let table = |tcp: u16, udp: u16, tls: u16| {
+        let mut t = RouteTable::new();
+        t.add_tcp_route(7000, vec![backend(tcp)]);
+        t.add_udp_route(7000, vec![backend(udp)]);
+        t.add_tls_route(0, "svc.example.com", vec![backend(tls)]);
+        t
+    };
+    let was = table(1, 2, 3);
+    assert!(was.dials_as(&table(1, 2, 3)));
+    for other in [table(9, 2, 3), table(1, 9, 3), table(1, 2, 9)] {
+        assert!(!was.dials_as(&other));
+    }
 }
 
 #[test]

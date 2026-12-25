@@ -371,9 +371,8 @@ impl HealthRegistry {
     }
 }
 
-/// Every backend address `table` routes to. Must cover each backend list
-/// `RouteTable::dns_signature` covers, or every swap would wipe the state of
-/// the backends it misses.
+/// Every backend address `table` routes to. Must cover each backend list a
+/// table has, or every swap would wipe the state of the backends it misses.
 fn routed_addrs(table: &RouteTable) -> HashSet<SocketAddr> {
     let http = table.rule_scopes().flat_map(|scope| {
         scope

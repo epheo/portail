@@ -6,6 +6,7 @@ pub mod cli;
 pub mod config;
 pub mod config_watcher;
 pub mod dataplane;
+pub(crate) mod dns;
 pub mod kubernetes;
 pub mod logging;
 pub mod metrics;
