@@ -132,7 +132,7 @@ metadata:
   namespace: portail-system
 spec:
   provisioning: Managed      # Managed | Unmanaged
-  replicas: 1                # Managed; at least 1
+  replicas: 1                # Managed; at least 1; unset, one or an autoscaler's
   image: ghcr.io/epheo/portail:X.Y.Z   # Managed; default: the controller's --dataplane-image
   resources: {}              # Managed; a core/v1 ResourceRequirements
   service:
@@ -163,7 +163,7 @@ Built-in defaults, then the class's, then the Gateway's: a set field wins field 
 
 Defaults:
 
-- `provisioning: Managed`, `replicas: 1`.
+- `provisioning: Managed`, `replicas` unset: one pod, which an autoscaler may scale.
 - `resources`: requests `100m`/`64Mi`, limits `2`/`256Mi`. The data plane runs one worker thread per CPU of its limit, at most 4.
 - Memory per idle connection: 3 to 5 KiB for a TCPRoute or TLS passthrough tunnel; about 7.5 KiB for an HTTP/1.1 keep-alive connection, 18 KiB over terminated TLS; about 16 KiB for an upgraded one (a WebSocket). The `256Mi` limit holds some thirty thousand idle HTTP connections, over ten thousand over TLS, or several tens of thousands of tunnels: raise `resources` for more.
 - `service.type`: `None` when the Gateway has a Network address or `networks` is set, a network it only dials out on included, else `LoadBalancer`.
@@ -249,6 +249,13 @@ Each refused address counts in `portail_backend_addresses_refused_total`, counte
 | Controller down, a pod restarts | dark until the controller returns | the other replica serves |
 
 Two replicas spread across nodes when there are several.
+
+`replicas` unset starts at one, and leaves the number to an autoscaler on the Deployment, `portail-<gateway>`.
+Set, in the GatewayClass's parameters too, the controller puts it back.
+Unsetting it goes to one pod, unless another field manager holds the number: first `kubectl apply --server-side --field-manager=<yours>` the Deployment with only its `replicas`.
+Scaled to 0 by hand, it stays there.
+Static `ips` still hold it to one, with `Recreate`: an autoscaler left there fights the controller.
+Such pods spread as two do. Their PodDisruptionBudget is yours to add: the controller writes none, as two on one pod block its eviction.
 
 ### Networks to dial out on
 
@@ -556,8 +563,9 @@ Trust:
 Scale:
 
 - On OVN-Kubernetes every proxied poll reaches the controller from an apiserver node's management address (`ovn-k8s-mp0`), not from the pod.
-- A held poll counts against its Gateway (`--sync-gateway-polls`, default 8), not that address: one namespace's data planes cannot crowd out another's.
-- Held polls still take the controller's 1024 connections: 128 Gateways at their cap fill it. Whoever creates Gateways bounds that.
+- A held poll counts against its Gateway, not that address: each is sure of `--sync-gateway-polls` (default 8), and more come out of a reserve of 256 all share, first come. One namespace's data planes cannot take another's share, but can take the reserve.
+- Past both, a poll gets 503: a new pod does not turn ready, a running one serves its last configuration. Set the flag to the most pods an autoscaled Gateway may have.
+- Held polls still take the controller's 1024 connections: 96 Gateways at their share and the reserve fill it. Whoever creates Gateways bounds that.
 - A token is checked against the cluster's issuer keys before any review, and reviewed from its ServiceAccount's budget, not that address's: a forged one costs no review, and one namespace's flood never delays another Gateway's first poll.
 - Without the keys, reviews of new tokens are shared per address, two at once and five a second: a poll over that share gets a 503 and retries.
 - Each data plane holds one request open on the apiserver, answered within the 30s hold and sent again.
@@ -607,7 +615,7 @@ Controller failover: data planes reconnect to the new leader within a retry; an 
 - A TokenReview then says whether the token's pod still runs. It is budgeted per ServiceAccount, one per Gateway; while that budget or the shared pool is busy, the signature serves a Managed Gateway's token until its next poll, so no namespace delays another's configuration.
 - An unknown key id reads the keys again at most every 30s: a rotation is seen, a forged id costs one read per period.
 - Without the keys (discovery off, or no RBAC on its URLs) tokens go to TokenReview unverified, budgeted per address, and each GatewayClass says so.
-- Each GatewayClass carries `portail.epheo.eu/GatewaysIsolated`: `True` while one namespace's data planes cannot delay another Gateway's configuration (held polls capped per Gateway, tokens verified locally), `False` with why otherwise.
+- Each GatewayClass carries `portail.epheo.eu/GatewaysIsolated`: `True` while one namespace's data planes cannot delay another Gateway's configuration (tokens verified locally, and a share of held polls for each: pods past `--sync-gateway-polls` are not covered), `False` with why otherwise.
 - A Gateway's configuration goes only to its own ServiceAccount, `portail-<gateway>` in its namespace: the trust boundary is the namespace.
 - Its own by uid, not only by name: a Gateway deleted and recreated under its name gets a new ServiceAccount, and the old one's pods never receive the new one's configuration, TLS keys included.
 - The cache of ServiceAccounts the controller provisioned decides first, whatever the parameters say: one labeled this install's and controlled by the Gateway is compared by uid on every request, before any review and over a cached verdict. One still controlled by a deleted Gateway of that name, or none for a Managed Gateway: refused, `portail_sync_auth_rejected_total{stage="serviceaccount"}`.
@@ -623,7 +631,7 @@ Controller failover: data planes reconnect to the new leader within a retry; an 
 - RBAC cannot narrow Secret reads to the TLS Secrets Gateways reference: the controller reads Secrets cluster-wide, and nothing else does.
 - ExternalName backends are refused unless the Gateway's GatewayParameters set `externalNameBackends: Allowed`: whoever writes the Service picks the name the Gateway dials, another namespace's Service or the API server included, from wherever the Gateway's pods sit (CVE-2021-25740). The Gateway API asks implementations not to support them.
 - A Service backend's address inside a network the Gateway attaches is refused unless its GatewayParameters set `serviceEndpointsOnAttachedNetworks: Allowed`, and an address that is the pod's own (loopback, link-local, unspecified, broadcast, multicast) is refused always: whoever writes Endpoints or an ExternalName picks the addresses a name answers with ([Service backends on attached networks](#service-backends-on-attached-networks)).
-- A Gateway's ServiceAccount can be used by any pod its namespace's admin starts, each with a valid token. Its data planes hold at most `--sync-gateway-polls` polls at once, uncounted against their address, so such pods never take other Gateways' connections.
+- A Gateway's ServiceAccount can be used by any pod its namespace's admin starts, each with a valid token. Its data planes hold `--sync-gateway-polls` polls and what is left of a shared reserve of 256, uncounted against their address, so such pods take the reserve from others, and a share only once shares and reserve pass the controller's 1024 connections.
 
 ## Container Image
 

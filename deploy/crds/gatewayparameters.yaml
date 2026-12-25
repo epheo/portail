@@ -202,8 +202,8 @@ spec:
                 type: object
               replicas:
                 description: |-
-                  Data-plane pods (Managed). Default 1; static `networks[].ips`
-                  require 1.
+                  Data-plane pods (Managed). Unset: one, or what an autoscaler sets;
+                  set, the controller holds it. Static `networks[].ips` require 1.
                 format: int32
                 minimum: 1.0
                 nullable: true

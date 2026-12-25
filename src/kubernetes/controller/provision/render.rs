@@ -256,15 +256,20 @@ fn render(
         status: None,
     });
 
-    let pdb = (params.replicas > 1).then(|| PodDisruptionBudget {
-        metadata: metadata.clone(),
-        spec: Some(PodDisruptionBudgetSpec {
-            max_unavailable: Some(IntOrString::Int(1)),
-            selector: Some(selector.clone()),
-            ..Default::default()
-        }),
-        status: None,
-    });
+    // None for an unset `replicas`: whoever scales it may have a budget of
+    // their own, and no pod under two can be evicted.
+    let pdb = params
+        .replicas
+        .is_some_and(|r| r > 1)
+        .then(|| PodDisruptionBudget {
+            metadata: metadata.clone(),
+            spec: Some(PodDisruptionBudgetSpec {
+                max_unavailable: Some(IntOrString::Int(1)),
+                selector: Some(selector.clone()),
+                ..Default::default()
+            }),
+            status: None,
+        });
 
     // A static IP cannot be on two pods: the old one goes first, and no
     // other endpoint takes over while it drains, so its delay is pure gap.
@@ -398,7 +403,8 @@ fn render(
             }),
             ..Default::default()
         }),
-        topology_spread_constraints: (params.replicas > 1).then(|| {
+        // Unset may be scaled up, and it asks nothing of one pod.
+        topology_spread_constraints: (params.replicas != Some(1)).then(|| {
             vec![TopologySpreadConstraint {
                 max_skew: 1,
                 topology_key: "kubernetes.io/hostname".into(),
@@ -422,7 +428,7 @@ fn render(
     let deployment = Deployment {
         metadata,
         spec: Some(DeploymentSpec {
-            replicas: Some(params.replicas),
+            replicas: params.replicas,
             selector,
             strategy: Some(strategy),
             template: PodTemplateSpec {
@@ -695,6 +701,27 @@ mod tests {
     async fn golden_loadbalancer_one_replica() {
         let gw = gateway("public", http_https(), serde_json::Value::Null);
         golden("loadbalancer-1", &objects_of(&gw, None, None).await);
+    }
+
+    /// Whoever scales an unset `replicas` is not undone: the field is not
+    /// applied. A static IP holds it at one.
+    #[tokio::test]
+    async fn unset_replicas_are_left_to_an_autoscaler() {
+        let gw = gateway("public", http_https(), serde_json::Value::Null);
+        for (params, want) in [
+            (None, None),
+            (Some("replicas: 1"), Some(1)),
+            (
+                Some("networks: [{name: br-ex, ips: [172.16.87.21/24]}]"),
+                Some(1),
+            ),
+        ] {
+            let objects = objects_of(&gw, None, params).await;
+            let replicas = &deployment_of(&objects)["spec"]["replicas"];
+            assert_eq!(replicas.as_i64(), want, "{params:?}");
+            let pdb = objects.iter().any(|o| o["kind"] == "PodDisruptionBudget");
+            assert!(!pdb, "{params:?}");
+        }
     }
 
     /// Two replicas: a PDB and a soft spread across nodes.

@@ -38,7 +38,7 @@ These flags take no subcommand: `portail --http2 dataplane ...` is refused.
 | `--service-name <NAME>` | The ClusterIP Service data planes dial; `<service>.<namespace>.svc` is also the audience of their tokens (default: `portail-controller`) |
 | `--sync-port <PORT>` | Port of the TLS sync endpoint, `POST /v1/sync/<namespace>/<name>` (default: `9443`) |
 | `--sync-peer-connections <N>` | Open sync connections one peer IP may hold, held polls aside (default: `32`). A held poll counts against its Gateway, not its address, so data planes polling through the apiserver's proxy, which all share one, do not crowd each other out |
-| `--sync-gateway-polls <N>` | Polls one Gateway's data planes may hold at once (default: `8`; each pod holds one). Over it a poll is answered 503 at once: pods that a namespace's admin starts on its Gateway's ServiceAccount never take other Gateways' connections. Held polls still take the controller's 1024 connections, so 128 Gateways at their cap fill it |
+| `--sync-gateway-polls <N>` | Polls each Gateway's data planes are sure to hold at once (default: `8`; each pod holds one). More come out of a reserve of 256 that all Gateways share; past it a poll is answered 503 at once. Pods that a namespace's admin starts on its Gateway's ServiceAccount take that reserve at most. Held polls still take the controller's 1024 connections, so 96 Gateways at their share and the reserve fill it |
 | `--leader-election-id <NAME>` | Name of the leader election Lease (default: `portail-controller`); the Role of `deploy/install` grants this name only |
 | `--dataplane-image <IMAGE>` | Data-plane image of Managed Gateways without a GatewayParameters `image` (default: the image this binary was published as) |
 | `--readiness-port <PORT>` | Port of the admin endpoint (default: `19099`) |
@@ -111,7 +111,8 @@ in standalone mode:
   `negative_cache`, `signature`, `tokenreview`, `authz`, `serviceaccount`),
   `portail_tokenreview_requests_total{result}`,
   `portail_sync_throttled_total` (503s: TokenReviews in flight at their
-  cap, or a source IP past 5 reviews a second of tokens not seen yet) and
+  cap, a source IP past 5 reviews a second of tokens not seen yet, or a
+  Gateway past `--sync-gateway-polls` with the shared reserve taken) and
   `portail_sync_auth_stale_verdicts_total` (polls served on an expired
   TokenReview verdict while the API server did not answer its renewal).
 

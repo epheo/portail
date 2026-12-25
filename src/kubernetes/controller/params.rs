@@ -33,7 +33,9 @@ const MAX_WORKER_THREADS: u32 = 4;
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Params {
     pub provisioning: Provisioning,
-    pub replicas: i32,
+    /// None: nobody set it. A new Deployment has one, and whoever scales
+    /// it, an autoscaler, is not undone.
+    pub replicas: Option<i32>,
     pub image: String,
     pub resources: ResourceRequirements,
     /// `PORTAIL_WORKER_THREADS`: the cpu limit rounded up, capped as
@@ -292,7 +294,7 @@ fn builtin(image: &str) -> GatewayParametersSpec {
     };
     GatewayParametersSpec {
         provisioning: Some(Provisioning::Managed),
-        replicas: Some(1),
+        replicas: None,
         image: Some(image.to_string()),
         resources: Some(ResourceRequirements {
             requests: quantities("100m", "64Mi"),
@@ -373,20 +375,23 @@ fn merge(
 /// fields.
 fn concrete(spec: GatewayParametersSpec, network_address: bool) -> Result<Params, String> {
     let provisioning = spec.provisioning.unwrap_or(Provisioning::Managed);
-    let replicas = spec.replicas.unwrap_or(1);
+    let mut replicas = spec.replicas;
     let networks = spec.networks.unwrap_or_default();
     // Unmanaged pods are their owner's: replicas and networks render
     // nothing there.
     if provisioning == Provisioning::Managed
-        && replicas > 1
         && networks
             .iter()
             .any(|n| n.ips.iter().flatten().next().is_some())
     {
-        return Err(format!(
-            "networks with static ips need replicas 1, not {replicas}: one static IP cannot \
-             be on two pods"
-        ));
+        if let Some(replicas) = replicas.filter(|r| *r > 1) {
+            return Err(format!(
+                "networks with static ips need replicas 1, not {replicas}: one static IP \
+                 cannot be on two pods"
+            ));
+        }
+        // Held there: nothing may scale it.
+        replicas = Some(1);
     }
     let (mut proxy_sources, mut trusted_gateways) = (Vec::new(), Vec::new());
     let sources = spec.proxy_protocol.and_then(|p| p.trusted_sources);
@@ -581,7 +586,7 @@ mod tests {
             params,
             Params {
                 provisioning: Provisioning::Managed,
-                replicas: 1,
+                replicas: None,
                 image: "ghcr.io/epheo/portail:test".into(),
                 resources: ResourceRequirements {
                     requests: quantities(&[("cpu", "100m"), ("memory", "64Mi")]),
@@ -664,7 +669,7 @@ networks: [{name: c}]
             ),
         );
         let params = resolve_in(&cluster, &gateway_with_ref("mine")).unwrap();
-        assert_eq!(params.replicas, 2, "from the class");
+        assert_eq!(params.replicas, Some(2), "from the class");
         assert_eq!(params.image, "registry.local/portail:2", "the Gateway's");
         assert_eq!(
             params.service_type,

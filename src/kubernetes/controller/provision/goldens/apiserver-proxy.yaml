@@ -35,7 +35,6 @@ metadata:
     name: svc-gw
     uid: svc-gw-uid
 spec:
-  replicas: 1
   selector:
     matchLabels:
       portail.epheo.eu/gateway: svc-gw
@@ -124,6 +123,13 @@ spec:
           type: RuntimeDefault
       serviceAccountName: portail-svc-gw
       terminationGracePeriodSeconds: 40
+      topologySpreadConstraints:
+      - labelSelector:
+          matchLabels:
+            portail.epheo.eu/gateway: svc-gw
+        maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
       volumes:
       - name: controller-token
         projected:
