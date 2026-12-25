@@ -85,10 +85,10 @@ in standalone mode:
 - `GET /livez`: always `200` once the process is up. Liveness only: "should
   this process be restarted", never "is it ready".
 - `GET /readyz` (any non-metrics path): `200`, else `503`. A data plane: once
-  it applied a configuration and bound every listener of it; it stays `200`
-  through `--shutdown-delay` after SIGTERM. Standalone: once its listener
-  ports are bound. The controller: once its caches synced and its CA loaded,
-  standbys included.
+  it has a route table and bound every listener of its configuration; it
+  stays `200` through `--shutdown-delay` after SIGTERM. Standalone: once its
+  listener ports are bound. The controller: once its caches synced and its CA
+  loaded, standbys included.
 - `GET /metrics`: Prometheus text format. Process-wide counters
   (connections, backend pool, DNS refresh, health transitions, reconciles,
   and `portail_http_requests_rejected_total` for requests refused with
@@ -498,7 +498,8 @@ In Kubernetes mode these are not read from a file; the defaults apply.
 
 - A datagram that would open one more session is dropped.
 - Drops are counted in `portail_udp_session_overflow_drops_total`.
-- Each session holds an fd, a task, a 64KiB reply buffer and an ephemeral port.
+- Each session holds an fd, an ephemeral port and about 3 KiB, plus what the kernel queues.
+- So the ephemeral port range, about 28,000 by default, may be reached before the cap.
 - Spoofed source addresses cost nothing to send from.
 - Unset, all UDP listeners share one budget, a quarter of the fd limit.
 - The other three quarters stay for TCP.

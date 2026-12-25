@@ -659,7 +659,7 @@ podman build --build-arg PREBUILT=1 -t ghcr.io/epheo/portail:latest -f Container
 Both modes serve a plain-HTTP admin endpoint on `--readiness-port` (default `19099`):
 
 - `/livez`: `200` once the process is up. Liveness only: should this process be restarted.
-- `/readyz`: the controller once its caches synced and its CA loaded; a data plane once it applied a configuration and every listener of it is bound.
+- `/readyz`: the controller once its caches synced and its CA loaded; a data plane once it has a route table and every listener of its configuration is bound.
 - `/metrics`: Prometheus text format.
 
 Managed data planes start and stay live on `/livez` (startupProbe and livenessProbe) and take traffic on `/readyz`: a pod started while the controller is down stays NotReady until it answers, instead of being restarted in a loop.

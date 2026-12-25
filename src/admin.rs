@@ -8,8 +8,9 @@
 //! from the host netns, the one path with no delivery guarantee to a
 //! localnet/UDN VIP, and a restart cannot fix fabric conditions anyway
 //! (VIP reachability belongs to blackbox monitoring, from a client vantage).
-//! Any other path returns the readiness state — `200` while the data plane
-//! has live accept loops on this instance's listener ports, `503` otherwise.
+//! Any other path returns the readiness state: `200` while the data plane
+//! has a route table and live accept loops on this instance's listener ports,
+//! `503` otherwise.
 //!
 //! Wired by the operator as the data-plane pod's `readinessProbe` (default
 //! path) and `livenessProbe` (`/livez`), so traffic gates on real binds while
