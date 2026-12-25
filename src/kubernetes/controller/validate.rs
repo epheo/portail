@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use gateway_api::gateways::Gateway;
+use gateway_api::gateways::{Gateway, GatewayListeners};
 use gateway_api::referencegrants::v1beta1::ReferenceGrant;
 use k8s_openapi::api::core::v1::Secret;
 use kube::runtime::reflector::{ObjectRef, Store};
@@ -63,16 +63,34 @@ pub(super) struct ResolvedCerts {
     pub denied: HashMap<(String, (String, String)), CertRefError>,
 }
 
-/// `gateway` with each listener's denied refs left out, so that a Secret
-/// another listener may use never reaches it.
+/// Whether `gateway` wants the clients of `listener` to show a certificate.
+/// The data plane asks for none: served, the listener would let anyone in.
+fn wants_client_certs(gateway: &Gateway, listener: &GatewayListeners) -> bool {
+    let frontend = gateway.spec.tls.as_ref().and_then(|t| t.frontend.as_ref());
+    let Some(frontend) = frontend.filter(|_| listener.protocol == "HTTPS") else {
+        return false;
+    };
+    let mut per_port = frontend.per_port.iter().flatten();
+    match per_port.find(|p| p.port == listener.port) {
+        // It replaces the default, so one without validation turns it off.
+        Some(own) => own.tls.validation.is_some(),
+        None => frontend.default.validation.is_some(),
+    }
+}
+
+/// `gateway` as the data plane may serve it: without the listeners that want
+/// client certificates, and with each listener's denied refs left out, so
+/// that a Secret another listener may use never reaches it.
 pub(super) fn served_gateway<'g>(
     gateway: &'g Gateway,
     certs: &ResolvedCerts,
 ) -> std::borrow::Cow<'g, Gateway> {
-    if certs.denied.is_empty() {
+    let refused = |l: &GatewayListeners| wants_client_certs(gateway, l);
+    if certs.denied.is_empty() && !gateway.spec.listeners.iter().any(refused) {
         return std::borrow::Cow::Borrowed(gateway);
     }
     let mut served = gateway.clone();
+    served.spec.listeners.retain(|l| !refused(l));
     for listener in &mut served.spec.listeners {
         let name = listener.name.clone();
         let gw_ns = kube::ResourceExt::namespace(gateway).unwrap_or_else(|| "default".to_string());
@@ -337,7 +355,10 @@ pub(super) fn validate_gateway(
     status::GatewayCondition,
 ) {
     let mut listener_statuses: HashMap<String, status::ListenerStatus> = HashMap::new();
-    let conflicts = listener_conflicts(&gateway.spec.listeners);
+    // As `served_gateway` leaves them: a refused listener conflicts with none.
+    let mut standing = gateway.spec.listeners.clone();
+    standing.retain(|l| !wants_client_certs(gateway, l));
+    let conflicts = listener_conflicts(&standing);
 
     let supported_protocols = ["HTTP", "HTTPS", "TLS", "TCP", "UDP"];
 
@@ -357,6 +378,12 @@ pub(super) fn validate_gateway(
             ls.accepted_message =
                 "TLS listeners are served in Passthrough mode only; an HTTPS listener terminates"
                     .into();
+        } else if wants_client_certs(gateway, listener) {
+            ls.accepted = false;
+            ls.accepted_reason = "UnsupportedValue".into();
+            ls.accepted_message = "spec.tls.frontend asks for client certificates, which are not \
+                 supported: not served, rather than served without the check"
+                .into();
         } else if let Some(&reason) = conflicts.get(listener.name.as_str()) {
             let message = if reason == "ProtocolConflict" {
                 "Listener port shared with another listener using different protocol"
@@ -446,6 +473,11 @@ pub(super) fn validate_gateway(
             }
         } else {
             ls.supported_kinds = status::supported_kinds_of(served);
+        }
+
+        // Only now: the kinds it names are not what is wrong with it.
+        if wants_client_certs(gateway, listener) {
+            ls.supported_kinds.clear();
         }
 
         if !refs_failed {
@@ -1037,6 +1069,68 @@ mod tests {
         let web = &listeners["web"];
         assert!(web.accepted && !web.conflicted);
         assert!(gw_cond.ok);
+    }
+
+    /// An HTTPS listener whose clients must show a certificate is refused and
+    /// reaches no data plane: it was served to anyone, Programmed. A port's
+    /// own entry replaces the default; other protocols are untouched.
+    #[test]
+    fn a_listener_that_wants_client_certificates_is_refused() {
+        let validation = serde_json::json!({
+            "validation": {"caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "ca"}]}
+        });
+        let refused = |frontend: serde_json::Value| {
+            let mut gw = https_gateway("unused");
+            gw.spec.listeners = vec![
+                listener("a", 443, "HTTPS", Some("a.test")),
+                listener("b", 8443, "HTTPS", None),
+                listener("sni", 443, "TLS", Some("a.test")),
+                listener("http", 80, "HTTP", None),
+            ];
+            gw.spec.listeners[2].tls = Some(GatewayListenersTls {
+                mode: Some(GatewayListenersTlsMode::Passthrough),
+                ..Default::default()
+            });
+            let tls = serde_json::json!({ "frontend": frontend });
+            gw.spec.tls = Some(serde_json::from_value(tls).unwrap());
+            let certs = ResolvedCerts {
+                valid: CertData::new(),
+                errors: HashMap::new(),
+                denied: HashMap::new(),
+            };
+            let (statuses, gw_cond) = validate_gateway(&gw, "default", &certs);
+            assert!(gw_cond.ok);
+            let served = served_gateway(&gw, &certs);
+            let mut refused = Vec::new();
+            for l in &gw.spec.listeners {
+                let ls = &statuses[&l.name];
+                let kept = served.spec.listeners.iter().any(|s| s.name == l.name);
+                if ls.accepted_reason == "UnsupportedValue" {
+                    assert!(!ls.accepted && !ls.programmed && !kept, "{}", l.name);
+                    assert!(ls.accepted_message.contains("client certificates"));
+                    refused.push(l.name.clone());
+                } else {
+                    assert!(kept, "{}", l.name);
+                }
+            }
+            // `a`'s hostname is free once `a` is refused.
+            assert_eq!(statuses["sni"].conflicted, !refused.contains(&"a".into()));
+            refused
+        };
+        let none = serde_json::json!({});
+        assert_eq!(
+            refused(serde_json::json!({ "default": validation })),
+            ["a", "b"]
+        );
+        let off_on_443 = serde_json::json!({
+            "default": validation, "perPort": [{"port": 443, "tls": none}],
+        });
+        assert_eq!(refused(off_on_443), ["b"]);
+        let only_443 = serde_json::json!({
+            "default": none, "perPort": [{"port": 443, "tls": validation}],
+        });
+        assert_eq!(refused(only_443), ["a"]);
+        assert!(refused(serde_json::json!({ "default": none })).is_empty());
     }
 
     /// A Secret in the store as the apiserver holds it: with its UID.

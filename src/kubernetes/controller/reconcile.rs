@@ -1401,6 +1401,86 @@ mod tests {
         assert_eq!(set["status"]["listeners"][0]["name"], "extra", "{set}");
     }
 
+    /// Client certificates asked for on a live Gateway close its HTTPS
+    /// listeners, a ListenerSet's too: data planes went on serving them to
+    /// anyone.
+    #[tokio::test]
+    async fn listeners_that_want_client_certificates_leave_the_data_plane() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let mut p = Pipeline::new();
+        let cert = rcgen::generate_simple_self_signed(vec!["a.test".to_string()]).unwrap();
+        let pem = [
+            ("tls.crt", cert.cert.pem()),
+            ("tls.key", cert.signing_key.serialize_pem()),
+        ];
+        let mut secret = k8s_openapi::api::core::v1::Secret::default();
+        secret.metadata.name = Some("cert".into());
+        secret.metadata.namespace = Some("default".into());
+        secret.data = Some(
+            pem.map(|(k, v)| (k.to_string(), k8s_openapi::ByteString(v.into_bytes())))
+                .into(),
+        );
+        apply(&mut p.cluster.secrets, secret);
+        let https = |name: &str, port: i32| {
+            serde_json::json!({
+                "name": name, "port": port, "protocol": "HTTPS",
+                "tls": {"certificateRefs": [{"name": "cert"}]},
+                "allowedRoutes": {"kinds": [{"kind": "HTTPRoute"}]},
+            })
+        };
+        let set = serde_json::json!({
+            "metadata": {"name": "web", "namespace": "default", "generation": 1},
+            "spec": {"parentRef": {"name": "gw"}, "listeners": [https("extra", 8443)]},
+        });
+        apply(
+            &mut p.cluster.listener_sets,
+            serde_json::from_value(set).unwrap(),
+        );
+        let gateway = |generation: i64, tls: serde_json::Value| {
+            let mut gw = testkit::gateway("gw", generation);
+            let more = serde_json::from_value(https("https", 443)).unwrap();
+            gw.spec.listeners.push(more);
+            let same = serde_json::json!({"namespaces": {"from": "Same"}});
+            gw.spec.allowed_listeners = Some(serde_json::from_value(same).unwrap());
+            gw.spec.tls = serde_json::from_value(tls).unwrap();
+            gw
+        };
+        let names = |p: &Pipeline, gw: &Gateway| -> Vec<String> {
+            let served = p.served(gw).unwrap();
+            let listeners = served.config.gateway.listeners.iter();
+            listeners.map(|l| l.name.clone()).collect()
+        };
+
+        let gw = gateway(1, serde_json::Value::Null);
+        apply(&mut p.cluster.gateways, gw.clone());
+        p.pass(&gw).await.unwrap();
+        assert_eq!(names(&p, &gw), ["http", "https", "ls/default/web/extra"]);
+
+        let ca = serde_json::json!({"group": "", "kind": "ConfigMap", "name": "ca"});
+        let validation = serde_json::json!({"validation": {
+            "caCertificateRefs": [ca], "mode": "AllowInsecureFallback",
+        }});
+        let gw = gateway(2, serde_json::json!({"frontend": {"default": validation}}));
+        apply(&mut p.cluster.gateways, gw.clone());
+        p.api.clear();
+        p.pass(&gw).await.unwrap();
+        assert_eq!(names(&p, &gw), ["http"]);
+        for (kind, name, listener) in [("gateways", "gw", 1), ("listenersets", "web", 0)] {
+            let patch = p.api.status_patch(kind, name).unwrap();
+            let refused = &patch["status"]["listeners"][listener];
+            assert_eq!(
+                refused["supportedKinds"],
+                serde_json::json!([]),
+                "{refused}"
+            );
+            let conditions = refused["conditions"].as_array().unwrap();
+            let accepted = conditions.iter().find(|c| c["type"] == "Accepted").unwrap();
+            assert_eq!(accepted["reason"], "UnsupportedValue", "{refused}");
+            let refs = conditions.iter().find(|c| c["type"] == "ResolvedRefs");
+            assert_eq!(refs.unwrap()["status"], "True", "{refused}");
+        }
+    }
+
     /// A route naming a ListenerSet attaches to the set's listeners alone,
     /// and its status names the set; one naming the Gateway never reaches
     /// them; a section the set has not is no parent.

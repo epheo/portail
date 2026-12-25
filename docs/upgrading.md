@@ -8,6 +8,11 @@
 - 0.3.0 and older watch TLSRoute, TCPRoute and UDPRoute at alpha versions: downgrading to one needs the experimental channel's CRDs, the only ones that still serve them.
 - An older controller ignores GRPCRoute and ListenerSet: their traffic stops, and their statuses stay as last written.
 
+## From 0.4.0
+
+- An HTTPS listener whose Gateway sets a client certificate `validation` in `spec.tls.frontend` was served to any client. It is now `Accepted=False`, reason `UnsupportedValue`, and closed, in mode `AllowInsecureFallback` too.
+- Find them first: `kubectl get gateways -A -o json | jq -r '.items[] | select(.spec.tls.frontend) | "\(.metadata.namespace)/\(.metadata.name)"'`.
+
 ## From 0.3.0
 
 - Install Gateway API CRDs v1.7.0 first, standard or experimental channel. TLSRoute, TCPRoute and UDPRoute are watched at v1, which v1.4.1 does not serve: there these routes wait for their CRD, unserved, while HTTPRoute is served.
