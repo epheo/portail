@@ -29,11 +29,13 @@ use crate::proxy::backend_pool::{connect_tcp, BackendProto, ConnectError};
 use crate::proxy::h2_bridge::{unless_reset, H2Ctx};
 use crate::proxy::health::HealthRegistry;
 use crate::proxy::http_filters::{extract_header_mods, HeaderModifications};
+use crate::proxy::http_parser::is_forwarding_claim;
 use crate::routing::{Backend, BackendAction, HttpRouteRule, RouteTable};
 
 /// gRPC status codes the proxy answers with itself.
-const INTERNAL: u8 = 13;
+const RESOURCE_EXHAUSTED: u8 = 8;
 const UNIMPLEMENTED: u8 = 12;
+const INTERNAL: u8 = 13;
 const UNAVAILABLE: u8 = 14;
 
 /// Whether a request is gRPC: its content-type is `application/grpc`, or
@@ -78,6 +80,13 @@ pub(crate) async fn serve_stream(
     let Some(rule) = route(&routes, host, &parts, ctx.server_port) else {
         return answer(&mut respond, UNIMPLEMENTED, "no route", access);
     };
+    if let Some(limiter) = &rule.limiter {
+        if !limiter.check(ctx.peer.ip()) {
+            METRICS.rate_limited_total.inc();
+            ctx.listener_stats.rate_limited.inc();
+            return answer(&mut respond, RESOURCE_EXHAUSTED, "rate limited", access);
+        }
+    }
     rule.requests.fetch_add(1, Ordering::Relaxed);
     ctx.listener_stats.http_requests.inc();
     let Some(backend) = ctx
@@ -131,7 +140,7 @@ pub(crate) async fn serve_stream(
             if !ended {
                 pump(body, to_backend).await?;
             }
-            Ok::<_, h2::Error>(())
+            Ok::<_, anyhow::Error>(())
         });
         let mut download = std::pin::pin!(async {
             let response = unless_reset(response, |cx| respond.poll_reset(cx)).await?;
@@ -225,9 +234,10 @@ fn answer(
     }
 }
 
-/// The request as the backend gets it: the client's, with the rule's and
-/// the backend's header modifications, and the client and its scheme
-/// appended to `x-forwarded-for` and `x-forwarded-proto`, as HTTP/1 does.
+/// The request as the backend gets it, in HTTP/1's order: the client's
+/// forwarding claims dropped but `x-forwarded-for`, which is appended to,
+/// the proxy's own added, then the rule's and the backend's header
+/// modifications, which may replace either.
 fn backend_request(
     parts: &http::request::Parts,
     rule: &HttpRouteRule,
@@ -247,6 +257,19 @@ fn backend_request(
     let headers = request.headers_mut();
     *headers = parts.headers.clone();
     headers.remove(http::header::HOST);
+    for name in parts.headers.keys() {
+        if is_forwarding_claim(name.as_str().as_bytes()) {
+            headers.remove(name);
+        }
+    }
+    headers.append(
+        HeaderName::from_static("x-forwarded-for"),
+        HeaderValue::from_str(&ctx.peer.ip().to_string())?,
+    );
+    headers.insert(
+        HeaderName::from_static("x-forwarded-proto"),
+        HeaderValue::from_static(if ctx.is_tls { "https" } else { "http" }),
+    );
     for mods in [
         extract_header_mods(&rule.filters, false),
         extract_header_mods(&backend.filters, false),
@@ -256,14 +279,6 @@ fn backend_request(
     {
         apply_mods(headers, &mods);
     }
-    headers.append(
-        HeaderName::from_static("x-forwarded-for"),
-        HeaderValue::from_str(&ctx.peer.ip().to_string())?,
-    );
-    headers.append(
-        HeaderName::from_static("x-forwarded-proto"),
-        HeaderValue::from_static(if ctx.is_tls { "https" } else { "http" }),
-    );
     Ok(request)
 }
 
@@ -305,19 +320,20 @@ fn apply_mods(headers: &mut HeaderMap, mods: &HeaderModifications<'_>) {
 /// Every frame of `from` sent on to `to` under `to`'s flow control, then
 /// its trailers or its end, and the trailers' grpc-status. A frame's window
 /// is given back to the sender only once it is sent on: a reader that stops
-/// reading holds the writer.
-async fn pump(
-    mut from: h2::RecvStream,
-    mut to: h2::SendStream<Bytes>,
-) -> Result<Option<u16>, h2::Error> {
-    while let Some(chunk) = from.data().await {
-        let mut chunk = chunk?;
+/// reading holds the writer. A reset of `to` ends the wait for a frame: a
+/// silent `from` would hold a cancelled call open at its backend.
+async fn pump(mut from: h2::RecvStream, mut to: h2::SendStream<Bytes>) -> Result<Option<u16>> {
+    loop {
+        let next = async { from.data().await.transpose() };
+        let Some(mut chunk) = unless_reset(next, |cx| to.poll_reset(cx)).await? else {
+            break;
+        };
         let read = chunk.len();
         while !chunk.is_empty() {
             to.reserve_capacity(chunk.len());
             let granted = std::future::poll_fn(|cx| to.poll_capacity(cx))
                 .await
-                .ok_or(h2::Reason::CANCEL)??;
+                .ok_or(h2::Error::from(h2::Reason::CANCEL))??;
             // A window that shrank since: none granted yet.
             if granted == 0 {
                 continue;
@@ -332,7 +348,10 @@ async fn pump(
             to.send_trailers(trailers)?;
             Ok(status)
         }
-        None => to.send_data(Bytes::new(), true).map(|()| None),
+        None => {
+            to.send_data(Bytes::new(), true)?;
+            Ok(None)
+        }
     }
 }
 
@@ -634,19 +653,33 @@ mod tests {
     static FLOODED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
     fn table(backend: SocketAddr) -> RouteTable {
+        let filters = serde_json::json!([
+            {"type": "RequestHeaderModifier",
+             "requestHeaderModifier": {"set": [{"name": "x-set", "value": "yes"}]}},
+            {"type": "ResponseHeaderModifier",
+             "responseHeaderModifier": {"add": [{"name": "x-added", "value": "yes"}]}}
+        ]);
+        table_with(backend, filters, serde_json::json!({}))
+    }
+
+    /// `listener`'s fields are added to the listener's, or replace them.
+    fn table_with(
+        backend: SocketAddr,
+        filters: serde_json::Value,
+        listener: serde_json::Value,
+    ) -> RouteTable {
+        let mut on = serde_json::json!({"name": "l", "protocol": "HTTP", "port": 8080});
+        on.as_object_mut()
+            .unwrap()
+            .extend(listener.as_object().unwrap().clone());
         let config: crate::config::PortailConfig = serde_json::from_value(serde_json::json!({
-            "gateway": {"name": "g", "listeners": [{"name": "l", "protocol": "HTTP", "port": 8080}]},
+            "gateway": {"name": "g", "listeners": [on]},
             "grpcRoutes": [{
-                "parentRefs": [{"name": "g", "sectionName": "l"}],
+                "parentRefs": [{"name": "g", "sectionName": on["name"]}],
                 "hostnames": ["grpc.test"],
                 "rules": [{
                     "matches": [{"method": {"service": "test.Echo"}}],
-                    "filters": [
-                        {"type": "RequestHeaderModifier",
-                         "requestHeaderModifier": {"set": [{"name": "x-set", "value": "yes"}]}},
-                        {"type": "ResponseHeaderModifier",
-                         "responseHeaderModifier": {"add": [{"name": "x-added", "value": "yes"}]}}
-                    ],
+                    "filters": filters,
                     "backendRefs": [{"name": backend.ip().to_string(), "port": backend.port()}]
                 }]
             }]
@@ -658,6 +691,14 @@ mod tests {
 
     /// An h2c client of the h2 server, serving `routes` on port 8080.
     async fn client(routes: RouteTable) -> h2::client::SendRequest<Bytes> {
+        client_and_stats(routes).await.0
+    }
+
+    /// [`client`], and the counters of the listener it is served by.
+    async fn client_and_stats(
+        routes: RouteTable,
+    ) -> (h2::client::SendRequest<Bytes>, Arc<ListenerStats>) {
+        let stats = Arc::new(ListenerStats::default());
         let (io, server_io) = tokio::io::duplex(64 * 1024);
         let cfg = ServeConfig {
             max_idle_per_backend: 4,
@@ -674,7 +715,7 @@ mod tests {
             health: Arc::new(HealthRegistry::new()),
             pool: Arc::new(SharedBackendPool::new(4, cfg.connect_timeout)),
             cfg,
-            listener_stats: Arc::new(ListenerStats::default()),
+            listener_stats: stats.clone(),
             peer: "10.1.2.3:40000".parse().unwrap(),
             local: "127.0.0.1:8080".parse().unwrap(),
             drain: CancellationToken::new(),
@@ -686,7 +727,7 @@ mod tests {
         tokio::spawn(async move {
             let _ = conn.await;
         });
-        send
+        (send, stats)
     }
 
     fn call(path: &str) -> http::Request<()> {
@@ -874,6 +915,144 @@ mod tests {
         let (response, _) = send.send_request(call("/test.Echo/Cancel"), true).unwrap();
         let reset = within(response).await.unwrap_err();
         assert_eq!(reset.reason(), Some(h2::Reason::CANCEL));
+    }
+
+    /// A backend that sends each call's head and nothing more, and reports
+    /// the reset that ends it.
+    async fn silent_backend() -> (SocketAddr, UnboundedReceiver<h2::Reason>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (ended, rx) = unbounded_channel();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut conn = h2::server::handshake(tcp).await.unwrap();
+            while let Some(Ok((req, mut respond))) = conn.accept().await {
+                let ended = ended.clone();
+                tokio::spawn(async move {
+                    let _body = req.into_body();
+                    let mut out = respond
+                        .send_response(http::Response::new(()), false)
+                        .unwrap();
+                    let reset = std::future::poll_fn(|cx| out.poll_reset(cx)).await;
+                    let _ = ended.send(reset.unwrap());
+                });
+            }
+        });
+        (addr, rx)
+    }
+
+    /// A call cancelled while its backend says nothing ends at the backend
+    /// too, its request ended or not: no frame will come to tell the proxy.
+    #[tokio::test]
+    async fn a_cancelled_call_ends_at_a_silent_backend() {
+        let (backend, mut ended) = silent_backend().await;
+        let send = client(table(backend)).await;
+        for request_ended in [true, false] {
+            let mut ready = send.clone().ready().await.unwrap();
+            let (response, mut body) = ready.send_request(call("/test.Echo/Watch"), false).unwrap();
+            body.send_data(Bytes::from_static(b"hi"), request_ended)
+                .unwrap();
+            let _answer = within(response).await.unwrap().into_body();
+            body.send_reset(h2::Reason::CANCEL);
+            let reset = within(ended.recv()).await.unwrap();
+            assert_eq!(reset, h2::Reason::CANCEL, "request ended: {request_ended}");
+        }
+    }
+
+    /// The headers a backend sees of `request`, under `filters`.
+    async fn forwarded(request: http::Request<()>, filters: serde_json::Value) -> HeaderMap {
+        let (backend, mut seen) = echo_backend(false).await;
+        let send = client(table_with(backend, filters, serde_json::json!({}))).await;
+        let mut send = send.ready().await.unwrap();
+        let (_response, _) = send.send_request(request, true).unwrap();
+        within(seen.recv()).await.unwrap().headers
+    }
+
+    /// The client's word on its scheme, host and port never reaches the
+    /// backend as the proxy's; its `x-forwarded-for` is appended to.
+    #[tokio::test]
+    async fn a_clients_forwarding_claims_are_dropped() {
+        let mut request = call("/test.Echo/Say");
+        for (name, value) in [
+            ("forwarded", "for=6.6.6.6;proto=https"),
+            ("x-forwarded-host", "evil"),
+            ("x-forwarded-port", "443"),
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-scheme", "https"),
+            ("x-forwarded-ssl", "on"),
+            ("x-forwarded-for", "6.6.6.6"),
+            ("x-forwarded-hostname", "kept"),
+        ] {
+            request
+                .headers_mut()
+                .insert(name, HeaderValue::from_static(value));
+        }
+        let headers = forwarded(request, serde_json::json!([])).await;
+        for name in [
+            "forwarded",
+            "x-forwarded-host",
+            "x-forwarded-port",
+            "x-forwarded-scheme",
+            "x-forwarded-ssl",
+        ] {
+            assert!(!headers.contains_key(name), "{name}: {headers:?}");
+        }
+        let all = |name| headers.get_all(name).iter().collect::<Vec<_>>();
+        assert_eq!(all("x-forwarded-proto"), ["http"]);
+        assert_eq!(all("x-forwarded-for"), ["6.6.6.6", "10.1.2.3"]);
+        assert_eq!(headers["x-forwarded-hostname"], "kept");
+    }
+
+    /// A route may set what the client may not, and replaces the proxy's
+    /// own, as over HTTP/1: behind a TLS edge, `x-forwarded-proto: https`.
+    #[tokio::test]
+    async fn a_filter_has_the_last_word_on_forwarding_headers() {
+        let headers = forwarded(
+            call("/test.Echo/Say"),
+            serde_json::json!([{
+                "type": "RequestHeaderModifier",
+                "requestHeaderModifier": {"set": [
+                    {"name": "x-forwarded-proto", "value": "https"},
+                    {"name": "x-forwarded-host", "value": "edge.test"}
+                ]}
+            }]),
+        )
+        .await;
+        let all = |name| headers.get_all(name).iter().collect::<Vec<_>>();
+        assert_eq!(all("x-forwarded-proto"), ["https"]);
+        assert_eq!(all("x-forwarded-host"), ["edge.test"]);
+    }
+
+    /// A client past its listener's limit is RESOURCE_EXHAUSTED, its
+    /// backend not asked, and counted only as limited.
+    #[tokio::test]
+    async fn a_client_past_its_limit_is_resource_exhausted() {
+        let (backend, mut seen) = echo_backend(false).await;
+        // The limiter's registry is the process's, by port and listener name.
+        let limited = serde_json::json!({
+            "name": "grpc-limited-test",
+            "rate_limit": {"requestsPerSecond": 1, "burst": 1}
+        });
+        let (send, stats) =
+            client_and_stats(table_with(backend, serde_json::json!([]), limited)).await;
+        // No refill: a pause between the calls would grant the second.
+        crate::rate_limit::limiter_for(8080, "grpc-limited-test", 0, 1);
+        let mut statuses = Vec::new();
+        for _ in 0..2 {
+            let mut ready = send.clone().ready().await.unwrap();
+            let (response, _) = ready.send_request(call("/test.Echo/Say"), true).unwrap();
+            let response = within(response).await.unwrap();
+            assert_eq!(response.status(), 200);
+            statuses.push(response.headers().get("grpc-status").cloned());
+        }
+        assert_eq!(statuses, [None, Some(HeaderValue::from_static("8"))]);
+        within(seen.recv()).await.unwrap();
+        assert!(
+            seen.try_recv().is_err(),
+            "a limited call reached its backend"
+        );
+        assert_eq!(stats.rate_limited.get(), 1);
+        assert_eq!(stats.http_requests.get(), 1);
     }
 
     /// A backend that closes its connection after each call: the next call
