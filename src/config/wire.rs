@@ -174,19 +174,6 @@ fn check_header_modifier(m: &HeaderModifierConfig, side: Side) -> Result<()> {
     for (i, name) in m.remove.iter().enumerate() {
         check_modified_name(side, "remove", name).map_err(|e| anyhow!("remove[{}]: {}", i, e))?;
     }
-    // The proxy replaces the Host line with the first matching set entry
-    // and appends the rest.
-    if side == Side::Request {
-        let mut hosts = m.set.iter().enumerate().filter(|(_, h)| is_host(&h.name));
-        if let (Some((first, _)), Some((i, h))) = (hosts.next(), hosts.next()) {
-            return Err(anyhow!(
-                "set[{}].name: {:?}: Host already set by set[{}], a second would send two Host lines",
-                i,
-                h.name,
-                first
-            ));
-        }
-    }
     Ok(())
 }
 
@@ -631,18 +618,9 @@ mod tests {
         assert!(
             remove.starts_with("RequestHeaderModifier remove[0]: \"HOST\": Host can only be set")
         );
-        let twice = host(modifier(
-            vec![],
-            vec![header("Host", "a"), header("X-A", "b"), header("host", "c")],
-            &[],
-        ))
-        .unwrap_err();
-        assert!(
-            twice.starts_with(
-                "RequestHeaderModifier set[2].name: \"host\": Host already set by set[0]"
-            ),
-            "{twice}"
-        );
+        // The table keeps the first (compile::first_of_each_name).
+        let twice = vec![header("Host", "a"), header("host", "c")];
+        assert!(host(modifier(vec![], twice, &[])).is_ok());
     }
 
     #[test]

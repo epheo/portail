@@ -15,6 +15,7 @@
 - A RequestRedirect with `scheme` and no `port` goes to that scheme's well-known port, 80 or 443. It kept the listener's when the request came by the same scheme. To keep a port such as 8443, write `port`.
 - A ResponseHeaderModifier on a backendRef now applies when its rule has one too.
 - A header a filter sets leaves as one line. One that came in several left in as many: a backend given `X-Forwarded-For` by a `set` may now see fewer.
+- Where two entries of a `set` name one header, in any case, the first counts. HTTP/1 sent both, gRPC the last. Two of `Host` were refused.
 
 ## From 0.3.0
 

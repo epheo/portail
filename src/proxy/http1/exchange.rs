@@ -2370,6 +2370,48 @@ mod tests {
         assert_eq!(origins, ["https://app.test"], "{out}");
     }
 
+    /// A response modifier leaves a waiting connection no buffer grown by a
+    /// large request head: `filter_buf` stays with it, unlike `scratch_buf`.
+    #[tokio::test]
+    async fn a_response_modifier_keeps_no_large_buffer() {
+        let modifier = serde_json::json!({
+            "type": "ResponseHeaderModifier",
+            "responseHeaderModifier": {"set": [{"name": "X-A", "value": "a"}]}
+        });
+        for of_backend in [false, true] {
+            let (addr, _seen) = scripted(vec![Some(OK)]).await;
+            let mut target = to(addr);
+            if of_backend {
+                target["filters"] = serde_json::json!([modifier]);
+            }
+            let rt = retrying(serde_json::json!({
+                "filters": [modifier], "backendRefs": [target]
+            }));
+            let mut state = conn_state(rt, false);
+            let (mut client, inner) = tokio::io::duplex(64 * 1024);
+            let mut engine = Connection::Mem {
+                inner,
+                aborted: Default::default(),
+            };
+            let mut buf = Vec::new();
+            let request = format!(
+                "GET / HTTP/1.1\r\nHost: a.test\r\nCookie: {}\r\n\r\n",
+                "c".repeat(40_000)
+            );
+            let asked = async {
+                client.write_all(request.as_bytes()).await.unwrap();
+                let out = response(&mut client).await;
+                drop(client);
+                out
+            };
+            let served = crate::proxy::http1::serve_http(&mut engine, &mut buf, &mut state, false);
+            let (_, out) = tokio::join!(served, asked);
+            assert!(out.contains("\r\nX-A: a\r\n"), "{out}");
+            let kept = state.filter_buf.capacity();
+            assert!(kept < 4096, "{kept} bytes, of_backend={of_backend}");
+        }
+    }
+
     /// Once part of the body is still the client's to send there is nothing
     /// whole to send again: the first answer is the client's.
     #[tokio::test]
