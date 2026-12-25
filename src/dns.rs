@@ -5,8 +5,11 @@
 //! one error for the whole walk. A Service's name takes three to four steps of
 //! it, so that error may be another step's: a timeout on the Service, then "no
 //! such name" for the bare name. Here each step is asked alone, as an absolute
-//! name, and the one that answered is remembered: only its word empties a
+//! name, and the one that has the name is remembered: only its word empties a
 //! backend.
+//!
+//! resolv.conf is read as glibc reads it, but for LOCALDOMAIN, RES_OPTIONS and
+//! a search list left to the hostname's domain, none of them a pod's.
 //!
 //! The error codes are those of `hosts: files dns`, the image's: a module such
 //! as myhostname after dns turns each failure into "no such name".
@@ -47,23 +50,46 @@ pub(crate) struct Found {
 }
 
 /// Resolve `name` to every address it has: one per ready pod of a headless
-/// Service, a ClusterIP Service's VIP. A name `last` found is asked for
-/// where it was, nowhere else.
+/// Service, a ClusterIP Service's VIP. `last` is where it was found.
 pub(crate) fn lookup(name: &str, last: Option<&Found>) -> Result<Found, LookupError> {
+    // A comment in another encoding must not hide the file.
+    let read = |path| {
+        let bytes = std::fs::read(path).unwrap_or_default();
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    let (hosts, resolv_conf) = (read("/etc/hosts"), read("/etc/resolv.conf"));
+    lookup_in(name, last, &hosts, &resolv_conf, getaddrinfo)
+}
+
+fn lookup_in(
+    name: &str,
+    last: Option<&Found>,
+    hosts: &str,
+    resolv_conf: &str,
+    query: impl Fn(&str, libc::c_int) -> Result<Vec<SocketAddr>, GaiError>,
+) -> Result<Found, LookupError> {
     if let Ok(ip) = name.parse::<IpAddr>() {
         return Ok(Found {
             step: name.to_string(),
             addrs: vec![SocketAddr::new(ip, 0)],
         });
     }
-    let read = |path| std::fs::read_to_string(path).unwrap_or_default();
-    let steps = if in_hosts(&read("/etc/hosts"), name) {
+    if in_hosts(hosts, name) {
         // The hosts file has no absolute names.
-        vec![name.to_string()]
-    } else {
-        steps(&read("/etc/resolv.conf"), name)
-    };
-    walk(&steps, last, getaddrinfo)
+        return ask(name, &[], &query);
+    }
+    let steps = steps(resolv_conf, name);
+    let was = last.and_then(|last| Some((last, steps.iter().position(|s| *s == last.step)?)));
+    match was {
+        Some((last, at)) => {
+            let found = ask(&last.step, &last.addrs, &query)?;
+            // A wildcard domain late in the list answers for a Service that
+            // is missing: the Service has its name back once it answers.
+            let earlier = steps[..at].iter().find_map(|s| ask(s, &[], &query).ok());
+            Ok(earlier.unwrap_or(found))
+        }
+        None => walk(&steps, &query),
+    }
 }
 
 fn in_hosts(hosts: &str, name: &str) -> bool {
@@ -82,61 +108,71 @@ fn steps(resolv_conf: &str, name: &str) -> Vec<String> {
     }
     let (mut search, mut ndots) = (Vec::new(), 1);
     for line in resolv_conf.lines() {
-        let mut words = line.split_whitespace();
-        match words.next() {
+        // A keyword counts at the start of its line only.
+        let Some((keyword, rest)) = line.split_once([' ', '\t']) else {
+            continue;
+        };
+        let mut words = rest.split_whitespace().peekable();
+        match keyword {
             // The last of either counts.
-            Some("search" | "domain") => search = words.collect(),
-            Some("options") => {
-                for option in words {
-                    if let Some(n) = option.strip_prefix("ndots:") {
-                        ndots = n.parse().unwrap_or(ndots);
-                    }
+            "search" if words.peek().is_some() => search = words.collect(),
+            "domain" if words.peek().is_some() => search = words.take(1).collect(),
+            "options" => {
+                for n in words.filter_map(|option| option.strip_prefix("ndots:")) {
+                    let digits = n.split(|c: char| !c.is_ascii_digit()).next();
+                    // 15: RES_MAXNDOTS.
+                    ndots = digits.unwrap_or_default().parse().unwrap_or(0).min(15);
                 }
             }
             _ => {}
         }
     }
+    let bare = format!("{name}.");
     let mut steps: Vec<String> = search
         .iter()
-        .map(|suffix| suffix.trim_matches('.'))
-        .filter(|suffix| !suffix.is_empty())
-        .map(|suffix| format!("{name}.{suffix}."))
+        .map(|suffix| match suffix.trim_matches('.') {
+            "" => bare.clone(),
+            suffix => format!("{bare}{suffix}."),
+        })
         .collect();
-    let bare = format!("{name}.");
     if name.matches('.').count() >= ndots {
         steps.insert(0, bare);
     } else {
         steps.push(bare);
     }
+    let mut seen = HashSet::new();
+    steps.retain(|step| seen.insert(step.clone()));
     steps
 }
 
 type GaiError = (libc::c_int, String);
 
-/// The first of `steps` that has addresses, or where `last` was found.
+/// The first of `steps` that has addresses. After one without an answer only
+/// the bare name is asked, as getaddrinfo does after a timeout: four steps of a
+/// silent server cost four of them, and an external name is a bare one.
 fn walk(
     steps: &[String],
-    last: Option<&Found>,
     query: impl Fn(&str, libc::c_int) -> Result<Vec<SocketAddr>, GaiError>,
 ) -> Result<Found, LookupError> {
-    // A step the list no longer has is no place to look.
-    if let Some(last) = last.filter(|last| steps.contains(&last.step)) {
-        return ask(&last.step, &last.addrs, &query);
-    }
     let mut none = LookupError::NoAddress("no name to ask for".to_string());
-    for step in steps {
+    for (at, step) in steps.iter().enumerate() {
         match ask(step, &[], &query) {
-            Ok(found) => return Ok(found),
-            // One without an answer may be where the name is.
-            Err(why) if !matches!(none, LookupError::NoAnswer(_)) => none = why,
-            Err(_) => {}
+            Err(why @ LookupError::NoAddress(_)) => none = why,
+            Err(why @ LookupError::NoAnswer(_)) => {
+                // The one that every other starts with.
+                let bare = steps[at + 1..]
+                    .iter()
+                    .find(|bare| step.starts_with(bare.as_str()));
+                return bare.and_then(|bare| ask(bare, &[], &query).ok()).ok_or(why);
+            }
+            found => return found,
         }
     }
     Err(none)
 }
 
-/// The addresses of absolute name `step`, which had `had`. An answer for one
-/// family only, when the other's is wanted and does not come, is no answer.
+/// The addresses of `step`, which had `had`. A family that gets no answer
+/// keeps the addresses it had.
 fn ask(
     step: &str,
     had: &[SocketAddr],
@@ -151,6 +187,7 @@ fn ask(
         Err((_, e)) => return Err(LookupError::NoAnswer(why(&e))),
     };
     let nothing = addrs.is_empty();
+    let mut unanswered = None;
     let families: [(libc::c_int, fn(&SocketAddr) -> bool); 2] = [
         (libc::AF_INET, SocketAddr::is_ipv4),
         (libc::AF_INET6, SocketAddr::is_ipv6),
@@ -162,11 +199,14 @@ fn ask(
         match query(step, family) {
             Ok(more) => addrs.extend(more),
             Err((libc::EAI_NODATA | libc::EAI_NONAME, _)) => {}
-            Err((_, e)) => return Err(LookupError::NoAnswer(why(&e))),
+            Err((_, e)) => {
+                addrs.extend(had.iter().filter(|addr| of_family(addr)));
+                unanswered = Some(LookupError::NoAnswer(why(&e)));
+            }
         }
     }
     if addrs.is_empty() {
-        return Err(LookupError::NoAddress(why("has no address")));
+        return Err(unanswered.unwrap_or_else(|| LookupError::NoAddress(why("has no address"))));
     }
     let mut seen = HashSet::new();
     addrs.retain(|addr| seen.insert(*addr));
@@ -204,18 +244,17 @@ fn getaddrinfo(name: &str, family: libc::c_int) -> Result<Vec<SocketAddr>, GaiEr
     // `ai_addr` of its `ai_family`, freed once, after its last use.
     unsafe {
         while let Some(entry) = next.as_ref() {
-            match entry.ai_family {
-                libc::AF_INET => {
-                    let sa = &*entry.ai_addr.cast::<libc::sockaddr_in>();
+            let sa = entry.ai_addr;
+            if entry.ai_family == libc::AF_INET {
+                if let Some(sa) = sa.cast::<libc::sockaddr_in>().as_ref() {
                     let ip = Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
                     addrs.push(SocketAddr::from((ip, 0)));
                 }
-                libc::AF_INET6 => {
-                    let sa = &*entry.ai_addr.cast::<libc::sockaddr_in6>();
+            } else if entry.ai_family == libc::AF_INET6 {
+                if let Some(sa) = sa.cast::<libc::sockaddr_in6>().as_ref() {
                     let ip = Ipv6Addr::from(sa.sin6_addr.s6_addr);
                     addrs.push(SocketAddrV6::new(ip, 0, 0, sa.sin6_scope_id).into());
                 }
-                _ => {}
             }
             next = entry.ai_next;
         }
@@ -246,17 +285,15 @@ impl Answers {
         if !self.0.contains_key(name) {
             let was = last.found(name);
             let mut said = lookup(name, was);
-            if let Err(LookupError::NoAnswer(why)) = &said {
-                METRICS.dns_lookup_failures_total.inc();
-                if let Some(was) = was {
-                    warn!(
-                        "No DNS answer for backend {}, its last {} address(es) kept: {}",
-                        name,
-                        was.addrs.len(),
-                        why
-                    );
-                    said = Ok(was.clone());
-                }
+            if let (Err(LookupError::NoAnswer(why)), Some(was)) = (&said, was) {
+                METRICS.dns_answers_kept_total.inc();
+                warn!(
+                    "No DNS answer for backend {}, its last {} address(es) kept: {}",
+                    name,
+                    was.addrs.len(),
+                    why
+                );
+                said = Ok(was.clone());
             }
             self.0.insert(name.to_string(), said);
         }
@@ -346,12 +383,12 @@ mod tests {
         Err((code, String::new()))
     }
 
-    /// `NAME` walked in a pod, DNS saying `says(step, family)`.
+    /// `NAME` looked up in a pod, DNS saying `says(step, family)`.
     fn walked(
         last: Option<&Found>,
         says: impl Fn(&str, libc::c_int) -> Said,
     ) -> Result<Vec<SocketAddr>, LookupError> {
-        walk(&steps(POD, NAME), last, says).map(|found| found.addrs)
+        lookup_in(NAME, last, "", POD, says).map(|found| found.addrs)
     }
 
     fn was(of: &[&str]) -> Found {
@@ -381,13 +418,17 @@ mod tests {
             ]
         );
         // As many dots as ndots: the bare name first.
-        assert_eq!(
-            steps(
-                "domain old\nsearch corp. .\noptions rotate ndots:2 timeout:1",
-                NAME
-            ),
-            [BARE, "web.prod.svc.corp."]
-        );
+        let bare_first = [BARE, "web.prod.svc.corp."];
+        for conf in [
+            "domain old\nsearch corp.\noptions rotate ndots:2 timeout:1",
+            "search\tcorp\nsearch \n search indented\noptions\tndots:2x",
+            "search old older\ndomain corp ignored\noptions ndots:9 ndots:",
+            "search corp . corp\noptions ndots:0",
+        ] {
+            assert_eq!(steps(conf, NAME), bare_first, "{conf:?}");
+        }
+        // The root in the list is the bare name.
+        assert_eq!(steps("search . corp\noptions ndots:99", NAME), bare_first);
         assert_eq!(steps("", "host"), ["host."]);
         assert_eq!(steps(POD, "api.example.org."), ["api.example.org."]);
     }
@@ -404,28 +445,49 @@ mod tests {
     }
 
     #[test]
+    fn a_hosts_file_name_is_asked_for_as_it_is() {
+        let hosts = format!("10.0.0.7 {NAME}\n");
+        let found = lookup_in(NAME, None, &hosts, POD, |step, _| {
+            assert_eq!(step, NAME);
+            Ok(addrs(&[V4]))
+        });
+        assert_eq!(found.unwrap().addrs, addrs(&[V4]));
+    }
+
+    #[test]
     fn a_name_is_found_past_the_steps_without_it() {
-        let found = walk(&steps(POD, NAME), None, |step, _| match step {
+        let found = lookup_in(NAME, None, "", POD, |step, _| match step {
             CLUSTER => Ok(addrs(&[V4, V4])),
             _ => err(libc::EAI_NONAME),
         });
         assert_eq!(found, Ok(was(&[V4])));
+        assert!(gone(walked(None, |_, _| err(libc::EAI_NONAME))));
     }
 
-    /// A failed step does not hide the name in a later one, and leaves a
-    /// name found nowhere unknown.
+    /// An external name is found although a step before it fails, and a
+    /// silent server costs two timeouts, not one per step.
     #[test]
-    fn a_first_walk_goes_past_a_step_without_an_answer() {
-        let first_fails = |found: &'static [&str]| {
-            walked(None, move |step, _| match step {
-                CLUSTER if !found.is_empty() => Ok(addrs(found)),
-                "web.prod.svc.ns.svc.cluster.local." => err(libc::EAI_AGAIN),
-                _ => err(libc::EAI_NONAME),
+    fn a_first_walk_asks_only_the_bare_name_after_a_failure() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let first_fails = |bare: Said| {
+            asked.borrow_mut().clear();
+            walked(None, |step, _| {
+                asked.borrow_mut().push(step.to_string());
+                match step {
+                    BARE => bare.clone(),
+                    _ => err(libc::EAI_AGAIN),
+                }
             })
         };
-        assert_eq!(first_fails(&[V4]), Ok(addrs(&[V4])));
-        assert!(unanswered(first_fails(&[])));
-        assert!(gone(walked(None, |_, _| err(libc::EAI_NONAME))));
+        assert_eq!(first_fails(Ok(addrs(&[V4]))), Ok(addrs(&[V4])));
+        // Whatever the bare name says, the step before it said nothing.
+        for code in [libc::EAI_AGAIN, libc::EAI_NONAME] {
+            assert!(unanswered(first_fails(err(code))));
+        }
+        assert_eq!(
+            *asked.borrow(),
+            ["web.prod.svc.ns.svc.cluster.local.", BARE]
+        );
     }
 
     /// What getaddrinfo's own walk got wrong, both ways: the bare name's
@@ -447,6 +509,29 @@ mod tests {
         assert!(gone(cluster(libc::EAI_NODATA)));
     }
 
+    /// A node's search domain with a wildcard record takes a Service's name
+    /// while the Service has no address, and only while it has none.
+    #[test]
+    fn a_name_goes_back_to_its_earlier_step() {
+        let conf = POD.replace("cluster.local\n", "cluster.local corp\n");
+        let look = |last: Option<&Found>, service: Said| {
+            let found = lookup_in(NAME, last, "", &conf, |step, _| match step {
+                CLUSTER => service.clone(),
+                "web.prod.svc.corp." => Ok(addrs(&["10.9.9.9:0"])),
+                _ => err(libc::EAI_NONAME),
+            });
+            found.unwrap()
+        };
+        let wildcard = look(None, err(libc::EAI_NONAME));
+        assert_eq!(wildcard.addrs, addrs(&["10.9.9.9:0"]));
+        let missing = [err(libc::EAI_NODATA), err(libc::EAI_AGAIN)];
+        for still in missing {
+            assert_eq!(look(Some(&wildcard), still), wildcard);
+        }
+        let back = look(Some(&wildcard), Ok(addrs(&[V4])));
+        assert_eq!(back, was(&[V4]));
+    }
+
     #[test]
     fn a_step_the_list_lost_is_not_asked() {
         let last = Found {
@@ -463,31 +548,31 @@ mod tests {
     /// glibc says "no data" when one family has none and the other's query
     /// failed, and gives one family's addresses when the other's failed.
     #[test]
-    fn half_an_answer_is_none() {
+    fn a_family_without_an_answer_keeps_what_it_had() {
         let families = |both: Said, v4: Said, v6: Said| {
-            move |_: &str, family| match family {
-                libc::AF_UNSPEC => both.clone(),
-                libc::AF_INET => v4.clone(),
-                _ => v6.clone(),
+            move |step: &str, family| match (step, family) {
+                (CLUSTER, libc::AF_UNSPEC) => both.clone(),
+                (CLUSTER, libc::AF_INET) => v4.clone(),
+                (CLUSTER, _) => v6.clone(),
+                _ => err(libc::EAI_NONAME),
             }
         };
         let (again, nodata) = (err(libc::EAI_AGAIN), err(libc::EAI_NODATA));
-        let v4: Said = Ok(addrs(&[V4]));
-        let only_v4 = Ok(addrs(&[V4]));
-        let single = was(&[V4]);
-        let dual = was(&[V4, V6]);
+        let moved = "10.0.0.8:0";
+        let v4: Said = Ok(addrs(&[moved]));
+        let (single, dual) = (was(&[V4]), was(&[V4, V6]));
 
         let v4_failed = families(nodata.clone(), again.clone(), nodata.clone());
-        assert!(unanswered(walked(Some(&single), v4_failed)));
+        assert_eq!(walked(Some(&single), &v4_failed), Ok(addrs(&[V4])));
+        assert!(unanswered(walked(None, v4_failed)));
 
+        // The family that answered is taken at its word.
         let v6_failed = families(v4.clone(), v4.clone(), again);
-        assert!(unanswered(walked(Some(&dual), &v6_failed)));
-        // One never seen is not waited for.
-        assert_eq!(walked(Some(&single), v6_failed), only_v4);
+        assert_eq!(walked(Some(&dual), &v6_failed), Ok(addrs(&[moved, V6])));
+        assert_eq!(walked(Some(&single), v6_failed), Ok(addrs(&[moved])));
 
-        // Its last address gone, by DNS's own word.
         let v6_gone = families(v4.clone(), v4, nodata);
-        assert_eq!(walked(Some(&dual), v6_gone), only_v4);
+        assert_eq!(walked(Some(&dual), v6_gone), Ok(addrs(&[moved])));
     }
 
     /// The real resolver, asked for nothing past the hosts file.

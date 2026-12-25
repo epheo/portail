@@ -345,7 +345,7 @@ A name DNS does not answer for (a timeout, `SERVFAIL`, no server reached):
 
 - Kubernetes: its last addresses stay, until DNS answers. Passive health takes out those that fail.
 - The answer that counts is that of the full name that had them, `<service>.<namespace>.svc.<cluster domain>` for a Service, not of another step of the pod's DNS search list.
-- Each such lookup counts in `portail_dns_lookup_failures_total`.
+- Each lookup that keeps them counts in `portail_dns_answers_kept_total`.
 - One never answered has no address yet, and is asked for again at each refresh.
 - Standalone: the config fails to load; a SIGHUP reload keeps the running routes.
 
