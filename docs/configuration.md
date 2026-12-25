@@ -149,7 +149,7 @@ gone, backend died with headers already sent) produce no line.
 
 A gRPC call's line is written however the call ends, as a cancelled call
 is gRPC's routine end:
-- `host` is its `:authority`;
+- `host` is its client's `:authority`;
 - `grpc_status` is the code it ended with: its backend's, or the proxy's
   own when it answered itself (`backend` `null`);
 - one ended before its answer's head has `status` 0 and no `grpc_status`;
@@ -545,6 +545,7 @@ Calls:
 - No match is `UNIMPLEMENTED`, never an HTTP route. A backend that cannot be reached is `UNAVAILABLE`. Both are trailers-only answers.
 - Backends are spoken h2: over TLS, ALPN `h2`, when the port has a BackendTLSPolicy or `appProtocol: https` (unverified); h2c otherwise.
 - `X-Forwarded-*` headers are set and dropped as over HTTP/1. A header modifier may replace the proxy's own.
+- A `Host` that a header modifier sets is the `:authority` its backend gets.
 - A call its client cancels is cancelled at its backend at once.
 - Each client connection has its own connection to each gRPC backend: a client that stops reading stalls only its own streams.
 - No timeout of the proxy's bounds a call: gRPC's deadlines are the client's. `backendTimeout` bounds the connect and the TLS and h2 handshakes.
@@ -554,7 +555,8 @@ Refused, the route `Accepted=False` with reason `UnsupportedValue`:
 - a `RequestMirror` filter, or any filter but the two header modifiers;
 - a Gateway backend: it is reached over HTTP/1 behind a PROXY header;
 - `sessionPersistence`;
-- an `Exact` method match naming neither service nor method.
+- an `Exact` method match naming neither service nor method;
+- a header modifier setting `Host` to what is no authority, or to one with a user (`u@host`).
 
 A Service port that asks for PROXY protocol v2 is `UNAVAILABLE` to gRPC: one backend h2 connection carries many clients' calls.
 

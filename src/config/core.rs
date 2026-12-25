@@ -3318,4 +3318,30 @@ mod tests {
             );
         }
     }
+
+    /// Every call of the rule would fail on it, with nothing in the status.
+    #[test]
+    fn a_grpc_rule_sets_no_host_that_is_no_authority() {
+        let built = |host: &str, on_backend: bool| {
+            let filters = serde_json::json!([{"type": "RequestHeaderModifier",
+                "requestHeaderModifier": {"set": [{"name": "host", "value": host}]}}]);
+            let mut rule = serde_json::json!({"backendRefs": to(8001)});
+            match on_backend {
+                true => rule["backendRefs"][0]["filters"] = filters,
+                false => rule["filters"] = filters,
+            }
+            let table = grpc_and_http(serde_json::json!([rule])).to_route_table_strict();
+            table.map(drop).map_err(|e| format!("{e:#}"))
+        };
+        for on_backend in [false, true] {
+            for host in ["inner.test", "Inner.test:8443", "[::1]:50051"] {
+                assert_eq!(built(host, on_backend), Ok(()));
+            }
+            for host in ["", "inner.test ", "a b", "::1", "a/b", "u@a"] {
+                let refused = built(host, on_backend).expect_err(host);
+                assert!(refused.contains("is no authority"), "{refused}");
+                assert_eq!(refused.contains("backendRef 0"), on_backend, "{refused}");
+            }
+        }
+    }
 }

@@ -219,12 +219,37 @@ fn check_grpc_rule(rule: &GrpcRouteRule) -> Result<(), RouteError> {
             }
         }
     }
+    check_authority(&rule.filters)?;
+    for (i, backend) in rule.backend_refs.iter().enumerate() {
+        check_authority(&backend.filters).map_err(|e| e.at(format_args!("backendRef {i}")))?;
+    }
     // A Gateway is reached over HTTP/1 behind a PROXY header, and gRPC
     // needs h2 to its backend.
     if let Some(i) = rule.backend_refs.iter().position(BackendRef::is_gateway) {
         return Err(RouteError::unsupported(format!(
             "backendRef {i}: a gRPC rule cannot reach a Gateway backend"
         )));
+    }
+    Ok(())
+}
+
+/// A `Host` the filters set goes out as the call's `:authority`, which no
+/// h2 client sends malformed: HTTP/1 leaves such a value to the backend.
+fn check_authority(filters: &[HttpRouteFilter]) -> Result<(), RouteError> {
+    for (i, filter) in filters.iter().enumerate() {
+        let HttpRouteFilter::RequestHeaderModifier { config } = filter else {
+            continue;
+        };
+        for header in &config.set {
+            // RFC 9113 8.3.1: no userinfo.
+            let good = |v: &str| !v.contains('@') && v.parse::<http::uri::Authority>().is_ok();
+            if header.name.eq_ignore_ascii_case("host") && !good(&header.value) {
+                return Err(RouteError::unsupported(format!(
+                    "filter {i}: Host {:?} is no authority, which a gRPC call needs",
+                    header.value
+                )));
+            }
+        }
     }
     Ok(())
 }
