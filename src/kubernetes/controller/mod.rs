@@ -31,6 +31,7 @@ mod validate;
 mod watch;
 
 use crate::kubernetes::reads::{Kind as ReadKind, ReadIndex, Recorded};
+use crate::kubernetes::status_list::StatusList;
 use futures::StreamExt;
 use gateway_api::backendtlspolicies::BackendTlsPolicy;
 use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Secret, Service};
@@ -71,7 +72,7 @@ use reports::ReportStore;
 use watch::{
     all_gateway_refs, create_optional_reflector, create_reflector, create_reflector_with_config,
     drop_unread_metadata, map_policy_to_gateways, map_route_to_gateways, map_secret_to_gateways,
-    Listings, PendingWatches,
+    map_set_to_gateways, Listings, PendingWatches,
 };
 
 /// A reconcile pass failed; the controller runtime retries via `error_policy`.
@@ -320,6 +321,7 @@ pub async fn run(args: ControllerArgs, shutdown: CancellationToken) -> anyhow::R
 
     // The route watches find the Gateway of a route's ListenerSet here.
     let [rs1, rs2, rs3, rs4, rs5] = std::array::from_fn::<_, 5, _>(|_| store_listener_sets.clone());
+    let rs6 = store_listener_sets.clone();
     let ctx = Arc::new(ControllerCtx {
         client: client.clone(),
         controller_name: args.controller_name.clone(),
@@ -483,7 +485,7 @@ pub async fn run(args: ControllerArgs, shutdown: CancellationToken) -> anyhow::R
     let [gw12, gw13] = std::array::from_fn::<_, 2, _>(|_| store_gateways.clone());
     let controller_name = args.controller_name.clone();
     let (gw14, cn6) = (store_gateways.clone(), args.controller_name.clone());
-    let (gw15, reads7) = (store_gateways.clone(), ctx.reads.clone());
+    let set_ctx = ctx.clone();
 
     let gw_controller = Controller::for_stream(gw_stream, store_gateways)
         // Routes: targeted, to the Gateway(s) its parentRefs name and the
@@ -505,7 +507,7 @@ pub async fn run(args: ControllerArgs, shutdown: CancellationToken) -> anyhow::R
         })
         // Secret: targeted — only reconcile Gateways referencing this secret in TLS
         .watches_stream(secret_stream, move |secret: Secret| {
-            map_secret_to_gateways(&secret, &gw5)
+            map_secret_to_gateways(&secret, &gw5, &rs6)
         })
         // RateLimitPolicy: targeted like routes, by targetRef and status.
         .watches_stream(policy_stream, move |policy: RateLimitPolicy| {
@@ -525,10 +527,8 @@ pub async fn run(args: ControllerArgs, shutdown: CancellationToken) -> anyhow::R
         .watches_stream(reference_grant_stream, move |grant: ReferenceGrant| {
             readers(&reads3, &gw9, ReadKind::ReferenceGrant, &grant)
         })
-        // A pass reads every set to find its own: a set's change wakes the
-        // Gateways it named and names, whichever read it.
         .watches_stream(listener_set_stream, move |set: ListenerSet| {
-            readers(&reads7, &gw15, ReadKind::ListenerSet, &set)
+            listener_set_gateways(&set_ctx, &set)
         })
         // A class appearing or changing controllerName flips which Gateways
         // are ours, so re-evaluate all of them.
@@ -739,6 +739,20 @@ fn service_readers(
     woken
 }
 
+/// The Gateways a ListenerSet's event wakes, the class pass too when what we
+/// wrote for the set may be left behind.
+fn listener_set_gateways(ctx: &ControllerCtx, set: &ListenerSet) -> Vec<ObjectRef<Gateway>> {
+    let gateways = &ctx.cache.gateways;
+    let read_by = readers(&ctx.reads, gateways, ReadKind::ListenerSet, set);
+    let (ns, name) = (set.namespace().unwrap_or_default(), set.name_any());
+    let exists = ctx.cache.listener_sets.get(&ns, &name).is_some();
+    let (woken, left) = map_set_to_gateways(set, exists, read_by, gateways);
+    if left {
+        ctx.departures.wake();
+    }
+    woken
+}
+
 /// The Gateways of `store` a BackendTLSPolicy's status says `controller`
 /// wrote an ancestor entry for.
 fn reported_ancestors(
@@ -747,20 +761,10 @@ fn reported_ancestors(
     controller: &str,
 ) -> Vec<ObjectRef<Gateway>> {
     policy
-        .status
-        .iter()
-        .flat_map(|s| s.ancestors.iter())
-        .filter(|a| a.controller_name == controller)
-        .filter(|a| a.ancestor_ref.kind.as_deref().unwrap_or("Gateway") == "Gateway")
-        .filter_map(|a| {
-            let namespace = a
-                .ancestor_ref
-                .namespace
-                .clone()
-                .or_else(|| policy.namespace())?;
-            let gateway = ObjectRef::new(&a.ancestor_ref.name).within(&namespace);
-            store.get(&gateway).map(|_| gateway)
-        })
+        .reported(controller)
+        .filter(|parent| parent.kind == "Gateway")
+        .map(|parent| ObjectRef::new(parent.name).within(parent.namespace))
+        .filter(|gateway| store.get(gateway).is_some())
         .collect()
 }
 
@@ -882,6 +886,48 @@ mod tests {
         );
         p.pass(&gw).await.unwrap();
         assert_eq!(woken(&p, ReadKind::Service, &web), gw_ref());
+    }
+
+    /// A ListenerSet wakes the Gateway that read it, admitted or not, and no
+    /// other: every set's change woke every Gateway.
+    #[tokio::test]
+    async fn a_pass_is_woken_by_the_listener_sets_naming_it() {
+        let set = |name: &str, gateway: &str| -> ListenerSet {
+            serde_json::from_value(json!({
+                "metadata": {"name": name, "namespace": "default"},
+                "spec": {
+                    "parentRef": {"name": gateway},
+                    "listeners": [{"name": "a", "port": 8081, "protocol": "HTTP"}],
+                },
+            }))
+            .unwrap()
+        };
+        let (ours, theirs) = (set("ours", "gw"), set("theirs", "gw2"));
+        let mut p = passed(
+            testkit::gateway("gw", 1),
+            testkit::http_route("r", &["gw"], 1),
+            |p| {
+                apply(&mut p.cluster.listener_sets, ours.clone());
+                apply(&mut p.cluster.listener_sets, theirs.clone());
+            },
+        )
+        .await;
+        assert_eq!(woken(&p, ReadKind::ListenerSet, &ours), gw_ref());
+        // Moved away since: the Gateway it left still wakes.
+        assert_eq!(
+            woken(&p, ReadKind::ListenerSet, &set("ours", "gw2")),
+            gw_ref()
+        );
+        assert!(woken(&p, ReadKind::ListenerSet, &theirs).is_empty());
+
+        assert_eq!(listener_set_gateways(&p.ctx, &ours), gw_ref());
+        assert!(!p.ctx.departures.woken(), "nothing left behind");
+        assert_eq!(listener_set_gateways(&p.ctx, &set("ours", "gw2")), gw_ref());
+        assert!(p.ctx.departures.woken(), "moved");
+        let deleted = kube::runtime::watcher::Event::Delete(ours.clone());
+        p.cluster.listener_sets.apply_watcher_event(&deleted);
+        assert_eq!(listener_set_gateways(&p.ctx, &ours), gw_ref());
+        assert!(p.ctx.departures.woken(), "deleted");
     }
 
     /// A cross-namespace backend reads the grants of its namespace alone.

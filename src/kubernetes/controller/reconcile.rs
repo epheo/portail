@@ -11,27 +11,23 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use gateway_api::experimental::httproutes::v1::HttpRoute;
-use gateway_api::experimental::tcproutes::v1::TcpRoute;
-use gateway_api::experimental::tlsroutes::v1::TlsRoute;
-use gateway_api::experimental::udproutes::v1::UdpRoute;
 use gateway_api::gatewayclasses::GatewayClass;
 use gateway_api::gateways::Gateway;
 
 use super::external_ips::{self, Assignment};
 use super::gateway_backends::{self, trusted_addresses};
 use super::provision::Provisioned;
-use super::translate::{translate, Observed, Plan, Rejected, Statuses, Unplanned};
+use super::translate::{translate, Plan, Rejected, Statuses, Unplanned};
 use super::{
     params, programmed, provision, skip_requeue_secs, success_requeue_secs, ControllerCtx,
     ReconcileError, ERROR_REQUEUE_SECS,
 };
 use crate::config::ProxyProtocolConfig;
-use crate::kubernetes::crds::{ExternalNameBackends, RateLimitPolicy};
-use crate::kubernetes::naming::FIELD_MANAGER;
+use crate::kubernetes::crds::ExternalNameBackends;
 use crate::kubernetes::parent_ref::Named;
 use crate::kubernetes::reconciler::{PolicyAcceptance, RouteAcceptance};
 use crate::kubernetes::status;
+use crate::kubernetes::status_list::{Observed, Owner};
 use crate::logging::{debug, info, warn};
 use crate::sync::{GatewayKey, GatewayRef, Pending, PendingTrusted, Snapshot, TrustedFrom, HOLD};
 
@@ -86,7 +82,7 @@ async fn write_route_statuses(
     programmed: bool,
     writes: &mut Writes,
 ) {
-    let owner = status::Owner {
+    let owner = Owner {
         controller: &ctx.controller_name,
         gw_name: &gateway.name,
         gw_ns: &gateway.namespace,
@@ -125,32 +121,8 @@ async fn write_route_statuses(
     }
 
     for o in observed {
-        let entries = desired
-            .remove(&(o.kind, o.namespace.as_str(), o.name.as_str()))
-            .unwrap_or_default();
-        macro_rules! write_parents {
-            ($ty:ty) => {
-                status::write_owned_entries::<$ty>(
-                    &ctx.client,
-                    &o.namespace,
-                    &o.name,
-                    ("parents", "parentRef"),
-                    &owner,
-                    &o.entries,
-                    entries,
-                    FIELD_MANAGER,
-                )
-                .await
-            };
-        }
-        writes.record(match o.kind {
-            "HTTPRoute" => write_parents!(HttpRoute),
-            "GRPCRoute" => write_parents!(gateway_api::experimental::grpcroutes::v1::GrpcRoute),
-            "TCPRoute" => write_parents!(TcpRoute),
-            "TLSRoute" => write_parents!(TlsRoute),
-            "UDPRoute" => write_parents!(UdpRoute),
-            _ => continue,
-        });
+        let entries = desired.remove(&o.identity()).unwrap_or_default();
+        writes.record(o.write_owned(&ctx.client, &owner, entries).await);
     }
 }
 
@@ -163,7 +135,7 @@ async fn write_policy_statuses(
     observed: &[Observed],
     writes: &mut Writes,
 ) {
-    let owner = status::Owner {
+    let owner = Owner {
         controller: &ctx.controller_name,
         gw_name: &gateway.name,
         gw_ns: &gateway.namespace,
@@ -185,19 +157,7 @@ async fn write_policy_statuses(
                 )
             })
             .collect();
-        writes.record(
-            status::write_owned_entries::<RateLimitPolicy>(
-                &ctx.client,
-                &o.namespace,
-                &o.name,
-                ("ancestors", "ancestorRef"),
-                &owner,
-                &o.entries,
-                entries,
-                FIELD_MANAGER,
-            )
-            .await,
-        );
+        writes.record(o.write_owned(&ctx.client, &owner, entries).await);
     }
 }
 
@@ -210,7 +170,7 @@ async fn write_backend_tls_statuses(
     observed: &[Observed],
     writes: &mut Writes,
 ) {
-    let owner = status::Owner {
+    let owner = Owner {
         controller: &ctx.controller_name,
         gw_name: &gateway.name,
         gw_ns: &gateway.namespace,
@@ -222,19 +182,7 @@ async fn write_backend_tls_statuses(
             .filter(|p| p.namespace == o.namespace && p.name == o.name)
             .map(|p| status::backend_tls_ancestor_entry(&ctx.controller_name, gateway, p))
             .collect();
-        writes.record(
-            status::write_owned_entries::<gateway_api::backendtlspolicies::BackendTlsPolicy>(
-                &ctx.client,
-                &o.namespace,
-                &o.name,
-                ("ancestors", "ancestorRef"),
-                &owner,
-                &o.entries,
-                entries,
-                FIELD_MANAGER,
-            )
-            .await,
-        );
+        writes.record(o.write_owned(&ctx.client, &owner, entries).await);
     }
 }
 
@@ -329,7 +277,7 @@ pub(super) fn forget_deleted_gateways(ctx: &ControllerCtx) {
     // Pruning by what is still named: no output of a pass.
     ctx.networks
         .retain_named(&gateways, &ctx.cache.gateway_parameters.all_unrecorded());
-    // Our route and policy entries for them go too (follow-up 11).
+    // What their status writes left on other objects goes too.
     ctx.departures.wake();
 }
 
@@ -469,7 +417,7 @@ pub(super) async fn publish(gateway: &Gateway, ctx: &ControllerCtx) -> Step {
     let sets = crate::kubernetes::listener_sets::attached(
         gateway,
         &key.namespace,
-        &ctx.cache.listener_sets.all(),
+        &ctx.cache.listener_sets,
         &ctx.cache.namespaces,
     );
     let served = crate::kubernetes::listener_sets::merged(
@@ -831,6 +779,8 @@ mod tests {
     use super::super::testkit::{self, apply, Pipeline};
     use super::*;
     use crate::kubernetes::addresses::NETWORK_ADDRESS_TYPE;
+    use gateway_api::experimental::httproutes::v1::HttpRoute;
+    use gateway_api::experimental::tcproutes::v1::TcpRoute;
 
     /// Every observedGeneration in a written status.
     fn observed_generations(v: &serde_json::Value) -> Vec<i64> {

@@ -13,6 +13,7 @@ pub mod reconciler;
 pub mod reference_grants;
 pub mod services;
 pub mod status;
+pub(crate) mod status_list;
 
 /// An apiserver failure the next try may not meet: overload, unavailability,
 /// or no answer. A refusal (401, 403, 422) is none: it holds until someone

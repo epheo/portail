@@ -105,10 +105,6 @@ pub(crate) trait GatewayRoute: Sized {
         vec![]
     }
     fn remove_invalid_mirrors(_config: &mut Self::Config, _invalid: &HashSet<(String, u16)>) {}
-    /// The route's current `status.parents` entries as JSON values — exactly
-    /// what serializing the whole route and reading `/status/parents` yields,
-    /// without serializing the whole route.
-    fn status_parents_json(&self) -> Vec<serde_json::Value>;
 }
 
 /// Implement GatewayRoute for a concrete route type. Only the two type-specific
@@ -163,17 +159,6 @@ macro_rules! impl_gateway_route {
                     .iter_mut()
                     .flat_map(|r| r.backend_refs.iter_mut())
                     .collect()
-            }
-            fn status_parents_json(&self) -> Vec<serde_json::Value> {
-                self.status
-                    .as_ref()
-                    .map(|s| {
-                        s.parents
-                            .iter()
-                            .filter_map(|p| serde_json::to_value(p).ok())
-                            .collect()
-                    })
-                    .unwrap_or_default()
             }
             $($extra)*
         }

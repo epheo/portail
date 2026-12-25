@@ -53,33 +53,29 @@ pub(crate) struct Attached {
     pub admitted: bool,
 }
 
-/// Whether `set`'s parentRef names `gateway_ns/gateway_name`.
-pub(crate) fn names_gateway(set: &ListenerSet, gateway_name: &str, gateway_ns: &str) -> bool {
+/// The Gateway `set`'s parentRef names, by (namespace, name); `None` when
+/// it names another kind.
+pub(crate) fn gateway_of(set: &ListenerSet) -> Option<(&str, &str)> {
     let parent = &set.spec.parent_ref;
-    parent.group.as_deref().unwrap_or(GATEWAY_GROUP) == GATEWAY_GROUP
-        && parent.kind.as_deref().unwrap_or("Gateway") == "Gateway"
-        && parent.name == gateway_name
-        && parent
-            .namespace
-            .as_deref()
-            .unwrap_or(&set.namespace().unwrap_or_default())
-            == gateway_ns
+    let gateway = parent.group.as_deref().unwrap_or(GATEWAY_GROUP) == GATEWAY_GROUP
+        && parent.kind.as_deref().unwrap_or("Gateway") == "Gateway";
+    let own_ns = set.metadata.namespace.as_deref().unwrap_or_default();
+    gateway.then_some((parent.namespace.as_deref().unwrap_or(own_ns), &parent.name))
 }
 
 /// The sets of `sets` naming `gateway`, in the merge's order (oldest, then
 /// namespace and name), each admitted or not by its `allowedListeners`.
+/// Only those are noted as read: a set's change wakes the Gateway it names,
+/// and the one that read it last.
 /// A namespace selector reads the set's namespace through `namespaces`.
 pub(crate) fn attached(
     gateway: &Gateway,
     gateway_ns: &str,
-    sets: &[Arc<ListenerSet>],
+    sets: &Recorded<ListenerSet>,
     namespaces: &Recorded<Namespace>,
 ) -> Vec<Attached> {
     let gateway_name = gateway.name_any();
-    let mut named: Vec<&Arc<ListenerSet>> = sets
-        .iter()
-        .filter(|s| names_gateway(s, &gateway_name, gateway_ns))
-        .collect();
+    let mut named = sets.matching(|s| gateway_of(s) == Some((gateway_ns, gateway_name.as_str())));
     named.sort_by_key(|s| {
         (
             s.metadata.creation_timestamp.clone(),
@@ -113,10 +109,7 @@ pub(crate) fn attached(
                     })
                 }
             };
-            Attached {
-                set: set.clone(),
-                admitted,
-            }
+            Attached { set, admitted }
         })
         .collect()
 }
@@ -237,7 +230,15 @@ mod tests {
     }
 
     fn admitted(gw: &Gateway, sets: &[Arc<ListenerSet>]) -> Vec<(String, bool)> {
-        attached(gw, "infra", sets, &namespaces())
+        let mut store = kube::runtime::reflector::store::Writer::default();
+        for set in sets {
+            store.apply_watcher_event(&kube::runtime::watcher::Event::Apply((**set).clone()));
+        }
+        let sets = Recorded::new(
+            store.as_reader(),
+            crate::kubernetes::reads::Kind::ListenerSet,
+        );
+        attached(gw, "infra", &sets, &namespaces())
             .into_iter()
             .map(|a| (a.set.name_any(), a.admitted))
             .collect()

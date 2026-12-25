@@ -230,10 +230,20 @@ impl<K: Resource<DynamicType = ()> + Clone + 'static> Recorded<K> {
             .collect()
     }
 
-    /// Every object: the Gateway then wakes on any change of the kind.
-    pub(crate) fn all(&self) -> Vec<Arc<K>> {
-        record(Read::All(self.kind));
-        self.store.state()
+    /// The objects `wanted` picks, each noted by name. One that comes to
+    /// match later wakes nothing here: another mapping must find it.
+    pub(crate) fn matching(&self, wanted: impl Fn(&K) -> bool) -> Vec<Arc<K>> {
+        let mut found = self.store.state();
+        found.retain(|o| wanted(o));
+        for o in &found {
+            let meta = o.meta();
+            record(Read::Object(
+                self.kind,
+                meta.namespace.clone().unwrap_or_default(),
+                meta.name.clone().unwrap_or_default(),
+            ));
+        }
+        found
     }
 
     /// Every object, noted nowhere: for bookkeeping no output of a pass
@@ -314,7 +324,7 @@ mod tests {
         let (exact, in_ns, all, none) = (key("exact"), key("in-ns"), key("all"), key("none"));
         passed(&index, &exact, async { services.get("a", "one") }).await;
         passed(&index, &in_ns, async { services.in_namespace("a") }).await;
-        passed(&index, &all, async { services.all() }).await;
+        passed(&index, &all, async { record(Read::All(Kind::Service)) }).await;
         let gateways = [exact.clone(), in_ns.clone(), all.clone(), none.clone()];
 
         let woken = |ns: &str, name: &str| index.readers(Kind::Service, ns, name, &gateways);
