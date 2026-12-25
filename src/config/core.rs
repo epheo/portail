@@ -3337,10 +3337,11 @@ mod tests {
             for host in ["inner.test", "Inner.test:8443", "[::1]:50051"] {
                 assert_eq!(built(host, on_backend), Ok(()));
             }
-            for host in ["", "inner.test ", "a b", "::1", "a/b", "u@a"] {
+            for host in ["", "inner.test ", "a b", "::1", "a/b", "u:hunter2@a"] {
                 let refused = built(host, on_backend).expect_err(host);
-                assert!(refused.contains("is no authority"), "{refused}");
+                assert!(refused.contains("Host must be"), "{refused}");
                 assert_eq!(refused.contains("backendRef 0"), on_backend, "{refused}");
+                assert!(!refused.contains("hunter2"), "{refused}");
             }
         }
     }

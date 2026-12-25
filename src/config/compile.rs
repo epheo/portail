@@ -244,9 +244,9 @@ fn check_authority(filters: &[HttpRouteFilter]) -> Result<(), RouteError> {
             // RFC 9113 8.3.1: no userinfo.
             let good = |v: &str| !v.contains('@') && v.parse::<http::uri::Authority>().is_ok();
             if header.name.eq_ignore_ascii_case("host") && !good(&header.value) {
+                // The value stays out: one with a user may hold its password.
                 return Err(RouteError::unsupported(format!(
-                    "filter {i}: Host {:?} is no authority, which a gRPC call needs",
-                    header.value
+                    "filter {i}: Host must be a host with an optional port in a gRPC rule"
                 )));
             }
         }

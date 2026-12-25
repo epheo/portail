@@ -1041,7 +1041,10 @@ mod tests {
         let (backend, mut seen) = echo_backend(false).await;
         let send = client(table_with(backend, filters, serde_json::json!({}))).await;
         let mut send = send.ready().await.unwrap();
-        let (response, _) = send.send_request(call("/test.Echo/Say"), true).unwrap();
+        let mut request = call("/test.Echo/Say");
+        let own = HeaderValue::from_static("client.test");
+        request.headers_mut().insert("host", own);
+        let (response, _) = send.send_request(request, true).unwrap();
         assert_eq!(within(response).await.unwrap().status(), 200);
         let parts = within(seen.recv()).await.unwrap();
         assert_eq!(parts.uri, "http://inner.test:8443/test.Echo/Say");
