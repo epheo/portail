@@ -161,8 +161,7 @@ pub(crate) struct ConnectionState {
     drain_watch: Arc<DrainWatch>,
     /// The connection closes after a reply while the client may still be
     /// sending: the close reads off what comes instead of resetting on it.
-    /// Set by `close_after_reply` only, so every reply follows one rule.
-    linger: bool,
+    linger: Linger,
     /// This request's client sends nothing more (see [`client_done`]), so a
     /// closing reply has nothing to linger for. Reset as each request
     /// starts: nothing is known yet of its client.
@@ -212,7 +211,7 @@ impl ConnectionState {
             last_status: 0,
             drain,
             drain_watch: Arc::default(),
-            linger: false,
+            linger: Linger::No,
             client_done: false,
             reset: false,
         }
@@ -227,7 +226,11 @@ impl ConnectionState {
     /// pipelined request included, would get a reset that can destroy the
     /// reply it has not read yet.
     pub(crate) fn close_after_reply(&mut self) {
-        self.linger = !self.client_done;
+        self.linger = if self.client_done {
+            Linger::No
+        } else {
+            Linger::Buffer
+        };
     }
 
     /// Record an error reply the proxy wrote itself, which always closes:
@@ -236,6 +239,17 @@ impl ConnectionState {
         self.last_status = status;
         self.close_after_reply();
     }
+}
+
+/// What a close reads off for its client to get the reply before it.
+#[derive(Clone, Copy, PartialEq)]
+enum Linger {
+    No,
+    /// `CLIENT_BUF` at most, within the client header budget.
+    Buffer,
+    /// The rest of an upload its backend refused, until its request's
+    /// deadline: many clients look for an answer only once all is sent.
+    Upload(Option<std::time::Instant>),
 }
 
 /// Whether a connection may take another request after this one.
@@ -677,7 +691,8 @@ async fn serve_http(
 /// is no reply for a reset to destroy.
 ///
 /// All of it within the client header budget: a client that stops reading,
-/// or never stops sending, cannot hold the close.
+/// or never stops sending, cannot hold the close. A refused upload has what
+/// it had while it was relayed: see [`Linger::Upload`].
 async fn close_connection(client: &mut Connection, buf: &mut Vec<u8>, state: &ConnectionState) {
     let tls = match client {
         Connection::Plain { .. } => false,
@@ -686,13 +701,20 @@ async fn close_connection(client: &mut Connection, buf: &mut Vec<u8>, state: &Co
         // see the end at once: dropping the pipe is the close.
         Connection::Mem { .. } | Connection::ClientTls { .. } => return,
     };
-    if state.reset || !(tls || state.linger) {
+    if state.reset || !(tls || state.linger != Linger::No) {
         return;
     }
     let deadline = tokio::time::Instant::now() + state.client_header_timeout;
     let shutdown = tokio::time::timeout_at(deadline, client.shutdown()).await;
-    if state.linger && matches!(shutdown, Ok(Ok(()))) {
-        read_off(client, buf, deadline).await;
+    if !matches!(shutdown, Ok(Ok(()))) {
+        return;
+    }
+    match state.linger {
+        Linger::No => {}
+        Linger::Buffer => read_off(client, buf, CLIENT_BUF, Some(deadline)).await,
+        Linger::Upload(until) => {
+            read_off(client, buf, usize::MAX, until.map(Into::into)).await;
+        }
     }
 }
 
@@ -700,18 +722,21 @@ async fn close_connection(client: &mut Connection, buf: &mut Vec<u8>, state: &Co
 /// silent this long is done. nginx's lingering_timeout default.
 pub(crate) const LINGER_IDLE: Duration = Duration::from_secs(5);
 
-/// Read and drop what the client still sends, up to `CLIENT_BUF` of it,
+/// Read and drop what the client still sends, up to `most` bytes of it,
 /// until it closes, falls silent for `LINGER_IDLE`, or `deadline` passes.
 /// `buf` is not grown for it: the connection is going.
-async fn read_off(client: &mut Connection, buf: &mut Vec<u8>, deadline: tokio::time::Instant) {
+async fn read_off(
+    client: &mut Connection,
+    buf: &mut Vec<u8>,
+    most: usize,
+    deadline: Option<tokio::time::Instant>,
+) {
     let mut discarded = 0;
-    while discarded < CLIENT_BUF {
+    while discarded < most {
         buf.clear();
-        let room = buf
-            .capacity()
-            .max(CLIENT_BUF_INITIAL)
-            .min(CLIENT_BUF - discarded);
-        let idle = deadline.min(tokio::time::Instant::now() + LINGER_IDLE);
+        let room = buf.capacity().max(CLIENT_BUF_INITIAL).min(most - discarded);
+        let silent = tokio::time::Instant::now() + LINGER_IDLE;
+        let idle = deadline.map_or(silent, |deadline| deadline.min(silent));
         let mut spare = (&mut *buf).limit(room);
         match tokio::time::timeout_at(idle, client.read_buf(&mut spare)).await {
             Ok(Ok(read)) if read > 0 => discarded += read,
@@ -1625,7 +1650,13 @@ mod tests {
                 std::future::pending::<()>().await;
             });
             let started = tokio::time::Instant::now();
-            read_off(&mut engine, &mut Vec::new(), started + budget).await;
+            read_off(
+                &mut engine,
+                &mut Vec::new(),
+                CLIENT_BUF,
+                Some(started + budget),
+            )
+            .await;
             assert_eq!(started.elapsed(), lingered, "{sends} sends");
             sender.abort();
         }
@@ -1692,6 +1723,6 @@ mod tests {
         let kind = err.downcast_ref::<std::io::Error>().map(|e| e.kind());
         assert_eq!(kind, Some(std::io::ErrorKind::ConnectionReset), "{err}");
         assert_eq!(state.last_status, 0);
-        assert!(!state.linger);
+        assert!(state.linger == Linger::No);
     }
 }

@@ -12,7 +12,7 @@ use tokio::io::AsyncWriteExt;
 use super::backend::{connect_to_backend, fail_connect, fail_send, refuse_locally};
 use super::body::{forward_response_body, relay_request_body, reset_on_drop, BodyEnd, RequestBody};
 use super::reply::send_error_response;
-use super::{keep_open, ConnectionState, DrainWatch};
+use super::{keep_open, ConnectionState, DrainWatch, Linger};
 use crate::logging::{debug, warn};
 use crate::metrics::METRICS;
 use crate::proxy::backend_pool::ConnectError;
@@ -369,6 +369,7 @@ pub(super) async fn proxy_http_request(
         // interim 100 above does not spoil that (interim-then-final is legal).
         // Any bytes read past the body end (pipelined next request) come back as
         // leftover; mutually exclusive with the initial-read leftover above.
+        state.header_buf.clear();
         let relay_fut = relay_request_body(
             client,
             &mut backend,
@@ -379,6 +380,7 @@ pub(super) async fn proxy_http_request(
             req_chunked,
             has_mirrors,
             state.idle_body_timeout,
+            &mut state.header_buf,
         );
         let relay = match total_deadline {
             Some(deadline) => {
@@ -407,7 +409,7 @@ pub(super) async fn proxy_http_request(
             // and stop reading it; RFC 9112 9.5 has the client watch for that.
             // The rest of the client's body stays unread, so the client is not
             // done: the close reads it off.
-            RequestBody::BackendGone => (None, None, true),
+            RequestBody::Refused | RequestBody::BackendGone => (None, None, true),
             incomplete => {
                 if let RequestBody::Broken = incomplete {
                     warn!(
@@ -611,7 +613,7 @@ pub(super) async fn proxy_http_request(
         client.flush().await?;
         if answered_early {
             // Never pooled: its request was cut short.
-            state.close_after_reply();
+            state.linger = Linger::Upload(total_deadline);
             return Ok((false, None, backend_addr));
         }
 
@@ -1763,8 +1765,8 @@ mod tests {
             .write_all(b"PUT / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 4\r\n\r\nhi")
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(exchange(&mut client, b"hi").await, BAD_GATEWAY);
+        // Told at once, the rest of its body unsent.
+        assert_eq!(read_until_closed(&mut client).await, BAD_GATEWAY);
 
         // Replayed once only: the fresh conn dying too ends in a 502.
         static CONNS: AtomicUsize = AtomicUsize::new(0);
@@ -2191,6 +2193,98 @@ mod tests {
             assert!(client.take_error().unwrap().is_none(), "reset={reset}");
             assert_eq!(client.read(&mut [0u8; 1]).await.unwrap(), 0);
         }
+    }
+
+    /// Answers `reply` to a request's head, then reads on when `reads`,
+    /// its connection open either way. Yields what came past the head.
+    async fn open_early_backend(
+        reply: &'static str,
+        reads: bool,
+    ) -> (SocketAddr, tokio::task::JoinHandle<usize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (mut seen, mut chunk) = (Vec::new(), [0u8; 4096]);
+            let end = loop {
+                let n = sock.read(&mut chunk).await.unwrap();
+                seen.extend_from_slice(&chunk[..n]);
+                if let Some(end) = find_header_end(&seen) {
+                    break end;
+                }
+            };
+            sock.write_all(reply.as_bytes()).await.unwrap();
+            if !reads {
+                std::future::pending::<()>().await;
+            }
+            let mut body = seen.len() - end;
+            while let Ok(n @ 1..) = sock.read(&mut chunk).await {
+                body += n;
+            }
+            body
+        });
+        (addr, task)
+    }
+
+    const UNAUTHORIZED: &str = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\n\r\nno";
+
+    /// A client that holds its body back until it hears of the refusal had
+    /// none until the idle timeout, and then a bare close.
+    #[tokio::test]
+    async fn a_refusal_reaches_a_client_holding_its_body() {
+        for framing in ["Content-Length: 65536", "Transfer-Encoding: chunked"] {
+            let (addr, _backend) = open_early_backend(UNAUTHORIZED, true).await;
+            let (mut client, _engine) = tcp_client(conn_state(routes(addr), false)).await;
+            let head = format!("POST / HTTP/1.1\r\nHost: a.test\r\n{framing}\r\n\r\n");
+            client.write_all(head.as_bytes()).await.unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(4), read_one_reply(&mut client));
+            let reply = reply.await.expect("no answer");
+            assert!(reply.starts_with("HTTP/1.1 401 "), "{framing}: {reply}");
+            assert!(reply.contains("\r\nConnection: close\r\n"), "{reply}");
+        }
+    }
+
+    /// Many clients look for an answer only once all is sent. The refusal
+    /// is still there then, whether its backend read the upload or not, and
+    /// however much more than one buffer was left of it.
+    #[tokio::test]
+    async fn a_refusal_waits_for_a_client_that_sends_all_first() {
+        const BODY: usize = 32 * 1024 * 1024;
+        for reads in [true, false] {
+            let (addr, _backend) = open_early_backend(UNAUTHORIZED, reads).await;
+            let (mut client, _engine) = tcp_client(conn_state(routes(addr), false)).await;
+            let head = format!("POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: {BODY}\r\n\r\n");
+            let all = async {
+                client.write_all(head.as_bytes()).await.unwrap();
+                let chunk = [b'x'; 64 * 1024];
+                for _ in 0..BODY / chunk.len() {
+                    client.write_all(&chunk).await.expect("reset mid upload");
+                }
+                read_one_reply(&mut client).await
+            };
+            let reply = tokio::time::timeout(Duration::from_secs(20), all).await;
+            let reply = reply.expect("stuck");
+            assert!(reply.starts_with("HTTP/1.1 401 "), "reads={reads}: {reply}");
+        }
+    }
+
+    /// An answer that is no refusal may come from a server still at work on
+    /// the rest: the upload goes on, whole, and the connection stays open.
+    #[tokio::test]
+    async fn an_early_success_does_not_stop_the_upload() {
+        const BODY: usize = 256 * 1024;
+        let (addr, backend) = open_early_backend(OK, true).await;
+        let (mut client, _engine) = tcp_client(conn_state(routes(addr), false)).await;
+        let head = format!("POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: {BODY}\r\n\r\n");
+        client.write_all(head.as_bytes()).await.unwrap();
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            client.write_all(&[b'x'; BODY / 4]).await.unwrap();
+        }
+        assert_eq!(read_one_reply(&mut client).await, OK);
+        drop(client);
+        _engine.await.unwrap().unwrap();
+        assert_eq!(backend.await.unwrap(), BODY);
     }
 
     /// An upload longer than `backendRequest`: the early answer to it, more

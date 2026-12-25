@@ -473,7 +473,9 @@ async fn serve_stream(
                     // terminator even when the body is empty, and for a
                     // content-length/no-body head it returns as soon as the
                     // h2 stream ends.
-                    pump_request_body(&mut io, body, chunk_body, idle).await?;
+                    if chunk_body || !body.is_end_stream() {
+                        return pump_until_answered(&mut io, body, chunk_body, idle).await;
+                    }
                 }
                 read_response_head(&mut io).await
             };
@@ -613,12 +615,32 @@ fn skip_request_header(name: &http::HeaderName, no_body: bool) -> bool {
         || (no_body && name == header::CONTENT_LENGTH)
 }
 
+/// The engine's response head, read while the request body goes in: the
+/// engine answers before the body's end only what refuses it, and a client
+/// may hold the rest until it hears.
+async fn pump_until_answered(
+    io: &mut DuplexStream,
+    body: h2::RecvStream,
+    chunked: bool,
+    idle: Option<Duration>,
+) -> Result<(BytesMut, usize)> {
+    let (mut from_engine, mut to_engine) = tokio::io::split(io);
+    let mut head = pin!(read_response_head(&mut from_engine));
+    let pump = pin!(pump_request_body(&mut to_engine, body, chunked, idle));
+    tokio::select! {
+        biased;
+        pumped = pump => pumped?,
+        early = &mut head => return early,
+    }
+    head.await
+}
+
 /// Forward the h2 request body into the duplex, re-framed as chunked when
 /// the request declared no content-length. A duplex write failure means the
 /// engine already answered; the buffered response is still readable, so it
 /// is not an error here. An h2-side body error is: the client is gone.
 async fn pump_request_body(
-    io: &mut DuplexStream,
+    io: &mut (impl AsyncWrite + Unpin),
     mut body: h2::RecvStream,
     chunked: bool,
     idle: Option<Duration>,
@@ -666,7 +688,7 @@ async fn pump_request_body(
 
 /// Read the engine's h1 response head from the duplex. Returns the bytes
 /// read, which may run past the head into the body, and where the head ends.
-async fn read_response_head(io: &mut DuplexStream) -> Result<(BytesMut, usize)> {
+async fn read_response_head(io: &mut (impl AsyncRead + Unpin)) -> Result<(BytesMut, usize)> {
     let mut acc = BytesMut::with_capacity(RESP_READ);
     loop {
         if let Some(end) = find_header_end(&acc) {
@@ -1443,6 +1465,41 @@ mod tests {
         assert_eq!(resp.await.unwrap().status(), 400);
         assert_eq!(stats.http_requests.get(), 0);
         assert!(rejected() > before);
+    }
+
+    /// A client that holds its body back until it hears of the refusal had
+    /// none until the idle timeout, and then a reset.
+    #[tokio::test]
+    async fn a_refusal_reaches_a_client_holding_its_body() {
+        let (addr, _seen) = crate::proxy::testkit::backend(
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\n\r\nno",
+        )
+        .await;
+        for length in [Some("65536"), None] {
+            let Some((server, client)) = tls_pair().await else {
+                return; // openssl unavailable
+            };
+            tokio::spawn(serve(server, ctx(addr, Duration::from_secs(5))));
+            let (send, conn) = h2::client::handshake(client).await.unwrap();
+            tokio::spawn(conn);
+            let mut send = send.ready().await.unwrap();
+            let mut req = http::Request::post("https://a.test/");
+            if let Some(length) = length {
+                req = req.header("content-length", length);
+            }
+            let (resp, mut upload) = send.send_request(req.body(()).unwrap(), false).unwrap();
+            upload
+                .send_data(Bytes::from_static(b"part"), false)
+                .unwrap();
+            let resp = tokio::time::timeout(Duration::from_secs(4), resp).await;
+            let resp = resp.expect("no answer").unwrap();
+            assert_eq!(resp.status(), 401, "{length:?}");
+            let body = resp.into_body().data().await.unwrap().unwrap();
+            assert_eq!(&body[..], b"no");
+            // Told to stop, without an error: the answer was whole.
+            let reset = std::future::poll_fn(|cx| upload.poll_reset(cx)).await;
+            assert_eq!(reset.unwrap(), h2::Reason::NO_ERROR);
+        }
     }
 
     /// GET a.test over `send`: the status and body.

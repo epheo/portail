@@ -4,12 +4,15 @@
 //! Tests that drive [`super::serve`] stay with this front then: they pin
 //! HTTP/1 framing as much as the backend's behaviour.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::Ordering;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::Result;
 use bytes::BufMut;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use super::{ConnectionState, CLIENT_BUF};
@@ -18,7 +21,7 @@ use crate::proxy::chunked::ChunkedStream;
 use crate::proxy::deadline::idle_guarded;
 use crate::proxy::http_filters::MIRROR_BODY_MAX;
 use crate::proxy::tls::Connection;
-use crate::proxy::upstream::response::ResponseFraming;
+use crate::proxy::upstream::response::{read_response_head, HeadRead, ResponseFraming};
 
 /// Read up to `CLIENT_BUF` of a body into `buf`, emptied first: every body
 /// read gets the buffer's full size, however small the head was.
@@ -52,9 +55,90 @@ pub(super) enum RequestBody {
     /// The backend stopped taking the body: closed, reset (a pooled conn it
     /// had dropped) or stalled past the progress budget.
     BackendGone,
+    /// The backend refused the request before its body was in. Its head is
+    /// in the relay's `answer`.
+    Refused,
+}
+
+/// Watches for a backend's answer while its request is still being sent.
+struct EarlyAnswer<'a> {
+    head: &'a mut Vec<u8>,
+    /// Nothing more to learn: not a refusal, so it waits for the body's end.
+    settled: bool,
+}
+
+impl EarlyAnswer<'_> {
+    /// `step`, or how the relay ends when the backend answers with an error
+    /// or closes before `step` is through. Any other answer may come from a
+    /// server that still needs the rest (it echoes, or logs as it reads).
+    async fn or<T>(
+        &mut self,
+        backend: &mut Connection,
+        mut step: impl FnMut(&mut Connection, &mut Context<'_>) -> Poll<T>,
+    ) -> Result<T, RequestBody> {
+        std::future::poll_fn(|cx| {
+            if let Poll::Ready(out) = step(backend, cx) {
+                return Poll::Ready(Ok(out));
+            }
+            if self.settled {
+                return Poll::Pending;
+            }
+            // Made anew at each poll: what it read is in `head`, and the
+            // socket keeps the waker.
+            let read = std::pin::pin!(read_response_head(backend, self.head));
+            match std::task::ready!(read.poll(cx)) {
+                Ok(HeadRead::Head(_, head, _)) if head.status < 400 => {
+                    self.settled = true;
+                    Poll::Pending
+                }
+                Ok(HeadRead::Unanswered) => Poll::Ready(Err(RequestBody::BackendGone)),
+                _ => Poll::Ready(Err(RequestBody::Refused)),
+            }
+        })
+        .await
+    }
+
+    /// The next of the client's body into `buf`: 0 at its end.
+    async fn read(
+        &mut self,
+        client: &mut Connection,
+        backend: &mut Connection,
+        buf: &mut Vec<u8>,
+    ) -> std::io::Result<Result<usize, RequestBody>> {
+        let step = |_: &mut Connection, cx: &mut Context<'_>| {
+            std::pin::pin!(read_body_chunk(client, buf)).poll(cx)
+        };
+        match self.or(backend, step).await {
+            Ok(read) => read.map(Ok),
+            Err(end) => Ok(Err(end)),
+        }
+    }
+
+    /// All of `chunk` to the backend. An answer it holds back is seen here
+    /// too: a server that refused may leave the rest unread, still open.
+    async fn write(
+        &mut self,
+        backend: &mut Connection,
+        mut chunk: &[u8],
+    ) -> std::io::Result<Result<(), RequestBody>> {
+        while !chunk.is_empty() {
+            let step = |backend: &mut Connection, cx: &mut Context<'_>| {
+                Pin::new(backend).poll_write(cx, chunk)
+            };
+            match self.or(backend, step).await {
+                Ok(Ok(0)) => return Err(std::io::ErrorKind::WriteZero.into()),
+                Ok(written) => chunk = &chunk[written?..],
+                Err(end) => return Ok(Err(end)),
+            }
+        }
+        Ok(Ok(()))
+    }
 }
 
 /// Relay the request body from client to backend, optionally teeing into a mirror buffer.
+///
+/// `answer`, empty, takes what the backend answers meanwhile: the response
+/// head's reader goes on from it.
 ///
 /// `chunked` is the observer pre-seeded with the initial-read body tail (built
 /// by the caller when the request is chunk-framed); it may already be Broken.
@@ -69,7 +153,12 @@ pub(super) async fn relay_request_body(
     chunked: Option<ChunkedStream>,
     has_mirrors: bool,
     idle: Option<Duration>,
+    answer: &mut Vec<u8>,
 ) -> Result<RequestBody> {
+    let mut early = EarlyAnswer {
+        head: answer,
+        settled: false,
+    };
     let body_in_initial = request_end.saturating_sub(header_end);
     let initial_body = &buf[header_end..request_end];
 
@@ -88,16 +177,16 @@ pub(super) async fn relay_request_body(
     if let Some(cl) = content_length {
         let mut remaining = cl.saturating_sub(body_in_initial);
         while remaining > 0 {
-            let n = idle_guarded(idle, read_body_chunk(client, buf)).await?;
-            if n == 0 {
-                return Ok(RequestBody::Truncated);
-            }
+            let n = match idle_guarded(idle, early.read(client, backend, buf)).await? {
+                Ok(0) => return Ok(RequestBody::Truncated),
+                Ok(n) => n,
+                Err(end) => return Ok(end),
+            };
             let to_send = n.min(remaining);
-            if idle_guarded(idle, backend.write_all(&buf[..to_send]))
-                .await
-                .is_err()
-            {
-                return Ok(RequestBody::BackendGone);
+            match idle_guarded(idle, early.write(backend, &buf[..to_send])).await {
+                Ok(Ok(())) => {}
+                Ok(Err(end)) => return Ok(end),
+                Err(_) => return Ok(RequestBody::BackendGone),
             }
             tee_mirror_chunk(&mut mirror_body, &mut overflow, &buf[..to_send]);
             remaining -= to_send;
@@ -108,21 +197,21 @@ pub(super) async fn relay_request_body(
         }
     } else if let Some(mut stream) = chunked {
         while !stream.is_terminated() && !stream.is_broken() {
-            let n = idle_guarded(idle, read_body_chunk(client, buf)).await?;
-            if n == 0 {
-                return Ok(RequestBody::Truncated);
-            }
+            let n = match idle_guarded(idle, early.read(client, backend, buf)).await? {
+                Ok(0) => return Ok(RequestBody::Truncated),
+                Ok(n) => n,
+                Err(end) => return Ok(end),
+            };
             let consumed = stream.observe(&buf[..n]);
             // The exchange is abandoned: even the valid prefix would only
             // feed a backend conn about to be dropped.
             if stream.is_broken() {
                 break;
             }
-            if idle_guarded(idle, backend.write_all(&buf[..consumed]))
-                .await
-                .is_err()
-            {
-                return Ok(RequestBody::BackendGone);
+            match idle_guarded(idle, early.write(backend, &buf[..consumed])).await {
+                Ok(Ok(())) => {}
+                Ok(Err(end)) => return Ok(end),
+                Err(_) => return Ok(RequestBody::BackendGone),
             }
             tee_mirror_chunk(&mut mirror_body, &mut overflow, &buf[..consumed]);
             if consumed < n {
@@ -367,6 +456,7 @@ mod tests {
             chunked,
             false,
             None,
+            &mut Vec::new(),
         )
         .await
         .unwrap()
