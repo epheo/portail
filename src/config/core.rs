@@ -285,11 +285,14 @@ impl Resolver<'_, '_> {
         }
     }
 
-    /// One backend per endpoint of each ref, at the ref's weight. An invalid
-    /// ref is never looked up: it keeps its weight as a rejecting stand-in.
+    /// One backend per endpoint of each ref, sharing the ref's weight. An
+    /// invalid ref is never looked up: it keeps its weight as a rejecting
+    /// stand-in.
     fn backends(&mut self, refs: &[BackendRef], what: &str) -> Result<Vec<Backend>> {
         let mut backends = Vec::new();
+        let mut starts = Vec::with_capacity(refs.len());
         for br in refs {
+            starts.push(backends.len());
             if br.tls.is_some() {
                 tracing::error!(
                     "{} backend {}:{} is refused: only an HTTP rule reaches its backends over TLS",
@@ -323,6 +326,7 @@ impl Resolver<'_, '_> {
                 }
             }
         }
+        share_weights(&mut backends, &starts);
         Ok(backends)
     }
 }
@@ -805,6 +809,7 @@ impl PortailConfig {
     /// Backends of one compiled rule, resolved through `resolver`.
     fn rule_backends(&self, rule: &CompiledRule, resolver: &mut Resolver) -> Result<Vec<Backend>> {
         let mut backends = Vec::new();
+        let mut starts = Vec::with_capacity(rule.source.backend_refs.len());
         // Not looked up, so not probed either: the redirect answers.
         if rule.source.redirects() {
             return Ok(backends);
@@ -812,6 +817,7 @@ impl PortailConfig {
         for (backend_ref, backend_filters) in
             rule.source.backend_refs.iter().zip(&rule.backend_filters)
         {
+            starts.push(backends.len());
             if backend_ref.invalid {
                 backends.push(Backend::rejecting(backend_ref.weight));
                 continue;
@@ -854,7 +860,50 @@ impl PortailConfig {
                 backends.push(Backend::rejecting(backend_ref.weight));
             }
         }
+        share_weights(&mut backends, &starts);
         Ok(backends)
+    }
+}
+
+/// Split each ref's weight over its addresses, a ref's being those from its
+/// entry in `starts` to the next. A weight is the ref's share of requests
+/// (HTTPBackendRef.weight): left on each address, a Service of three pods
+/// drew three times its share.
+fn share_weights(backends: &mut [Backend], starts: &[usize]) {
+    use crate::routing::gcd;
+    let ends = starts.iter().skip(1).copied().chain([backends.len()]);
+    let runs: Vec<_> = starts
+        .iter()
+        .zip(ends)
+        .map(|(&start, end)| start..end)
+        .filter(|run| !run.is_empty() && backends[run.start].weight > 0)
+        .collect();
+    if runs.len() < 2 || runs.iter().all(|run| run.len() == 1) {
+        return;
+    }
+    const MAX: u64 = u32::MAX as u64;
+    let heaviest = runs.iter().map(|run| backends[run.start].weight as u64);
+    let heaviest = heaviest.max().unwrap_or(1);
+    // Exact when every count divides a scale that fits. Else as fine as a
+    // u32 allows.
+    let scale = runs
+        .iter()
+        .map(|run| run.len() as u64)
+        .try_fold(1, |lcm, n| {
+            Some(lcm / gcd(lcm, n) * n).filter(|lcm| lcm * heaviest <= MAX)
+        })
+        .unwrap_or(MAX / heaviest);
+    let mut common = 0;
+    for run in &runs {
+        let n = run.len() as u64;
+        let each = (backends[run.start].weight as u64 * scale / n).max(1);
+        common = gcd(common, each);
+        for backend in &mut backends[run.clone()] {
+            backend.weight = each as u32;
+        }
+    }
+    for backend in &mut backends[..] {
+        backend.weight /= common as u32;
     }
 }
 
@@ -2090,6 +2139,87 @@ mod tests {
         let calls = std::cell::RefCell::new(vec![]);
         let built = config.build_route_table(policy, &mut |n, p| fake_dns(&calls, n, p));
         (built, calls.into_inner())
+    }
+
+    /// Each ref keeps its share whatever its number of addresses, exactly
+    /// where a u32 allows; a lone ref and single addresses are left as is.
+    #[test]
+    fn a_refs_weight_is_split_over_its_addresses() {
+        let split = |refs: &[(u32, usize)]| -> Vec<u32> {
+            let (mut backends, mut starts) = (Vec::new(), Vec::new());
+            for &(weight, addresses) in refs {
+                starts.push(backends.len());
+                backends.resize_with(backends.len() + addresses, || {
+                    crate::routing::Backend::rejecting(weight)
+                });
+            }
+            super::share_weights(&mut backends, &starts);
+            backends.iter().map(|b| b.weight).collect()
+        };
+        assert_eq!(split(&[(1, 3), (1, 1)]), [1, 1, 1, 3]);
+        assert_eq!(split(&[(90, 2), (10, 3)]), [27, 27, 2, 2, 2]);
+        assert_eq!(split(&[(1, 3), (0, 2), (1, 1)]), [1, 1, 1, 0, 0, 3]);
+        assert_eq!(split(&[(1, 2), (1, 0), (1, 1)]), [1, 1, 2], "no address");
+        assert_eq!(split(&[(90, 1), (10, 1)]), [90, 10]);
+        assert_eq!(split(&[(5, 3)]), [5, 5, 5]);
+        assert_eq!(split(&[(5, 3), (0, 1)]), [5, 5, 5, 0]);
+        assert!(split(&[]).is_empty());
+
+        // Counts whose common multiple does not fit at the API's top weight.
+        let refs = [(1_000_000, 97), (1_000_000, 89), (500_000, 83), (1, 7)];
+        let weights = split(&refs);
+        let shares: Vec<f64> = refs
+            .iter()
+            .scan(0, |at, &(_, n)| {
+                let run = *at..*at + n;
+                *at += n;
+                Some(weights[run].iter().map(|&w| w as f64).sum())
+            })
+            .collect();
+        for (share, want) in shares.iter().zip([1.0, 1.0, 0.5, 0.000001]) {
+            let got = share / shares[0];
+            assert!((got / want - 1.0).abs() < 0.01, "{got} for {want}");
+        }
+        assert!(split(&[(u32::MAX, 3), (1, 2)]).iter().all(|&w| w > 0));
+    }
+
+    /// HTTP and TCP rules alike: a Service of three pods drew three times
+    /// the share of one of a single pod at the same weight.
+    #[test]
+    fn two_equal_refs_draw_alike_whatever_their_pods() {
+        let refs = r#"[{"name":"three","port":80}, {"name":"one","port":80}]"#;
+        let json = format!(
+            r#"{{
+            "gateway": {{"name":"g","listeners":[
+                {{"name":"a","protocol":"HTTP","port":8080}},
+                {{"name":"t","protocol":"TCP","port":5432}}]}},
+            "httpRoutes": [{{"parentRefs":[{{"name":"g","sectionName":"a"}}],
+                "rules":[{{"backendRefs":{refs}}}]}}],
+            "tcpRoutes": [{{"parentRefs":[{{"name":"g","sectionName":"t"}}],
+                "rules":[{{"backendRefs":{refs}}}]}}]
+            }}"#
+        );
+        let config: PortailConfig = serde_json::from_str(&json).unwrap();
+        let mut lookup = |name: &str, port: u16| {
+            let ips: &[u8] = if name == "three" { &[1, 2, 3] } else { &[9] };
+            let at = |&ip: &u8| std::net::SocketAddr::from(([10, 0, 0, ip], port));
+            Ok(ips.iter().map(at).collect())
+        };
+        let table = config
+            .build_route_table(super::BuildPolicy::Lenient, &mut lookup)
+            .unwrap();
+        let weights = |backends: &[crate::routing::Backend]| -> Vec<u32> {
+            backends.iter().map(|b| b.weight).collect()
+        };
+        assert_eq!(
+            weights(table.find_tcp_backends(5432).unwrap()),
+            [1, 1, 1, 3]
+        );
+        let rule = table
+            .find_http_route("any.test", "GET", "/", &[], "", 8080)
+            .unwrap();
+        assert_eq!(weights(&rule.backends), [1, 1, 1, 3]);
+        assert_eq!(rule.total_weight, 6);
     }
 
     /// A Gateway backend dials only the endpoints the controller resolved,

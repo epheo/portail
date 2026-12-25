@@ -851,6 +851,49 @@ fn test_l4_weighted_selection() {
     );
 }
 
+/// A Service of ten pods and one of nine at the same weight: 9 and 10 per
+/// pod. Each gets its exact share, and none several requests in a row.
+#[test]
+fn a_heavy_weight_is_not_sent_in_a_burst() {
+    let backends: Vec<Backend> = (0..19)
+        .map(|i| weighted(8000 + i, if i < 10 { 9 } else { 10 }))
+        .collect();
+    let mut rt = RouteTable::new();
+    rt.add_http_route("a.test", rule(PathMatchType::Prefix, "/", backends.clone()));
+    let r = rt
+        .find_http_route("a.test", "GET", "/", &[], "", 0)
+        .unwrap();
+    let health = crate::proxy::health::HealthRegistry::new();
+    let selector = BackendSelector::new();
+    let http = |_| selector.select_healthy_weighted_backend(r, &health);
+    let l4 = |_| {
+        let picked = selector.select_l4_backend(1, &backends, &health)?;
+        backends
+            .iter()
+            .position(|b| b.socket_addr == picked.socket_addr)
+    };
+    let picks: [Vec<usize>; 2] = [
+        (0..180).map(http).map(Option::unwrap).collect(),
+        (0..180).map(l4).map(Option::unwrap).collect(),
+    ];
+    for picks in picks {
+        for (i, backend) in backends.iter().enumerate() {
+            let got = picks.iter().filter(|&&p| p == i).count();
+            assert_eq!(got, backend.weight as usize, "backend {i}");
+        }
+        assert!(picks.windows(2).all(|w| w[0] != w[1]), "{picks:?}");
+    }
+}
+
+#[test]
+fn a_slot_stride_visits_every_slot() {
+    for total in 2..500 {
+        let stride = slot_stride(&[weighted(1, total as u32)], total);
+        assert_eq!(gcd(stride, total), 1, "{stride} of {total}");
+    }
+    assert_eq!(slot_stride(&[weighted(1, 0)], 0), 1);
+}
+
 #[test]
 fn test_equal_weights() {
     let mut rt = RouteTable::new();

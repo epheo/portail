@@ -600,6 +600,8 @@ pub struct HttpRouteRule {
     pub total_weight: u64,
     /// Pre-computed prefix sums for O(log n) binary search in select_weighted_backend
     pub cumulative_weights: Vec<u64>,
+    /// See [`slot_stride`].
+    pub slot_stride: u64,
     /// Weighted round-robin position for this rule, shared by all clones
     /// (`Clone` shares the `Arc`). Keying the counter to the rule itself —
     /// rather than a map keyed by request-path hash — bounds counter storage
@@ -664,6 +666,7 @@ impl HttpRouteRule {
             has_filters: false,
             total_weight: 0,
             cumulative_weights: vec![],
+            slot_stride: 1,
             counter: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             // Placeholder until `add_route` binds the registry slot for the
             // route's hostname; a rule that never enters a table (tests)
@@ -1098,7 +1101,7 @@ impl BackendSelector {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         if pool_weight == rule.total_weight {
-            let slot = counter % rule.total_weight;
+            let slot = counter.wrapping_mul(rule.slot_stride) % rule.total_weight;
             return Some(rule.cumulative_weights.partition_point(|&cw| cw <= slot));
         }
 
@@ -1130,12 +1133,36 @@ impl BackendSelector {
         let counter = self.next_counter(key);
         let index = if healthy_weight == total_weight || healthy_weight == 0 {
             // Every backend healthy, or panic routing over all of them.
-            slot_owner(backends, counter % total_weight)
+            let stride = slot_stride(backends, total_weight);
+            slot_owner(backends, counter.wrapping_mul(stride) % total_weight)
         } else {
             select_degraded(backends, health, counter, total_weight)
         };
         index.map(|i| &backends[i])
     }
+}
+
+/// How far apart consecutive picks take their weighted slots. A backend's
+/// slots are neighbours, so picking them in turn sends it its whole weight in
+/// a row: tens of requests, once weights are split over addresses. Coprime
+/// with `total_weight`, every slot still comes once a cycle; near its golden
+/// section, neighbours come far apart.
+fn slot_stride(backends: &[Backend], total_weight: u64) -> u64 {
+    if backends.iter().all(|b| b.weight <= 1) {
+        return 1;
+    }
+    let mut stride = ((total_weight as f64 * 0.618) as u64).max(1);
+    while gcd(stride, total_weight) != 1 {
+        stride += 1;
+    }
+    stride
+}
+
+pub(crate) fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
 }
 
 /// The backend owning weighted slot `slot` of the configured weights.
