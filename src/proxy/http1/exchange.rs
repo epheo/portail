@@ -12,7 +12,7 @@ use tokio::io::AsyncWriteExt;
 use super::backend::{connect_to_backend, fail_connect, fail_send, refuse_locally};
 use super::body::{forward_response_body, relay_request_body, reset_on_drop, BodyEnd, RequestBody};
 use super::reply::send_error_response;
-use super::{keep_open, ConnectionState, DrainWatch, Linger};
+use super::{keep_open, ConnectionState, DrainWatch};
 use crate::logging::{debug, warn};
 use crate::metrics::METRICS;
 use crate::proxy::backend_pool::ConnectError;
@@ -407,8 +407,8 @@ pub(super) async fn proxy_http_request(
             RequestBody::Complete { mirror, leftover } => (mirror, leftover, false),
             // A backend may answer before it has the whole body (a 413, a 401)
             // and stop reading it; RFC 9112 9.5 has the client watch for that.
-            // The rest of the client's body stays unread, so the client is not
-            // done: the close reads it off.
+            // The rest of the client's body stays unread: the close reads it
+            // off.
             RequestBody::Refused | RequestBody::BackendGone => (None, None, true),
             incomplete => {
                 if let RequestBody::Broken = incomplete {
@@ -429,7 +429,13 @@ pub(super) async fn proxy_http_request(
         if relay_leftover.is_some() {
             leftover = relay_leftover;
         }
-        if !answered_early {
+        // An early answer's budget starts with it: the upload may have spent
+        // the attempt's.
+        let mut answer_from = backend_phase_start;
+        if answered_early {
+            state.upload_cut = Some(total_deadline);
+            answer_from = Instant::now();
+        } else {
             // All of the request is in, unless it switches protocols.
             state.client_done = client_done(ClientSent {
                 keepalive: meta.keepalive,
@@ -538,13 +544,10 @@ pub(super) async fn proxy_http_request(
         // Stream response body (UNSAFE: headers on wire). Expiry, errors, and
         // truncation reset the client: no synthetic terminator or 504 may make a
         // cut-short body look complete.
-        // An early answer, from a backend that stopped taking the upload: the
-        // upload may have spent its budget.
         let own_budget = rule
             .backend_request_timeout
-            .filter(|_| !answered_early)
             .map_or(Duration::MAX, unbounded_if_zero);
-        let body_deadline = deadline_after(backend_phase_start, own_budget, total_deadline);
+        let body_deadline = deadline_after(answer_from, own_budget, total_deadline);
         let body_result = match body_deadline {
             Some(deadline) => {
                 match tokio::time::timeout_at(
@@ -613,7 +616,7 @@ pub(super) async fn proxy_http_request(
         client.flush().await?;
         if answered_early {
             // Never pooled: its request was cut short.
-            state.linger = Linger::Upload(total_deadline);
+            state.close_after_reply();
             return Ok((false, None, backend_addr));
         }
 
@@ -2268,6 +2271,37 @@ mod tests {
         }
     }
 
+    /// So is one that ends with its connection, which gives no length, and
+    /// the 502 for a backend that closed without a word.
+    #[tokio::test]
+    async fn however_an_upload_is_cut_its_client_gets_the_answer() {
+        const BODY: usize = 32 * 1024 * 1024;
+        for (reply, want) in [
+            ("HTTP/1.1 401 Unauthorized\r\n\r\nno", "HTTP/1.1 401 "),
+            ("", "HTTP/1.1 502 "),
+        ] {
+            let addr = l4_backend(move |mut sock| async move {
+                let _ = sock.read(&mut [0u8; 4096]).await;
+                let _ = sock.write_all(reply.as_bytes()).await;
+                let _ = sock.shutdown().await;
+                let _ = tokio::io::copy(&mut sock, &mut tokio::io::sink()).await;
+            })
+            .await;
+            let (mut client, _engine) = tcp_client(conn_state(routes(addr), false)).await;
+            let head = format!("POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: {BODY}\r\n\r\n");
+            client.write_all(head.as_bytes()).await.unwrap();
+            let chunk = [b'x'; 64 * 1024];
+            for _ in 0..BODY / chunk.len() {
+                client.write_all(&chunk).await.expect("reset mid upload");
+            }
+            let mut out = Vec::new();
+            let all = tokio::time::timeout(Duration::from_secs(9), client.read_to_end(&mut out));
+            all.await.expect("left open").unwrap();
+            let out = String::from_utf8_lossy(&out);
+            assert!(out.starts_with(want), "{reply}: {out}");
+        }
+    }
+
     /// An answer that is no refusal may come from a server still at work on
     /// the rest: the upload goes on, whole, and the connection stays open.
     #[tokio::test]
@@ -2294,7 +2328,16 @@ mod tests {
         const BODY: usize = 100_000;
         let mut reply = format!("HTTP/1.1 413 Payload Too Large\r\nContent-Length: {BODY}\r\n\r\n");
         reply.push_str(&"x".repeat(BODY));
-        let (addr, answered) = early_backend(reply.leak().as_bytes(), false).await;
+        let addr = l4_backend(move |mut sock| {
+            let reply = reply.clone();
+            async move {
+                let _ = sock.read(&mut [0u8; 4096]).await;
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                let _ = sock.write_all(reply.as_bytes()).await;
+                let _ = tokio::io::copy(&mut sock, &mut tokio::io::sink()).await;
+            }
+        })
+        .await;
         let mut rule = HttpRouteRule::new(
             PathMatchType::Prefix,
             "/".into(),
@@ -2311,12 +2354,6 @@ mod tests {
             .write_all(b"POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 65536\r\n\r\n")
             .await
             .unwrap();
-        answered.await.unwrap();
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        for _ in 0..4 {
-            client.write_all(&[b'x'; 8 * 1024]).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
         let out = response(&mut client).await;
         assert!(out.starts_with("HTTP/1.1 413 "));
         assert_eq!(out.len() - out.find("\r\n\r\n").unwrap() - 4, BODY);

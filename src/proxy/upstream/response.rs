@@ -2,7 +2,6 @@
 //! and framed. Nothing here knows which protocol the client speaks.
 
 use anyhow::Result;
-use tokio::io::AsyncReadExt;
 
 use crate::logging::debug;
 use crate::proxy::chunked::ChunkedStream;
@@ -140,7 +139,7 @@ pub(crate) async fn read_response_head(
         // read_buf with little spare capacity degrades to tiny reads; keep a
         // full read's worth reserved (and spare > 0 makes Ok(0) mean EOF).
         header_buf.reserve(RESPONSE_HEAD_INITIAL);
-        match backend.read_buf(header_buf).await {
+        match backend.read_answer(header_buf).await {
             Ok(1..) => answered = true,
             Ok(0) | Err(_) if !answered => return Ok(HeadRead::Unanswered),
             Ok(_) => return Err(anyhow::anyhow!("backend closed mid response head")),

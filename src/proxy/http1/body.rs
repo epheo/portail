@@ -290,7 +290,10 @@ pub(super) async fn forward_response_body(
 
     let mut body_bytes_forwarded = framing.body_bytes_already_forwarded;
     loop {
-        let n = idle_guarded(idle, read_body_chunk(backend, buf)).await?;
+        buf.clear();
+        buf.reserve_exact(CLIENT_BUF);
+        let mut room = (&mut *buf).limit(CLIENT_BUF);
+        let n = idle_guarded(idle, backend.read_answer(&mut room)).await?;
         if n == 0 {
             return Ok(if framing.close_delimited() {
                 BodyEnd::Closed

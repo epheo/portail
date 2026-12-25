@@ -162,6 +162,9 @@ pub(crate) struct ConnectionState {
     /// The connection closes after a reply while the client may still be
     /// sending: the close reads off what comes instead of resetting on it.
     linger: Linger,
+    /// The upload was cut short by its backend, and its request's deadline:
+    /// see [`Linger::Upload`]. Never reset: the connection closes.
+    upload_cut: Option<Option<std::time::Instant>>,
     /// This request's client sends nothing more (see [`client_done`]), so a
     /// closing reply has nothing to linger for. Reset as each request
     /// starts: nothing is known yet of its client.
@@ -212,6 +215,7 @@ impl ConnectionState {
             drain,
             drain_watch: Arc::default(),
             linger: Linger::No,
+            upload_cut: None,
             client_done: false,
             reset: false,
         }
@@ -226,10 +230,10 @@ impl ConnectionState {
     /// pipelined request included, would get a reset that can destroy the
     /// reply it has not read yet.
     pub(crate) fn close_after_reply(&mut self) {
-        self.linger = if self.client_done {
-            Linger::No
-        } else {
-            Linger::Buffer
+        self.linger = match self.upload_cut {
+            Some(until) => Linger::Upload(until),
+            None if self.client_done => Linger::No,
+            None => Linger::Buffer,
         };
     }
 
@@ -316,8 +320,8 @@ impl std::task::Wake for DrainWatch {
 }
 
 /// The most a client connection's buffer holds: the largest request head,
-/// one body read, and the most a lingering close reads off. The h2
-/// bridge's close reads off no more.
+/// one body read, and the most a lingering close reads off, a refused
+/// upload aside. The h2 bridge's close reads off no more.
 pub(crate) const CLIENT_BUF: usize = 64 * 1024;
 
 /// A client connection's buffer to start with: room for a typical request

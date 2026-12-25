@@ -285,6 +285,7 @@ Kubernetes mode:
 - An invalid backendRef (`RefNotPermitted`, `BackendNotFound`, `InvalidKind`) keeps its weight. Its share of HTTP requests gets `500`; its share of TCP and TLS passthrough connections is closed, of UDP datagrams dropped.
 - A backendRef's `weight` is its share of the traffic, whatever its number of addresses: they split it evenly.
 - `timeouts.backendRequest` runs from an attempt's start to its answer's last byte. Past it the client gets a 504, or a reset once the answer has begun.
+- An error answered before the request's body is in has that budget anew: the upload may have spent it.
 - It counts the time a slow client takes to read: portail reads the answer no faster than the client.
 - Without it, a backend has 30 s to begin its answer. At `0s` it has as long as it needs, and one that never answers holds its client's connection. `backendTimeout`, `idleBodyTimeout` and `timeouts.request` hold in both cases.
 
@@ -426,7 +427,8 @@ In Kubernetes mode, HTTP, TCP, UDP and TLS passthrough backends and `RequestMirr
 - Headless: every ready pod DNS returns, on the `targetPort`, as DNS carries no port. A named `targetPort` is read from the Service's EndpointSlices.
 - ExternalName: its external name, on the Service port, at one address of the set each pod picks by hash, so pods spread over the set.
 - A mirror sends its copies to one address: the smallest the Service resolves to.
-- A copy goes out with `Connection: close` and waits for its answer, which is dropped. It has 5 s in all: past them its connection closes, and a server may then cancel the work.
+- A copy goes out with `Connection: close` and waits for its answer, which is dropped. It has 5 s in all: past them its connection closes, and a server may then cancel the work. So it does at once, past 1024 copies waiting.
+- A request its backend refused before its body was in is not mirrored.
 - These single addresses change only when the address set does; a reordered DNS answer changes nothing.
 
 ## Backend TLS
@@ -493,9 +495,9 @@ In Kubernetes mode these are not read from a file; the defaults apply.
 - A closing reply lingers: it reads off what the client still sends, so no reset destroys the reply.
 - Unless the client is done: it asked to close, its request is all in, and nothing came past it.
 - These closes never linger: a 408, a 503 for the proxy's own fd or memory shortage, a tunnel's end, a reset after a response cut short.
-- The linger lasts `clientHeaderTimeout` at most.
+- The linger lasts `clientHeaderTimeout` at most, and stops after 64KiB, one client buffer.
 - It stops after 5s with nothing new from the client.
-- It stops after 64KiB, one client buffer.
+- An upload its backend refused before its end is read off whole instead, until the rule's `timeouts.request`: many clients look for an answer only once all is sent.
 - An HTTP/2 connection's close always lingers, within the same bounds.
 
 `idleBodyTimeout`:

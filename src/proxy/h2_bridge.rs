@@ -616,8 +616,8 @@ fn skip_request_header(name: &http::HeaderName, no_body: bool) -> bool {
 }
 
 /// The engine's response head, read while the request body goes in: the
-/// engine answers before the body's end only what refuses it, and a client
-/// may hold the rest until it hears.
+/// engine answers before the body's end only when it needs none of it, and a
+/// client may hold the rest until it hears.
 async fn pump_until_answered(
     io: &mut DuplexStream,
     body: h2::RecvStream,
