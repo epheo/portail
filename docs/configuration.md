@@ -186,6 +186,7 @@ IPv4 address or IPv6 /64. A request finding the bucket empty is answered
 `429` with `Retry-After` before any backend is touched; the connection is
 kept open when safe so a throttled client cannot force TLS re-handshakes.
 An unlimited listener costs the hot path one null check per request.
+A gRPC call is limited as a request is, and answered `RESOURCE_EXHAUSTED`.
 
 Kubernetes mode: a `RateLimitPolicy` attached to a Gateway (`deploy/install`
 installs the CRD, `deploy/crds/ratelimitpolicy.yaml`, also printed by
@@ -233,7 +234,8 @@ Listener rate limits apply to routes bound to that listener via
 listener scoping and are never limited. Policy edits keep per-client state:
 a throttled crawler stays throttled across a rate change. Observability:
 `portail_rate_limited_total`, `portail_listener_rate_limited_total`, and
-`status: 429` access-log lines. A limited request counts there only:
+access-log lines with `status: 429`, or for gRPC `grpc_status: 8` and
+`backend: null`. A limited request counts there only:
 `portail_http_requests_total` and `portail_listener_http_requests_total`
 count requests dispatched to a backend.
 
@@ -514,6 +516,8 @@ Calls:
 - A method match is a path match on `/{service}/{method}`, ranked by GRPCRoute's precedence.
 - No match is `UNIMPLEMENTED`, never an HTTP route. A backend that cannot be reached is `UNAVAILABLE`. Both are trailers-only answers.
 - Backends are spoken h2: over TLS, ALPN `h2`, when the port has a BackendTLSPolicy or `appProtocol: https` (unverified); h2c otherwise.
+- `X-Forwarded-*` headers are set and dropped as over HTTP/1. A header modifier may replace the proxy's own.
+- A call its client cancels is cancelled at its backend at once.
 - Each client connection has its own connection to each gRPC backend: a client that stops reading stalls only its own streams.
 - No timeout of the proxy's bounds a call: gRPC's deadlines are the client's. `backendTimeout` bounds the connect and the TLS and h2 handshakes.
 
