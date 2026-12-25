@@ -494,7 +494,7 @@ In Kubernetes mode these are not read from a file; the defaults apply.
 - It also bounds each connection's close, TLS close_notify included.
 - A closing reply lingers: it reads off what the client still sends, so no reset destroys the reply.
 - Unless the client is done: it asked to close, its request is all in, and nothing came past it.
-- These closes never linger: a 408, a 503 for the proxy's own fd or memory shortage, a tunnel's end, a reset after a response cut short.
+- These closes never linger: a 408 for a head that did not come in time, a 503 for the proxy's own fd or memory shortage, a tunnel's end, a reset after a response cut short.
 - The linger lasts `clientHeaderTimeout` at most, and stops after 64KiB, one client buffer.
 - It stops after 5s with nothing new from the client.
 - An upload its backend refused before its end is read off whole instead, until the rule's `timeouts.request`: many clients look for an answer only once all is sent.

@@ -81,6 +81,8 @@ impl EarlyAnswer<'_> {
                 return Poll::Ready(Ok(out));
             }
             if self.settled {
+                // What `read_answer` does for one that still reads.
+                let _ = Pin::new(&mut *backend).poll_flush(cx);
                 return Poll::Pending;
             }
             // Made anew at each poll: what it read is in `head`, and the
@@ -261,6 +263,22 @@ pub(super) enum BodyEnd {
     Broken,
 }
 
+/// `backend` with all of its request out, or `None`. One that answered before
+/// it read the request's end may leave some in TLS: that goes out on its own
+/// time, the client having its answer, and the connection with it.
+pub(super) fn request_sent(mut backend: Connection, idle: Option<Duration>) -> Option<Connection> {
+    use futures::FutureExt;
+    match backend.flush().now_or_never() {
+        Some(flushed) => flushed.is_ok().then_some(backend),
+        None => {
+            tokio::spawn(async move {
+                let _ = idle_guarded(idle, backend.shutdown()).await;
+            });
+            None
+        }
+    }
+}
+
 /// Phase 2 — stream response body to the client. Hot path: read → write → check
 /// framing terminator. Only `Complete` leaves both connections reusable.
 pub(super) async fn forward_response_body(
@@ -293,7 +311,13 @@ pub(super) async fn forward_response_body(
         buf.clear();
         buf.reserve_exact(CLIENT_BUF);
         let mut room = (&mut *buf).limit(CLIENT_BUF);
-        let n = idle_guarded(idle, backend.read_answer(&mut room)).await?;
+        // The client's flush beside it, as the backend's: a pause in a stream
+        // would else hold back the end of what came before it.
+        let read = std::future::poll_fn(|cx| {
+            let _ = Pin::new(&mut *client).poll_flush(cx);
+            std::pin::pin!(backend.read_answer(&mut room)).poll(cx)
+        });
+        let n = idle_guarded(idle, read).await?;
         if n == 0 {
             return Ok(if framing.close_delimited() {
                 BodyEnd::Closed
@@ -463,6 +487,77 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    /// A TLS backend connection and its server, holding what it took while
+    /// the socket had no room: the bytes written.
+    async fn holding_tls() -> (
+        Connection,
+        tokio_rustls::server::TlsStream<TcpStream>,
+        usize,
+    ) {
+        let ca = crate::proxy::testkit::TestCa::new();
+        let config = std::sync::Arc::new(ca.server_config(&["b.test"], &[]));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let accepted = async {
+            let (sock, _) = listener.accept().await.unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(config);
+            acceptor.accept(sock).await.unwrap()
+        };
+        let proto = crate::proxy::backend_pool::BackendProto::Tls("b.test".into());
+        let (conn, server) = tokio::join!(proto.as_ref().over(tcp), accepted);
+        let mut conn = conn.unwrap();
+        let sent = fill(&mut conn);
+        (conn, server, sent)
+    }
+
+    /// Writes until neither the socket nor TLS takes more: the bytes taken.
+    fn fill(conn: &mut Connection) -> usize {
+        use futures::FutureExt;
+        let mut sent = 0;
+        while let Some(n) = conn.write(&[b'x'; 16 * 1024]).now_or_never() {
+            sent += n.unwrap();
+        }
+        sent
+    }
+
+    /// TLS takes a write whole while its socket is full. The rest went out
+    /// with the next write, and after a request's last there is none: its
+    /// backend waited for the end, and the client for an answer.
+    #[tokio::test]
+    async fn waiting_for_an_answer_sends_what_tls_still_holds() {
+        let (mut conn, mut server, sent) = holding_tls().await;
+        let backend = tokio::spawn(async move {
+            server.read_exact(&mut vec![0; sent]).await.unwrap();
+            server.write_all(b"ok").await.unwrap();
+            server.flush().await.unwrap();
+            server
+        });
+        let mut answer = Vec::with_capacity(16);
+        let read = tokio::time::timeout(Duration::from_secs(4), conn.read_answer(&mut answer));
+        read.await.expect("the request's end never left").unwrap();
+        assert_eq!(answer, b"ok");
+        backend.await.unwrap();
+    }
+
+    /// A backend may answer whole, then read the request: the connection was
+    /// pooled or dropped with the end of it still held.
+    #[tokio::test]
+    async fn a_request_goes_out_whole_after_its_answer() {
+        let (mut conn, mut server, mut sent) = holding_tls().await;
+        server.write_all(b"ok").await.unwrap();
+        server.flush().await.unwrap();
+        // Read as the exchange does: a close on unread bytes is a reset.
+        let mut answer = Vec::with_capacity(16);
+        conn.read_answer(&mut answer).await.unwrap();
+        sent += fill(&mut conn);
+        assert!(request_sent(conn, None).is_none(), "pooled, its end unsent");
+        let mut request = vec![0; sent];
+        let whole = tokio::time::timeout(Duration::from_secs(4), server.read_exact(&mut request));
+        whole.await.expect("the request's end never left").unwrap();
     }
 
     /// Pooled, a conn holding a partial body would take the next request's

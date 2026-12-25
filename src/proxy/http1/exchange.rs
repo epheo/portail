@@ -10,7 +10,9 @@ use anyhow::Result;
 use tokio::io::AsyncWriteExt;
 
 use super::backend::{connect_to_backend, fail_connect, fail_send, refuse_locally};
-use super::body::{forward_response_body, relay_request_body, reset_on_drop, BodyEnd, RequestBody};
+use super::body::{
+    forward_response_body, relay_request_body, request_sent, reset_on_drop, BodyEnd, RequestBody,
+};
 use super::reply::send_error_response;
 use super::{keep_open, ConnectionState, DrainWatch};
 use crate::logging::{debug, warn};
@@ -590,6 +592,9 @@ pub(super) async fn proxy_http_request(
             Ok(BodyEnd::Closed) => {
                 // Close-delimited: the connection's graceful close, which
                 // follows, is how the client learns the body ended.
+                if !answered_early {
+                    request_sent(backend, state.idle_body_timeout);
+                }
                 state.close_after_reply();
                 return Ok((false, None, backend_addr));
             }
@@ -637,13 +642,16 @@ pub(super) async fn proxy_http_request(
         // backend conn returns to the pool only when `backend_conn_poolable`
         // allows (notably never after HEAD or a refused upgrade) and never when
         // the backend announced Connection: close.
+        let backend = request_sent(backend, state.idle_body_timeout);
         if backend_conn_poolable(framing_clean, meta.is_head, meta.is_upgrade)
             && !framing.backend_close
             && backend_ref.action != BackendAction::ForwardProxied
         {
-            state
-                .pool
-                .release(backend_addr, backend_ref.proto.as_ref(), backend);
+            if let Some(backend) = backend {
+                state
+                    .pool
+                    .release(backend_addr, backend_ref.proto.as_ref(), backend);
+            }
         } else if framing_clean {
             debug!(
                 "Backend {} conn not pooled (HEAD, refused upgrade, backend Connection: close, or a Gateway backend)",

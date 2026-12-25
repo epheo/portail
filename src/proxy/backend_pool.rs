@@ -724,32 +724,6 @@ mod tests {
         assert!(!Connection::Plain { inner: local }.idle_and_open());
     }
 
-    /// TLS takes a write whole while its socket is full. The rest went out
-    /// with the next write, and after a request's last there is none: its
-    /// backend waited for the end, and the client for an answer.
-    #[tokio::test]
-    async fn waiting_for_an_answer_sends_what_tls_still_holds() {
-        use futures::FutureExt;
-        use tokio::io::AsyncReadExt;
-        let Some((mut conn, mut server)) = tls_pair().await else {
-            return; // openssl unavailable
-        };
-        let (chunk, mut sent) = ([b'x'; 16 * 1024], 0);
-        while let Some(n) = conn.write(&chunk).now_or_never() {
-            sent += n.unwrap();
-        }
-        let backend = tokio::spawn(async move {
-            server.read_exact(&mut vec![0; sent]).await.unwrap();
-            server.write_all(b"ok").await.unwrap();
-            server
-        });
-        let mut answer = Vec::with_capacity(16);
-        let read = tokio::time::timeout(Duration::from_secs(4), conn.read_answer(&mut answer));
-        read.await.expect("the request's end never left").unwrap();
-        assert_eq!(answer, b"ok");
-        backend.await.unwrap();
-    }
-
     /// A client TLS conn, idle after one exchange as when pooled, and the
     /// server end driving it; `None` without openssl. The exchange matters:
     /// a TLS 1.3 server's session tickets trail the handshake, and only the
