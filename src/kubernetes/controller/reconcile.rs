@@ -1406,11 +1406,26 @@ mod tests {
     /// anyone.
     #[tokio::test]
     async fn listeners_that_want_client_certificates_leave_the_data_plane() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut p = Pipeline::new();
+        let cert = rcgen::generate_simple_self_signed(vec!["a.test".to_string()]).unwrap();
+        let pem = [
+            ("tls.crt", cert.cert.pem()),
+            ("tls.key", cert.signing_key.serialize_pem()),
+        ];
+        let mut secret = k8s_openapi::api::core::v1::Secret::default();
+        secret.metadata.name = Some("cert".into());
+        secret.metadata.namespace = Some("default".into());
+        secret.data = Some(
+            pem.map(|(k, v)| (k.to_string(), k8s_openapi::ByteString(v.into_bytes())))
+                .into(),
+        );
+        apply(&mut p.cluster.secrets, secret);
         let https = |name: &str, port: i32| {
             serde_json::json!({
                 "name": name, "port": port, "protocol": "HTTPS",
                 "tls": {"certificateRefs": [{"name": "cert"}]},
+                "allowedRoutes": {"kinds": [{"kind": "HTTPRoute"}]},
             })
         };
         let set = serde_json::json!({
@@ -1442,7 +1457,9 @@ mod tests {
         assert_eq!(names(&p, &gw), ["http", "https", "ls/default/web/extra"]);
 
         let ca = serde_json::json!({"group": "", "kind": "ConfigMap", "name": "ca"});
-        let validation = serde_json::json!({"validation": {"caCertificateRefs": [ca]}});
+        let validation = serde_json::json!({"validation": {
+            "caCertificateRefs": [ca], "mode": "AllowInsecureFallback",
+        }});
         let gw = gateway(2, serde_json::json!({"frontend": {"default": validation}}));
         apply(&mut p.cluster.gateways, gw.clone());
         p.api.clear();
@@ -1459,6 +1476,8 @@ mod tests {
             let conditions = refused["conditions"].as_array().unwrap();
             let accepted = conditions.iter().find(|c| c["type"] == "Accepted").unwrap();
             assert_eq!(accepted["reason"], "UnsupportedValue", "{refused}");
+            let refs = conditions.iter().find(|c| c["type"] == "ResolvedRefs");
+            assert_eq!(refs.unwrap()["status"], "True", "{refused}");
         }
     }
 

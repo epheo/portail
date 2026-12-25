@@ -436,12 +436,11 @@ pub(super) fn validate_gateway(
 
         // A listener it cannot serve takes no kind at all
         // (TLSRouteListenerTerminateNotSupported), as no route attaches there.
-        let served: &[&str] =
-            if listener_is_served(listener) && !wants_client_certs(gateway, listener) {
-                status::route_kinds_for_protocol(&listener.protocol)
-            } else {
-                &[]
-            };
+        let served: &[&str] = if listener_is_served(listener) {
+            status::route_kinds_for_protocol(&listener.protocol)
+        } else {
+            &[]
+        };
         // Check allowedRoutes.kinds validity and compute supportedKinds
         if let Some(allowed_routes) = &listener.allowed_routes {
             if let Some(kinds) = &allowed_routes.kinds {
@@ -474,6 +473,11 @@ pub(super) fn validate_gateway(
             }
         } else {
             ls.supported_kinds = status::supported_kinds_of(served);
+        }
+
+        // Only now: the kinds it names are not what is wrong with it.
+        if wants_client_certs(gateway, listener) {
+            ls.supported_kinds.clear();
         }
 
         if !refs_failed {
