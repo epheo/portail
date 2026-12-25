@@ -337,10 +337,18 @@ A route that breaks one of these rules:
 - The reason is `UnsupportedValue` for a value portail cannot apply, `IncompatibleFilters` for filters that cannot share a rule.
 - Standalone: the config fails to load; a SIGHUP reload keeps the running routes.
 
-A backend or mirror name DNS cannot resolve:
+A backend or mirror name DNS says has no address:
 
 - Kubernetes: the backend is left out and its share goes to the other backends; a mirror is dropped.
 - The DNS refresh (`dnsRefreshInterval`) brings it back once it resolves.
+- Standalone: the config fails to load; a SIGHUP reload keeps the running routes.
+
+A name DNS does not answer for (a timeout, `SERVFAIL`, no server reached):
+
+- Kubernetes: its last addresses stay, until DNS answers. Passive health takes out those that fail.
+- The answer that counts is that of the full name that had them, `<service>.<namespace>.svc.<cluster domain>` for a Service, not of another step of the pod's DNS search list.
+- Each lookup that keeps them counts in `portail_dns_answers_kept_total`.
+- One never answered has no address yet, and is asked for again at each refresh.
 - Standalone: the config fails to load; a SIGHUP reload keeps the running routes.
 
 ## CORS

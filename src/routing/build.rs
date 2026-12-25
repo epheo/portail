@@ -160,48 +160,47 @@ impl RouteTable {
         }
     }
 
-    /// Order-independent fingerprint of every backend and mirror socket
-    /// address in the table.
-    ///
-    /// The DNS-refresh task re-resolves and rebuilds the table on an interval but
-    /// swaps it only when this signature changes, so a churny resolver that merely
-    /// reorders records (or returns an unchanged set) costs nothing. `wrapping_add`
-    /// (commutative, and unlike XOR does not cancel duplicate addresses) makes the
-    /// fold independent of record order across rules and route kinds.
-    /// Mirrors count too: a build drops a mirror DNS cannot resolve, and only
-    /// a changed signature brings it back once it resolves.
-    pub fn dns_signature(&self) -> u64 {
-        let http_rules = self.rule_scopes().flat_map(|scope| {
+    /// Whether each rule and L4 route of `other`, built from the same config,
+    /// dials the addresses this one does, whatever their order. The names'
+    /// answers alone do not tell: an ExternalName and a mirror dial one address
+    /// of a set, and the dial rules refuse some.
+    pub(crate) fn dials_as(&self, other: &RouteTable) -> bool {
+        self.targets().eq(other.targets())
+    }
+
+    /// Each rule's and L4 route's backends in address order, then the rule's
+    /// mirrors. Rules come in the same order from the same config: the maps
+    /// hash without random keys.
+    fn targets(&self) -> impl Iterator<Item = Vec<(std::net::SocketAddr, u32, &str)>> {
+        fn dialed(backends: &[Backend]) -> Vec<(std::net::SocketAddr, u32, &str)> {
+            let mut dialed: Vec<_> = backends
+                .iter()
+                .map(|b| (b.socket_addr, b.weight, b.server_name.as_str()))
+                .collect();
+            dialed.sort_unstable();
+            dialed
+        }
+        let rules = self.rule_scopes().flat_map(|scope| {
             scope
                 .http_routes
                 .values()
                 .chain(scope.wildcard_http_routes.values())
                 .chain(scope.catch_all_http_routes.iter())
-                .flat_map(|he| he.iter())
+                .flatten()
         });
-        let http_addrs = http_rules.flat_map(|rule| {
-            let mirrors = rule.filters.iter().filter_map(|f| match f {
-                HttpFilter::RequestMirror { backend_addr, .. } => Some(*backend_addr),
-                _ => None,
-            });
-            rule.backends.iter().map(|b| b.socket_addr).chain(mirrors)
-        });
-        let l4_backends = self
-            .tcp_routes
-            .values()
-            .chain(self.udp_routes.values())
-            .chain(
-                self.tls_scopes
-                    .values()
-                    .flatten()
-                    .flat_map(TlsScope::backends),
-            )
-            .flatten()
-            .map(|b| b.socket_addr);
-        http_addrs
-            .chain(l4_backends)
-            .map(|addr| backend_addr_hash(&addr))
-            .fold(0u64, |acc, h| acc.wrapping_add(h))
+        let l4 = self.tcp_routes.values().chain(self.udp_routes.values());
+        let tls = self.tls_scopes.values().flatten();
+        rules
+            .map(|rule| {
+                let mut targets = dialed(&rule.backends);
+                targets.extend(rule.filters.iter().filter_map(|f| match f {
+                    HttpFilter::RequestMirror { backend_addr, .. } => Some((*backend_addr, 0, "")),
+                    _ => None,
+                }));
+                targets
+            })
+            .chain(l4.map(|backends| dialed(backends)))
+            .chain(tls.flat_map(TlsScope::backends).map(|b| dialed(b)))
     }
 
     /// Add an HTTP route scoped to a specific listener (port + hostname).
@@ -398,15 +397,6 @@ pub(crate) fn resolve_socket_addrs(address: &str, port: u16) -> Result<Vec<std::
     Ok(addrs)
 }
 
-/// Stable per-address hash for [`RouteTable::dns_signature`]. Uses fnv (not the
-/// process-seeded default) so the fingerprint is deterministic across resolves.
-fn backend_addr_hash(addr: &std::net::SocketAddr) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = fnv::FnvHasher::default();
-    addr.hash(&mut h);
-    h.finish()
-}
-
 impl Backend {
     pub fn new(address: String, port: u16) -> Result<Self> {
         Self::with_weight(address, port, 1)
@@ -543,10 +533,10 @@ mod tests {
     }
 
     /// A mirror the build dropped for a DNS miss comes back only through a
-    /// signature change once it resolves.
+    /// table that differs once it resolves.
     #[test]
-    fn dns_signature_covers_mirror_addresses() {
-        let signature = |mirror: Option<&str>| {
+    fn dials_as_covers_mirror_addresses() {
+        let table = |mirror: Option<&str>| {
             let filters = mirror
                 .map(|addr| HttpFilter::RequestMirror {
                     backend_addr: addr.parse().unwrap(),
@@ -568,12 +558,11 @@ mod tests {
                     vec![backend],
                 ),
             );
-            table.dns_signature()
+            table
         };
-        assert_ne!(signature(None), signature(Some("10.0.0.1:9999")));
-        assert_ne!(
-            signature(Some("10.0.0.1:9999")),
-            signature(Some("10.0.0.2:9999"))
-        );
+        let (none, one) = (table(None), table(Some("10.0.0.1:9999")));
+        assert!(one.dials_as(&table(Some("10.0.0.1:9999"))));
+        assert!(!one.dials_as(&none));
+        assert!(!one.dials_as(&table(Some("10.0.0.2:9999"))));
     }
 }

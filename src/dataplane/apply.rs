@@ -18,6 +18,7 @@ use crate::config::{
     parse_gateway_backend_name, ListenerConfig, PerformanceConfig, PortailConfig,
     ProxyProtocolConfig,
 };
+use crate::dns::{Found, LookupError};
 use crate::logging::{error, info, warn};
 use crate::proxy::data_plane::{BindError, DataPlane, Endpoint};
 use crate::routing::RouteTable;
@@ -33,6 +34,7 @@ pub struct Applier {
     /// The last built config and the table built from it, for the DNS
     /// refresh to re-resolve. `None` until a table builds.
     published: Arc<ArcSwapOption<Published>>,
+    lookup: Lookup,
     /// A snapshot with the same fingerprint and live listeners skips the
     /// bind and the rebuild: no table is built, so nothing is resolved or
     /// compiled for one.
@@ -287,6 +289,7 @@ impl Applier {
             perf,
             ready,
             published: Arc::new(ArcSwapOption::empty()),
+            lookup: crate::dns::lookup,
             last: None,
             dns_epoch: tokio::sync::watch::Sender::new(0),
             started: Instant::now(),
@@ -469,19 +472,16 @@ impl Applier {
             };
         }
 
-        let build_error = match build_route_table(served.config.clone()).await {
-            Ok(route_table) => {
-                let table = Arc::new(route_table);
-                self.routes.store(table.clone());
-                lock(&self.data_plane).health().prune(&table);
+        let last = self.published.load_full();
+        let build_error = match build(served.config.clone(), last, self.lookup).await {
+            Ok(built) => {
+                self.routes.store(built.table.clone());
+                lock(&self.data_plane).health().prune(&built.table);
                 // Publish only after the table is live: the DNS-refresh task
                 // re-resolves from this pair and must never pick up a config
                 // whose build failed. Its CAS against the pair's table drops a
                 // tick that read the previous pair.
-                self.published.store(Some(Arc::new(Published {
-                    config: served.config.clone(),
-                    table,
-                })));
+                self.published.store(Some(Arc::new(built)));
                 None
             }
             Err(e) => Some(e.to_string()),
@@ -629,12 +629,21 @@ fn required_endpoints(listeners: &[ListenerConfig], bind_addresses: &[String]) -
     }
 }
 
-/// Build the RouteTable on a blocking thread (`to_route_table` compiles
-/// regexes and resolves backend DNS, both sync).
-async fn build_route_table(config: Arc<PortailConfig>) -> anyhow::Result<RouteTable> {
-    tokio::task::spawn_blocking(move || config.to_route_table())
-        .await
-        .map_err(|e| anyhow::anyhow!("route table build panicked: {}", e))?
+type Lookup = fn(&str, Option<&Found>) -> Result<Found, LookupError>;
+
+/// Build the route table on a blocking thread, a name DNS does not answer for
+/// where `last` had it.
+async fn build(
+    config: Arc<PortailConfig>,
+    last: Option<Arc<Published>>,
+    lookup: Lookup,
+) -> anyhow::Result<Published> {
+    tokio::task::spawn_blocking(move || {
+        let last = last.map(|l| l.answers.clone()).unwrap_or_default();
+        Published::build(config, &last, lookup)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("route table build panicked: {}", e))?
 }
 
 /// Fingerprint of what the data plane runs: the config (its JSON plus the
@@ -1231,6 +1240,46 @@ mod tests {
         let report = applier.apply(&bumped).await;
         assert_eq!(report.applied, bumped.version);
         assert!(Arc::ptr_eq(&table, &applier.routes.load_full()));
+    }
+
+    /// A config applied while DNS is out dials a name it shares with the
+    /// last one where that found it; a cleared Gateway's names are forgotten.
+    #[tokio::test]
+    async fn an_apply_during_a_dns_outage_keeps_the_names_it_knows() {
+        let (mut applier, _) = applier();
+        let (_, tcp) = free_ports();
+        let weighing = |weight: u32| {
+            let config = serde_json::json!({
+                "gateway": {"name": "gw", "listeners": [
+                    {"name": "tcp", "protocol": "TCP", "port": tcp},
+                ]},
+                "tcpRoutes": [{
+                    "parentRefs": [{"name": "gw", "sectionName": "tcp"}],
+                    "rules": [{"backendRefs": [{"name": "a.svc", "port": 9, "weight": weight}]}],
+                }],
+            });
+            let gateway = snapshot(0, 0, weight.into()).gateway;
+            Snapshot::from_config(gateway, serde_json::from_value(config).unwrap(), vec![])
+        };
+        let dialed = |applier: &Applier| -> Vec<(String, u32)> {
+            let table = applier.routes.load_full();
+            let backends = table.tcp_routes.values().flatten();
+            backends
+                .map(|b| (b.socket_addr.to_string(), b.weight))
+                .collect()
+        };
+
+        applier.lookup = |_, _| crate::dns::at(&[1]);
+        applier.apply(&weighing(1)).await;
+        assert_eq!(dialed(&applier), [("10.0.0.1:9".to_string(), 1)]);
+
+        applier.lookup = crate::dns::down;
+        applier.apply(&weighing(2)).await;
+        assert_eq!(dialed(&applier), [("10.0.0.1:9".to_string(), 2)]);
+
+        applier.clear().await;
+        applier.apply(&weighing(3)).await;
+        assert_eq!(dialed(&applier), []);
     }
 
     /// A port held elsewhere is reported unbound, with the bind error.

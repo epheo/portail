@@ -237,7 +237,7 @@ IPv4-mapped addresses and the NAT64 prefix `64:ff9b::/96` count as the IPv4 addr
 - An older controller marks no name: every name then counts as dialed directly.
 
 Only the data plane sees the DNS answers, so route status says nothing of a refused address.
-Each refused address counts in `portail_backend_addresses_refused_total`, counted at each route table build (apply and DNS refresh), and a debug line names the Service.
+Each refused address counts in `portail_backend_addresses_refused_total`, counted at each route table build (an apply, or a DNS refresh that finds a name's addresses changed), and a debug line names the Service.
 
 ### Replicas
 
