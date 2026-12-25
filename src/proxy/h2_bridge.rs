@@ -508,7 +508,7 @@ async fn serve_stream(
     result
 }
 
-/// Await `fut` unless the client resets the stream, or its connection dies,
+/// Await `fut` unless the stream's peer resets it, or its connection dies,
 /// first: h2 frees a reset stream's slot at once, so nothing the exchange
 /// waits on may outlive the reset.
 pub(crate) async fn unless_reset<T, E: Into<anyhow::Error>>(
@@ -521,7 +521,7 @@ pub(crate) async fn unless_reset<T, E: Into<anyhow::Error>>(
             return Poll::Ready(out.map_err(Into::into));
         }
         poll_reset(cx).map(|reset| match reset {
-            Ok(reason) => Err(anyhow!("client reset the stream: {:?}", reason)),
+            Ok(reason) => Err(anyhow!("stream reset by its peer: {:?}", reason)),
             Err(e) => Err(anyhow!("h2 stream lost: {}", e)),
         })
     })

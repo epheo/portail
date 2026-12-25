@@ -1035,6 +1035,8 @@ mod tests {
         });
         let (send, stats) =
             client_and_stats(table_with(backend, serde_json::json!([]), limited)).await;
+        // No refill: a pause between the calls would grant the second.
+        crate::rate_limit::limiter_for(8080, "grpc-limited-test", 0, 1);
         let mut statuses = Vec::new();
         for _ in 0..2 {
             let mut ready = send.clone().ready().await.unwrap();

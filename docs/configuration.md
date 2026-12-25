@@ -234,7 +234,7 @@ Listener rate limits apply to routes bound to that listener via
 listener scoping and are never limited. Policy edits keep per-client state:
 a throttled crawler stays throttled across a rate change. Observability:
 `portail_rate_limited_total`, `portail_listener_rate_limited_total`, and
-access-log lines with `status: 429`, or `grpc_status: 8` for gRPC. A limited request counts there only:
+access-log lines with `status: 429`, or for gRPC `grpc_status: 8` and `backend: null`. A limited request counts there only:
 `portail_http_requests_total` and `portail_listener_http_requests_total`
 count requests dispatched to a backend.
 
