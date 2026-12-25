@@ -282,6 +282,13 @@ fn backend_request(
     {
         apply_mods(headers, &mods);
     }
+    // Only a filter can have put one there. HTTP/2 servers read the host off
+    // `:authority`: beside it, a `host` that differs is ignored or refused.
+    if let Some(host) = headers.remove(http::header::HOST) {
+        let mut uri = std::mem::take(request.uri_mut()).into_parts();
+        uri.authority = Some(http::uri::Authority::try_from(host.as_bytes())?);
+        *request.uri_mut() = http::Uri::from_parts(uri)?;
+    }
     Ok(request)
 }
 
@@ -1022,6 +1029,23 @@ mod tests {
         let all = |name| headers.get_all(name).iter().collect::<Vec<_>>();
         assert_eq!(all("x-forwarded-proto"), ["https"]);
         assert_eq!(all("x-forwarded-host"), ["edge.test"]);
+    }
+
+    /// Over HTTP/1 a filter's `Host` replaces the client's line.
+    #[tokio::test]
+    async fn a_host_a_filter_sets_is_the_calls_authority() {
+        let filters = serde_json::json!([{
+            "type": "RequestHeaderModifier",
+            "requestHeaderModifier": {"set": [{"name": "Host", "value": "inner.test:8443"}]}
+        }]);
+        let (backend, mut seen) = echo_backend(false).await;
+        let send = client(table_with(backend, filters, serde_json::json!({}))).await;
+        let mut send = send.ready().await.unwrap();
+        let (response, _) = send.send_request(call("/test.Echo/Say"), true).unwrap();
+        assert_eq!(within(response).await.unwrap().status(), 200);
+        let parts = within(seen.recv()).await.unwrap();
+        assert_eq!(parts.uri, "http://inner.test:8443/test.Echo/Say");
+        assert!(!parts.headers.contains_key("host"), "{:?}", parts.headers);
     }
 
     /// A client past its listener's limit is RESOURCE_EXHAUSTED, its
