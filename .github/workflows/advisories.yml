@@ -1,7 +1,7 @@
 name: Advisories
 
 # An advisory lands with no commit of ours, and ci.yml runs only on one:
-# without this, a release is the first to hear of it.
+# without this, the next PR or release is the first to hear of it.
 on:
   schedule:
     - cron: '17 5 * * *'

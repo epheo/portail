@@ -521,7 +521,7 @@ pub(crate) async fn unless_reset<T, E: Into<anyhow::Error>>(
             return Poll::Ready(out.map_err(Into::into));
         }
         poll_reset(cx).map(|reset| match reset {
-            Ok(reason) => Err(anyhow!("stream reset by its peer: {:?}", reason)),
+            Ok(reason) => Err(anyhow!("stream reset: {:?}", reason)),
             Err(e) => Err(anyhow!("h2 stream lost: {}", e)),
         })
     })
