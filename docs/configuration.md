@@ -494,7 +494,8 @@ In Kubernetes mode these are not read from a file; the defaults apply.
 
 - A datagram that would open one more session is dropped.
 - Drops are counted in `portail_udp_session_overflow_drops_total`.
-- Each session holds an fd, a task, a 64KiB reply buffer and an ephemeral port.
+- Each session holds an fd, an ephemeral port and 2 to 3 KiB, the kernel's part included.
+- So the ephemeral port range, about 28,000 by default, may be reached before the cap.
 - Spoofed source addresses cost nothing to send from.
 - Unset, all UDP listeners share one budget, a quarter of the fd limit.
 - The other three quarters stay for TCP.

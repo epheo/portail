@@ -5,7 +5,9 @@
 //! dropped, and expire after an idle timeout.
 
 use arc_swap::ArcSwap;
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Weak};
@@ -415,6 +417,12 @@ async fn connect_backend(backend: SocketAddr) -> std::io::Result<UdpSocket> {
     Ok(socket)
 }
 
+thread_local! {
+    /// Any datagram fits. One per worker thread, not per session: sessions
+    /// come by the hundred thousand.
+    static REPLY: RefCell<Box<[u8]>> = RefCell::new(vec![0; 65536].into());
+}
+
 /// Backend-to-client half of a session. No timeout of its own: a backend
 /// that stays silent must not end a session its client still uses, and the
 /// reaper aborts this task with its session.
@@ -425,10 +433,31 @@ async fn relay_replies(
     last_active: Arc<AtomicU64>,
     epoch: Instant,
 ) {
-    let mut buf = vec![0u8; 65536];
-    while let Ok(n) = backend.recv(&mut buf).await {
-        last_active.store(millis_since(epoch), Relaxed);
-        if listener.send_to(&buf[..n], client).await.is_err() {
+    loop {
+        // The try_ calls below take none of the task's budget: a backend that
+        // floods would hold its worker thread.
+        tokio::task::consume_budget().await;
+        if backend.readable().await.is_err() {
+            return;
+        }
+        let unsent = REPLY.with_borrow_mut(|buf| {
+            let n = match backend.try_recv(buf) {
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(None),
+                received => received?,
+            };
+            last_active.store(millis_since(epoch), Relaxed);
+            match listener.try_send_to(&buf[..n], client) {
+                // The buffer is the thread's: what waits is copied out.
+                Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(Some(buf[..n].to_vec())),
+                sent => sent.map(|_| None),
+            }
+        });
+        let sent = match unsent {
+            Ok(None) => continue,
+            Ok(Some(datagram)) => listener.send_to(&datagram, client).await,
+            Err(e) => Err(e),
+        };
+        if sent.is_err() {
             return;
         }
     }
@@ -570,6 +599,102 @@ mod tests {
             roundtrip(&client, proxy.addr, b"hi").await.as_deref(),
             Some("v6:hi")
         );
+    }
+
+    /// A reply the listener cannot send yet waits, and goes first. Loopback
+    /// never fills a send buffer: a socket on a runtime that has not run yet
+    /// is not writable either.
+    #[test]
+    fn a_reply_that_cannot_be_sent_yet_is_not_lost() {
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let (relays, listens) = (runtime(), runtime());
+        let listener = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let listener = {
+            let _on = listens.enter();
+            Arc::new(UdpSocket::from_std(listener).unwrap())
+        };
+        relays.block_on(async {
+            let (backend, client) = (client().await, client().await);
+            let session = connect_backend(backend.local_addr().unwrap())
+                .await
+                .unwrap();
+            let to = session.local_addr().unwrap().port();
+            let last_active = Arc::new(AtomicU64::new(0));
+            let _relay = AbortOnDropHandle::new(tokio::spawn(relay_replies(
+                listener,
+                Arc::new(session),
+                client.local_addr().unwrap(),
+                Arc::clone(&last_active),
+                Instant::now() - Duration::from_secs(1),
+            )));
+            for reply in [b"1", b"2"] {
+                backend.send_to(reply, ("127.0.0.1", to)).await.unwrap();
+            }
+            while last_active.load(Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+            let mut buf = [0u8; 8];
+            assert!(client.try_recv(&mut buf).is_err(), "sent at once");
+
+            std::thread::spawn(move || listens.block_on(std::future::pending::<()>()));
+            for reply in [b"1", b"2"] {
+                let received = client.recv(&mut buf);
+                let n = tokio::time::timeout(Duration::from_secs(5), received)
+                    .await
+                    .expect("lost")
+                    .unwrap();
+                assert_eq!(&buf[..n], reply);
+            }
+        });
+    }
+
+    /// The largest replies pass, and an open session holds no buffer for
+    /// them: each held 64 KiB, and a few thousand took a pod's memory.
+    #[test]
+    fn a_session_holds_no_reply_buffer() {
+        use crate::proxy::test_util::in_own_process;
+        const SESSIONS: usize = 400;
+        if !in_own_process(module_path!(), "a_session_holds_no_reply_buffer") {
+            return;
+        }
+        let rss_kib = || -> usize {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let line = status.lines().find(|l| l.starts_with("VmRSS")).unwrap();
+            line.split_whitespace().nth(1).unwrap().parse().unwrap()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let backends = [backend.local_addr().unwrap()];
+            let proxy = start_proxy(&backends, limits(Duration::from_secs(60), SESSIONS)).await;
+            let reply = vec![7u8; 60_000];
+            let mut buf = vec![0u8; 65536];
+            let mut clients = Vec::new();
+            let mut before = 0;
+            for i in 0..SESSIONS {
+                let client = client().await;
+                client.send_to(b"hi", proxy.addr).await.unwrap();
+                let (_, session) = backend.recv_from(&mut buf).await.unwrap();
+                backend.send_to(&reply, session).await.unwrap();
+                let (n, _) = client.recv_from(&mut buf).await.unwrap();
+                assert!(buf[..n] == reply);
+                clients.push(client);
+                if i == 0 {
+                    before = rss_kib();
+                }
+            }
+            let each = rss_kib().saturating_sub(before) / SESSIONS;
+            assert!(each < 16, "{each} KiB per session");
+        });
     }
 
     /// A session must leave a backend the route table dropped, and only then:
