@@ -729,7 +729,7 @@ pub fn render(ready: bool) -> String {
         "# HELP portail_active_connections Client connections currently open\n\
          # TYPE portail_active_connections gauge\n\
          portail_active_connections {}\n\
-         # HELP portail_ready Whether the data plane has bound its listener ports\n\
+         # HELP portail_ready Whether the data plane has a route table and its listener ports bound\n\
          # TYPE portail_ready gauge\n\
          portail_ready {}\n",
         METRICS.active_connections.get(),
