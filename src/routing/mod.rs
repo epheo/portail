@@ -1134,7 +1134,11 @@ impl BackendSelector {
         let index = if healthy_weight == total_weight || healthy_weight == 0 {
             // Every backend healthy, or panic routing over all of them.
             let stride = slot_stride(backends, total_weight);
-            slot_owner(backends, counter.wrapping_mul(stride) % total_weight)
+            nth_weighted(
+                backends,
+                counter.wrapping_mul(stride) % total_weight,
+                |_| true,
+            )
         } else {
             select_degraded(backends, health, counter, total_weight)
         };
@@ -1166,74 +1170,61 @@ pub(crate) fn gcd(mut a: u64, mut b: u64) -> u64 {
     a
 }
 
-/// The backend owning weighted slot `slot` of the configured weights.
-#[inline]
-fn slot_owner(backends: &[Backend], slot: u64) -> Option<usize> {
-    let mut cumulative: u64 = 0;
-    backends.iter().position(|b| {
-        cumulative += b.weight as u64;
-        cumulative > slot
-    })
-}
-
 /// Selection while some positive-weight backend is unhealthy. A Reject
 /// entry keeps exactly its configured share: it stands for an invalid
 /// backendRef, whose share alone must fail, so it never absorbs an
 /// unhealthy backend's. The forwarding share spreads over the healthy
-/// forwarding backends by weight; with none healthy it stays with the slot's
-/// owner (panic routing).
+/// forwarding backends by weight; with none healthy, over them all (panic
+/// routing).
 fn select_degraded(
     backends: &[Backend],
     health: &crate::proxy::health::HealthRegistry,
     counter: u64,
     total_weight: u64,
 ) -> Option<usize> {
-    let slot = counter % total_weight;
-    let owner = slot_owner(backends, slot)?;
-    let (mut cumulative, mut rejected, mut rejected_below_slot, mut healthy) = (0u64, 0, 0, 0);
+    let forwards = |b: &Backend| !b.action.stands_in();
+    let takes = |b: &Backend| forwards(b) && health.is_healthy(&b.socket_addr);
+    let (mut rejected, mut healthy) = (0u64, 0u64);
     for b in backends {
-        let weight = b.weight as u64;
-        if b.action.stands_in() {
-            rejected += weight;
-            if cumulative + weight <= slot {
-                rejected_below_slot += weight;
-            }
-        } else if weight > 0 && health.is_healthy(&b.socket_addr) {
-            healthy += weight;
+        if !forwards(b) {
+            rejected += b.weight as u64;
+        } else if b.weight > 0 && takes(b) {
+            healthy += b.weight as u64;
         }
-        cumulative += weight;
     }
-    if backends[owner].action.stands_in() || healthy == 0 {
-        return Some(owner);
+    // The Reject share, spaced evenly over the cycle: in a row, an invalid
+    // ref answered over a thousand requests on end.
+    let slot = counter % total_weight;
+    let rejected_before =
+        |slot: u64| (slot as u128 * rejected as u128 / total_weight as u128) as u64;
+    let below = rejected_before(slot);
+    if rejected_before(slot + 1) > below {
+        return nth_weighted(backends, below, |b| !forwards(b));
     }
-    // Forwarding picks made since the counter started: consecutive ones
-    // rotate over the healthy backends whatever share the Reject entries
-    // take in between. Without Reject entries this is `counter`.
-    let forward_pick =
-        counter / total_weight * (total_weight - rejected) + (slot - rejected_below_slot);
-    let stride = slot_stride(backends, healthy);
-    let slot = forward_pick.wrapping_mul(stride) % healthy;
-    nth_healthy_weighted(backends, health, slot).or(Some(owner))
+    // Forwarding picks made since the counter started, which the strides
+    // below need consecutive. Without Reject entries this is `counter`.
+    let forwarding = total_weight - rejected;
+    let forward_pick = counter / total_weight * forwarding + (slot - below);
+    let spread = |weight| forward_pick.wrapping_mul(slot_stride(backends, weight)) % weight;
+    // Nobody takes it when health flipped since the sum.
+    (healthy > 0)
+        .then(|| nth_weighted(backends, spread(healthy), takes))
+        .flatten()
+        .or_else(|| nth_weighted(backends, spread(forwarding), forwards))
 }
 
-/// Walk to the healthy positive-weight forwarding backend owning weighted
-/// slot `slot`. `None` only when health flipped between the caller's
-/// weight sum and this walk.
+/// The backend owning weighted slot `slot` among those `counts` admits.
 #[inline]
-fn nth_healthy_weighted(
+fn nth_weighted(
     backends: &[Backend],
-    health: &crate::proxy::health::HealthRegistry,
     slot: u64,
+    counts: impl Fn(&Backend) -> bool,
 ) -> Option<usize> {
     let mut cumulative: u64 = 0;
-    for (i, b) in backends.iter().enumerate() {
-        if b.weight == 0 || b.action.stands_in() || !health.is_healthy(&b.socket_addr) {
-            continue;
+    backends.iter().position(|b| {
+        if b.weight > 0 && counts(b) {
+            cumulative += b.weight as u64;
         }
-        cumulative += b.weight as u64;
-        if cumulative > slot {
-            return Some(i);
-        }
-    }
-    None
+        cumulative > slot
+    })
 }

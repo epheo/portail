@@ -539,8 +539,8 @@ pub(super) async fn proxy_http_request(
         // Stream response body (UNSAFE: headers on wire). Expiry, errors, and
         // truncation reset the client: no synthetic terminator or 504 may make a
         // cut-short body look complete.
-        // The backend answered and closed before the upload ended: what it
-        // sent is all here, whatever of its budget the upload took.
+        // An early answer, from a backend that stopped taking the upload: the
+        // upload may have spent its budget.
         let own_budget = rule
             .backend_request_timeout
             .filter(|_| !answered_early)

@@ -286,7 +286,7 @@ Kubernetes mode:
 - A backendRef's `weight` is its share of the traffic, whatever its number of addresses: they split it evenly.
 - `timeouts.backendRequest` runs from an attempt's start to its answer's last byte. Past it the client gets a 504, or a reset once the answer has begun.
 - It counts the time a slow client takes to read: portail reads the answer no faster than the client.
-- Without it, a backend has 30 s to begin its answer. At `0s` it has as long as it needs. `backendTimeout`, `idleBodyTimeout` and `timeouts.request` hold in both cases.
+- Without it, a backend has 30 s to begin its answer. At `0s` it has as long as it needs, and one that never answers holds its client's connection. `backendTimeout`, `idleBodyTimeout` and `timeouts.request` hold in both cases.
 
 Standalone mode:
 

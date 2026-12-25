@@ -920,6 +920,55 @@ fn an_unhealthy_backend_brings_no_burst() {
     }
 }
 
+/// An invalid ref's share is exact and spaced out, a pod down or all of
+/// them: it answered 1287 requests in a row. The others still take turns.
+#[test]
+fn an_invalid_refs_share_is_spaced_with_a_backend_down() {
+    for all_down in [false, true] {
+        // Refs of 13, 11 and 9 pods and the invalid one, at one weight.
+        let mut backends = vec![Backend::rejecting(1287)];
+        for (n, weight) in [(13, 99), (11, 117), (9, 143)] {
+            for _ in 0..n {
+                backends.push(weighted(8000 + backends.len() as u16, weight));
+            }
+        }
+        let health = crate::proxy::health::HealthRegistry::new();
+        let down = if all_down { backends.len() } else { 2 };
+        for b in &backends[1..down] {
+            mark_unhealthy(&health, b.socket_addr.port());
+        }
+        let selector = BackendSelector::new();
+        let up: u32 = if all_down { 3 * 1287 } else { 3 * 1287 - 99 };
+        let picks: Vec<usize> = (0..4 * 1287 * 5)
+            .map(|_| {
+                let b = selector.select_l4_backend(1, &backends, &health).unwrap();
+                backends.iter().position(|o| std::ptr::eq(o, b)).unwrap()
+            })
+            .collect();
+        let refused = picks.iter().filter(|&&p| p == 0).count();
+        assert_eq!(refused, 1287 * 5);
+        assert!(
+            picks.windows(2).all(|w| w[0] != w[1]),
+            "all down: {all_down}"
+        );
+        let sent: Vec<usize> = picks.iter().copied().filter(|&p| p != 0).collect();
+        assert!(
+            sent.windows(2).all(|w| w[0] != w[1]),
+            "all down: {all_down}"
+        );
+        for (i, b) in backends.iter().enumerate().skip(1) {
+            let got = sent.iter().filter(|&&p| p == i).count() as f64;
+            let share = if !all_down && i == 1 {
+                0.0
+            } else {
+                f64::from(b.weight) / f64::from(up)
+            };
+            let want = share * sent.len() as f64;
+            assert!((got - want).abs() <= want * 0.01, "{i}: {got} for {want}");
+        }
+    }
+}
+
 #[test]
 fn a_slot_stride_visits_every_slot() {
     for total in 2..500 {
