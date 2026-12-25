@@ -15,9 +15,13 @@ use kube::runtime::{reflector, WatchStreamExt};
 use kube::Client;
 
 use gateway_api::gateways::Gateway;
+use gateway_api::listenersets::ListenerSet;
 
 use crate::kubernetes::crds::RateLimitPolicy;
+use crate::kubernetes::listener_sets::gateway_of;
 use crate::kubernetes::parent_ref::ParentRefAccess;
+use crate::kubernetes::status::is_our_status;
+use crate::kubernetes::status_list::{Parent, StatusList};
 use crate::logging::{info, warn};
 
 /// Every watched kind's initial list: done, or what holds it. Nothing is
@@ -416,71 +420,6 @@ impl PendingWatches {
 // Mapper functions: map secondary resource events to Gateway ObjectRef(s)
 // ---------------------------------------------------------------------------
 
-/// The Gateways an object's status says `controller` reported on: route
-/// `status.parents` and policy `status.ancestors` entries carrying its
-/// controllerName.
-pub(super) trait StatusReports {
-    /// (namespace, name) of each such Gateway.
-    fn reported_gateways<'a>(
-        &'a self,
-        controller: &'a str,
-    ) -> impl Iterator<Item = (&'a str, &'a str)> + 'a;
-
-    fn reports(&self, controller: &str, gw_ns: &str, gw_name: &str) -> bool {
-        self.reported_gateways(controller)
-            .any(|gw| gw == (gw_ns, gw_name))
-    }
-}
-
-macro_rules! impl_route_status_reports {
-    ($($ty:ty),*) => {$(
-        impl StatusReports for $ty {
-            fn reported_gateways<'a>(
-                &'a self,
-                controller: &'a str,
-            ) -> impl Iterator<Item = (&'a str, &'a str)> + 'a {
-                let own_ns = self.metadata.namespace.as_deref().unwrap_or("default");
-                self.status
-                    .iter()
-                    .flat_map(|s| &s.parents)
-                    .filter(move |p| p.controller_name == controller)
-                    .map(move |p| {
-                        (
-                            p.parent_ref.namespace.as_deref().unwrap_or(own_ns),
-                            p.parent_ref.name.as_str(),
-                        )
-                    })
-            }
-        }
-    )*};
-}
-
-impl_route_status_reports!(
-    gateway_api::experimental::httproutes::v1::HttpRoute,
-    gateway_api::experimental::grpcroutes::v1::GrpcRoute,
-    gateway_api::experimental::tcproutes::v1::TcpRoute,
-    gateway_api::experimental::tlsroutes::v1::TlsRoute,
-    gateway_api::experimental::udproutes::v1::UdpRoute
-);
-
-impl StatusReports for RateLimitPolicy {
-    fn reported_gateways<'a>(
-        &'a self,
-        controller: &'a str,
-    ) -> impl Iterator<Item = (&'a str, &'a str)> + 'a {
-        self.status
-            .iter()
-            .flat_map(|s| &s.ancestors)
-            .filter(move |a| a.controller_name == controller)
-            .map(|a| {
-                (
-                    a.ancestor_ref.namespace.as_str(),
-                    a.ancestor_ref.name.as_str(),
-                )
-            })
-    }
-}
-
 /// The Gateways among `candidates` that are in the store.
 fn served<'a>(
     candidates: impl Iterator<Item = (&'a str, &'a str)>,
@@ -504,11 +443,11 @@ pub(super) fn map_route_to_gateways<R>(
     route: &R,
     parent_refs: &Option<Vec<impl ParentRefAccess>>,
     store: &Store<Gateway>,
-    sets: &Store<gateway_api::listenersets::ListenerSet>,
+    sets: &Store<ListenerSet>,
     controller: &str,
 ) -> Vec<ObjectRef<Gateway>>
 where
-    R: kube::Resource<Scope = k8s_openapi::NamespaceResourceScope> + StatusReports,
+    R: StatusList,
 {
     let route_ns = route.meta().namespace.as_deref().unwrap_or_default();
     let ours = |pr: &&dyn ParentRefAccess| {
@@ -532,24 +471,19 @@ where
     }
     // A ref to a ListenerSet, in the spec or in our status, is its
     // Gateway's: the set says which.
-    let reported: Vec<(&str, &str)> = route.reported_gateways(controller).collect();
-    let set_parents: Vec<(String, String)> = named(&refs, route_ns, "ListenerSet")
-        .chain(reported.iter().copied())
+    let reported: Vec<Parent> = route.reported(controller).collect();
+    let reported = |kind: &'static str| {
+        let of_kind = reported.iter().filter(move |p| p.kind == kind);
+        of_kind.map(|p| (p.namespace, p.name))
+    };
+    let named_sets: Vec<Arc<ListenerSet>> = named(&refs, route_ns, "ListenerSet")
+        .chain(reported("ListenerSet"))
         .filter_map(|(ns, name)| sets.get(&ObjectRef::new(name).within(ns)))
-        .map(|set| {
-            let ns = set.metadata.namespace.clone().unwrap_or_default();
-            let parent = &set.spec.parent_ref;
-            (parent.namespace.clone().unwrap_or(ns), parent.name.clone())
-        })
         .collect();
     served(
         named(&refs, route_ns, "Gateway")
-            .chain(reported.iter().copied())
-            .chain(
-                set_parents
-                    .iter()
-                    .map(|(ns, name)| (ns.as_str(), name.as_str())),
-            ),
+            .chain(reported("Gateway"))
+            .chain(named_sets.iter().filter_map(|set| gateway_of(set))),
         store,
     )
 }
@@ -571,36 +505,62 @@ pub(super) fn map_policy_to_gateways(
     served(
         targeted
             .into_iter()
-            .chain(policy.reported_gateways(controller)),
+            .chain(policy.reported(controller).map(|p| (p.namespace, p.name))),
         store,
     )
 }
 
-/// Map a Secret to the Gateway(s) whose TLS certificateRefs name it.
+/// Map a Secret to the Gateways whose certificateRefs name it, their own or
+/// those of a ListenerSet naming them.
 pub(super) fn map_secret_to_gateways(
     secret: &Secret,
     store: &Store<Gateway>,
+    sets: &Store<ListenerSet>,
 ) -> Vec<ObjectRef<Gateway>> {
-    let secret_name = secret.metadata.name.as_deref().unwrap_or("");
-    let secret_ns = secret.metadata.namespace.as_deref().unwrap_or("default");
-    store
-        .state()
-        .into_iter()
-        .filter(|g| {
-            let gw_ns = g.metadata.namespace.as_deref().unwrap_or("default");
-            g.spec.listeners.iter().any(|l| {
-                l.tls.as_ref().is_some_and(|tls| {
-                    tls.certificate_refs.as_ref().is_some_and(|refs| {
-                        refs.iter().any(|cr| {
-                            cr.name == secret_name
-                                && cr.namespace.as_deref().unwrap_or(gw_ns) == secret_ns
-                        })
-                    })
-                })
-            })
-        })
-        .map(|g| ObjectRef::from_obj(&*g))
-        .collect()
+    let name = secret.metadata.name.as_deref().unwrap_or_default();
+    let ns = secret.metadata.namespace.as_deref().unwrap_or("default");
+    let gateways = store.state();
+    let sets = sets.state();
+    // The two generated types are one shape.
+    macro_rules! names_secret {
+        ($obj:expr) => {{
+            let own_ns = $obj.metadata.namespace.as_deref().unwrap_or("default");
+            let tls = $obj.spec.listeners.iter().filter_map(|l| l.tls.as_ref());
+            tls.filter_map(|tls| tls.certificate_refs.as_ref())
+                .flatten()
+                .any(|r| r.name == name && r.namespace.as_deref().unwrap_or(own_ns) == ns)
+        }};
+    }
+    let own = gateways.iter().filter(|g| names_secret!(g)).map(|g| {
+        let ns = g.metadata.namespace.as_deref().unwrap_or("default");
+        (ns, g.metadata.name.as_deref().unwrap_or_default())
+    });
+    let of_sets = sets
+        .iter()
+        .filter(|s| names_secret!(s))
+        .filter_map(|s| gateway_of(s));
+    served(own.chain(of_sets), store)
+}
+
+/// Map a ListenerSet to the Gateway it names and to `readers`, the one that
+/// served it last included; and whether what we wrote for it may be left
+/// behind, for the class pass to remove: it is gone, or left a Gateway, or
+/// names none.
+pub(super) fn map_set_to_gateways(
+    set: &ListenerSet,
+    exists: bool,
+    readers: Vec<ObjectRef<Gateway>>,
+    store: &Store<Gateway>,
+) -> (Vec<ObjectRef<Gateway>>, bool) {
+    let mut woken = served(gateway_of(set).into_iter(), store);
+    let mut left = !exists || woken.is_empty();
+    for gateway in readers {
+        if !woken.contains(&gateway) {
+            woken.push(gateway);
+            left = true;
+        }
+    }
+    (woken, left)
 }
 
 /// Map any resource to ALL managed gateways (used for infrequently-changing
@@ -676,10 +636,17 @@ const LAST_APPLIED_ANNOTATION: &str = "kubectl.kubernetes.io/last-applied-config
 /// Drop metadata no reconcile reads before the reflector caches the object.
 /// The controller caches every Service and TLS Secret in the cluster, and
 /// managedFields often outweighs the spec. On a Secret, the last-applied
-/// annotation repeats the certificate and key.
+/// annotation repeats the certificate and key. That we wrote its status is
+/// kept, without the fields: a ListenerSet's status names no controller.
 pub(super) fn drop_unread_metadata<K: kube::Resource>(obj: &mut K) {
     let meta = obj.meta_mut();
-    meta.managed_fields = None;
+    if let Some(mut entries) = meta.managed_fields.take() {
+        entries.retain_mut(|entry| {
+            entry.fields_v1 = None;
+            is_our_status(entry)
+        });
+        meta.managed_fields = (!entries.is_empty()).then_some(entries);
+    }
     if let Some(annotations) = meta.annotations.as_mut() {
         annotations.remove(LAST_APPLIED_ANNOTATION);
     }
@@ -722,6 +689,67 @@ mod tests {
         let refs =
             map_route_to_gateways(&route, &route.spec.parent_refs, &store, &sets, CONTROLLER);
         assert_eq!(names(&refs), vec!["b", "a"]);
+    }
+
+    fn listener_set(name: &str, gateway: &str, secret: &str) -> ListenerSet {
+        serde_json::from_value(serde_json::json!({
+            "metadata": {"name": name, "namespace": "default"},
+            "spec": {
+                "parentRef": {"name": gateway},
+                "listeners": [{
+                    "name": "https", "port": 443, "protocol": "HTTPS",
+                    "tls": {"certificateRefs": [{"name": secret}]},
+                }],
+            },
+        }))
+        .unwrap()
+    }
+
+    /// A Secret only a ListenerSet names wakes the set's Gateway. It woke
+    /// none: a renewed certificate waited for the resync.
+    #[test]
+    fn a_secret_maps_to_the_gateways_of_the_sets_naming_it() {
+        let store = served_gateways(&["a", "b"]);
+        let mut sets = reflector::store::Writer::default();
+        apply(&mut sets, listener_set("web", "b", "cert"));
+        apply(&mut sets, listener_set("lost", "gone", "cert"));
+        let secret = |name: &str| {
+            let mut secret = Secret::default();
+            secret.metadata.name = Some(name.into());
+            secret.metadata.namespace = Some("default".into());
+            secret
+        };
+        let sets = sets.as_reader();
+        let woken = map_secret_to_gateways(&secret("cert"), &store, &sets);
+        assert_eq!(names(&woken), ["b"]);
+        assert!(map_secret_to_gateways(&secret("other"), &store, &sets).is_empty());
+    }
+
+    /// A set wakes the Gateway it names and the one that read it, and says
+    /// when our writes for it may be left behind.
+    #[test]
+    fn a_set_maps_to_the_gateways_it_names_and_named() {
+        let store = served_gateways(&["a", "b", "c"]);
+        let read_by = |name: &str| vec![ObjectRef::<Gateway>::new(name).within("default")];
+        let map = |gateway: &str, exists: bool, readers| {
+            let set = listener_set("web", gateway, "cert");
+            let (woken, left) = map_set_to_gateways(&set, exists, readers, &store);
+            let woken: Vec<String> = woken.into_iter().map(|r| r.name).collect();
+            (woken, left)
+        };
+        assert_eq!(map("a", true, vec![]), (vec!["a".into()], false), "new");
+        assert_eq!(map("a", true, read_by("a")), (vec!["a".into()], false));
+        assert_eq!(
+            map("b", true, read_by("a")),
+            (vec!["b".into(), "a".into()], true),
+            "moved"
+        );
+        assert_eq!(
+            map("a", false, read_by("a")),
+            (vec!["a".into()], true),
+            "deleted"
+        );
+        assert_eq!(map("none", true, vec![]), (vec![], true), "an orphan");
     }
 
     #[test]
@@ -1070,6 +1098,21 @@ mod tests {
         );
         drop_unread_metadata(&mut secret);
         assert!(secret.metadata.managed_fields.is_none());
+
+        // The mark of a status we wrote stays, for a ListenerSet's release.
+        let ours = |subresource: Option<&str>| ManagedFieldsEntry {
+            manager: Some(crate::kubernetes::naming::FIELD_MANAGER.into()),
+            subresource: subresource.map(Into::into),
+            fields_v1: Some(Default::default()),
+            ..Default::default()
+        };
+        let mut set = listener_set("web", "gw", "cert");
+        set.metadata.managed_fields = Some(vec![ours(None), ours(Some("status"))]);
+        drop_unread_metadata(&mut set);
+        assert!(crate::kubernetes::status::holds_our_status(&set));
+        let kept = set.metadata.managed_fields.unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].fields_v1, None);
         let annotations = secret.metadata.annotations.unwrap();
         assert!(!annotations.contains_key(LAST_APPLIED_ANNOTATION));
         assert_eq!(annotations["keep"], "me");

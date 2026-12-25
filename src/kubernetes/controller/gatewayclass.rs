@@ -1,7 +1,7 @@
 //! What follows from which Gateways are ours: GatewayClass status
 //! (Accepted, observedGeneration, supportedFeatures) on every class naming
-//! this controller, and the removal of our route and policy entries for
-//! Gateways that are no longer ours. The leader writes, and only what
+//! this controller, and the removal of the status we wrote on routes,
+//! policies and ListenerSets for Gateways no longer ours. The leader writes, and only what
 //! differs from the store. No finalizer: `gateway-exists-finalizer` is
 //! optional in the spec.
 
@@ -9,28 +9,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::{FutureExt, Stream, StreamExt};
-use kube::runtime::reflector::{ObjectRef, Store};
-use kube::Client;
-use serde_json::Value;
+use kube::runtime::reflector::ObjectRef;
 use tokio_util::sync::CancellationToken;
 
-use gateway_api::experimental::httproutes::v1::HttpRoute;
-use gateway_api::experimental::tcproutes::v1::TcpRoute;
-use gateway_api::experimental::tlsroutes::v1::TlsRoute;
-use gateway_api::experimental::udproutes::v1::UdpRoute;
 use gateway_api::gatewayclasses::GatewayClass;
 
 use super::params;
 use super::reconcile::{class_owner, ClassOwner};
-use super::translate::{observed_policy, observed_route, Observed};
-use super::watch::StatusReports;
 use super::{ControllerCtx, ERROR_REQUEUE_SECS, RESYNC_SECS};
-use crate::kubernetes::crds::RateLimitPolicy;
-use crate::kubernetes::naming::FIELD_MANAGER;
-use crate::kubernetes::reconciler::GatewayRoute;
+use crate::kubernetes::listener_sets::gateway_of;
 use crate::kubernetes::status::{self, GatewayCondition, Write};
+use crate::kubernetes::status_list::{Observed, Parent, StatusList};
 use crate::logging::info;
-use crate::sync::GatewayKey;
 
 /// Feeds the class pass: each item of a stream passed through [`Self::on`]
 /// wakes it.
@@ -152,7 +142,7 @@ async fn pass(ctx: &ControllerCtx) -> bool {
     }
     // A route event maps to served Gateways only: no other pass retries a
     // removal refused on a stale read.
-    ok &= remove_departed(&ctx.client, &ctx.controller_name, departed(ctx)).await;
+    ok &= remove_departed(ctx).await;
     ok
 }
 
@@ -169,140 +159,95 @@ fn accepted(ctx: &ControllerCtx, class: &GatewayClass) -> GatewayCondition {
     }
 }
 
-/// An object whose status holds our entries for departed Gateways.
-struct Departed {
-    observed: Observed,
-    gateways: Vec<GatewayKey>,
-}
-
-/// Every route parent and policy ancestor of ours naming a Gateway that is
-/// gone from the store or whose class names another controller. No pass of
-/// such a Gateway removes them: deletion runs none, and a pass of another
-/// controller's Gateway writes nothing. A missing class keeps them, as it
-/// keeps the Gateway served.
-fn departed(ctx: &ControllerCtx) -> Vec<Departed> {
-    let classes = ctx.cache.gateway_classes.state();
-    let gone = |ns: &str, name: &str| match ctx.cache.gateways.get(&ObjectRef::new(name).within(ns))
-    {
-        None => true,
-        Some(gw) => {
-            class_owner(&classes, &gw.spec.gateway_class_name, &ctx.controller_name)
+/// Whether what `parent` names is served by no Gateway of ours any more: a
+/// Gateway gone from the store or whose class names another controller, a
+/// ListenerSet gone or naming such a one. No pass of such a Gateway removes
+/// our entries: deletion runs none, and a pass of another controller's
+/// Gateway writes nothing. A missing class keeps them, as it keeps the
+/// Gateway served.
+fn is_gone(ctx: &ControllerCtx, classes: &[Arc<GatewayClass>], parent: Parent<'_>) -> bool {
+    let gateway_gone = |(ns, name): (&str, &str)| {
+        let gateway = ctx.cache.gateways.get(&ObjectRef::new(name).within(ns));
+        gateway.is_none_or(|gw| {
+            class_owner(classes, &gw.spec.gateway_class_name, &ctx.controller_name)
                 == ClassOwner::Other
-        }
+        })
     };
-    let controller = ctx.controller_name.as_str();
-    let mut out = Vec::new();
-    routes(&ctx.cache.http_routes, controller, &gone, &mut out);
-    routes(&ctx.cache.grpc_routes, controller, &gone, &mut out);
-    routes(&ctx.cache.tcp_routes, controller, &gone, &mut out);
-    routes(&ctx.cache.tls_routes, controller, &gone, &mut out);
-    routes(&ctx.cache.udp_routes, controller, &gone, &mut out);
-    for policy in ctx.cache.rate_limit_policies.state() {
-        if let Some(gateways) = departed_of(&*policy, controller, &gone) {
-            out.push(Departed {
-                observed: observed_policy(&policy),
-                gateways,
-            });
+    match parent.kind {
+        "Gateway" => gateway_gone((parent.namespace, parent.name)),
+        "ListenerSet" => {
+            let set = ctx.cache.listener_sets.get(parent.namespace, parent.name);
+            set.is_none_or(|set| gateway_of(&set).is_none_or(gateway_gone))
         }
-    }
-    out
-}
-
-fn routes<R>(
-    store: &Store<R>,
-    controller: &str,
-    gone: &impl Fn(&str, &str) -> bool,
-    out: &mut Vec<Departed>,
-) where
-    R: GatewayRoute + StatusReports + kube::Resource + Clone,
-    R::DynamicType: Default + Eq + std::hash::Hash + Clone,
-{
-    for route in store.state() {
-        if let Some(gateways) = departed_of(&*route, controller, gone) {
-            out.push(Departed {
-                observed: observed_route(&*route),
-                gateways,
-            });
-        }
+        _ => false,
     }
 }
 
-/// The departed Gateways `obj` holds our entries for, if any.
-fn departed_of(
-    obj: &impl StatusReports,
-    controller: &str,
-    gone: &impl Fn(&str, &str) -> bool,
-) -> Option<Vec<GatewayKey>> {
-    let mut gateways: Vec<GatewayKey> = obj
-        .reported_gateways(controller)
-        .filter(|(ns, name)| gone(ns, name))
-        .map(|(ns, name)| GatewayKey::new(ns, name))
-        .collect();
-    gateways.sort();
-    gateways.dedup();
-    (!gateways.is_empty()).then_some(gateways)
-}
+/// Remove what this controller wrote for departed Gateways and ListenerSets:
+/// its route parents and policy ancestors, and the status of sets left
+/// without a Gateway of ours. Returns false when a write failed.
+async fn remove_departed(ctx: &ControllerCtx) -> bool {
+    let classes = ctx.cache.gateway_classes.state();
+    let gone = |parent: Parent<'_>| is_gone(ctx, &classes, parent);
+    let cache = &ctx.cache;
+    let mut departed = Vec::new();
+    collect(ctx, cache.http_routes.state(), gone, &mut departed);
+    collect(ctx, cache.grpc_routes.state(), gone, &mut departed);
+    collect(ctx, cache.tcp_routes.state(), gone, &mut departed);
+    collect(ctx, cache.tls_routes.state(), gone, &mut departed);
+    collect(ctx, cache.udp_routes.state(), gone, &mut departed);
+    collect(ctx, cache.rate_limit_policies.state(), gone, &mut departed);
+    let backend_tls = cache.backend_tls_policies.all_unrecorded();
+    collect(ctx, backend_tls, gone, &mut departed);
 
-/// Remove `departed`'s entries. Returns false when a write failed.
-async fn remove_departed(client: &Client, controller: &str, departed: Vec<Departed>) -> bool {
     let mut ok = true;
-    for d in departed {
-        let o = &d.observed;
-        let ref_field = if o.kind == "RateLimitPolicy" {
-            "ancestorRef"
-        } else {
-            "parentRef"
-        };
-        let names_departed = |e: &Value| {
-            e["controllerName"].as_str() == Some(controller)
-                && d.gateways.iter().any(|k| {
-                    let gateway = &e[ref_field];
-                    gateway["name"].as_str() == Some(k.name.as_str())
-                        && gateway["namespace"].as_str().unwrap_or(&o.namespace) == k.namespace
-                })
-        };
-        macro_rules! remove {
-            ($ty:ty, $list:literal) => {
-                status::remove_entries::<$ty>(
-                    client,
-                    &o.namespace,
-                    &o.name,
-                    $list,
-                    &o.entries,
-                    names_departed,
-                    FIELD_MANAGER,
-                )
-                .await
-            };
-        }
-        let write = match o.kind {
-            "HTTPRoute" => remove!(HttpRoute, "parents"),
-            "GRPCRoute" => remove!(
-                gateway_api::experimental::grpcroutes::v1::GrpcRoute,
-                "parents"
-            ),
-            "TCPRoute" => remove!(TcpRoute, "parents"),
-            "TLSRoute" => remove!(TlsRoute, "parents"),
-            "UDPRoute" => remove!(UdpRoute, "parents"),
-            "RateLimitPolicy" => remove!(RateLimitPolicy, "ancestors"),
-            _ => continue,
-        };
+    for (observed, parents) in departed {
+        let write = observed
+            .remove(&ctx.client, &ctx.controller_name, gone)
+            .await;
         if write == Write::Patched {
+            let (kind, ns, name) = observed.identity();
             info!(
-                "{} {}/{}: removed our status for departed Gateway(s) {}",
-                o.kind,
-                o.namespace,
-                o.name,
-                d.gateways
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                "{} {}/{}: removed our status for departed {}",
+                kind, ns, name, parents
             );
         }
         ok &= write != Write::Failed;
     }
+    for set in cache.listener_sets.all_unrecorded() {
+        let orphan = gateway_of(&set).is_none_or(|(namespace, name)| {
+            gone(Parent {
+                kind: "Gateway",
+                namespace,
+                name,
+            })
+        });
+        if orphan && status::holds_our_status(&set) {
+            let write = status::release_listener_set_status(&ctx.client, &set).await;
+            ok &= write != Write::Failed;
+        }
+    }
     ok
+}
+
+/// The objects holding our entries for what is `gone`, each with its names.
+fn collect<K: StatusList>(
+    ctx: &ControllerCtx,
+    objects: Vec<Arc<K>>,
+    gone: impl Fn(Parent<'_>) -> bool,
+    out: &mut Vec<(Observed, String)>,
+) {
+    for object in objects {
+        let mut parents: Vec<String> = object
+            .reported(&ctx.controller_name)
+            .filter(|parent| gone(*parent))
+            .map(|parent| parent.to_string())
+            .collect();
+        parents.dedup();
+        if !parents.is_empty() {
+            out.push((object.observed(), parents.join(", ")));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -310,8 +255,10 @@ mod tests {
     use super::super::testkit::{self, apply, Pipeline, Recorded, CONTROLLER};
     use super::*;
     use crate::kubernetes::crds::GatewayParameters;
+    use crate::kubernetes::naming::FIELD_MANAGER;
+    use gateway_api::experimental::httproutes::v1::HttpRoute;
     use kube::runtime::watcher;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     const CLASSES: &str = "/apis/gateway.networking.k8s.io/v1/gatewayclasses";
     const ROUTE_R: &str = "/apis/gateway.networking.k8s.io/v1/namespaces/default/httproutes/r";
@@ -725,6 +672,124 @@ mod tests {
         assert_eq!(policy["status"]["ancestors"], json!([]));
         shutdown.cancel();
         task.await.unwrap();
+    }
+
+    /// ListenerSet `name` of `gateway`, its status written by `manager`.
+    fn listener_set(
+        name: &str,
+        gateway: &str,
+        manager: &str,
+    ) -> gateway_api::listenersets::ListenerSet {
+        serde_json::from_value(json!({
+            "metadata": {
+                "name": name, "namespace": "default", "uid": format!("{name}-uid"),
+                "resourceVersion": "4",
+                "managedFields": [
+                    {"manager": "kubectl", "operation": "Apply"},
+                    {"manager": manager, "operation": "Apply", "subresource": "status"},
+                ],
+            },
+            "spec": {
+                "parentRef": {"name": gateway},
+                "listeners": [{"name": "extra", "port": 8081, "protocol": "HTTP"}],
+            },
+        }))
+        .unwrap()
+    }
+
+    /// A route named `name` with our entry for ListenerSet `set`.
+    fn route_on_set(name: &str, set: &str) -> HttpRoute {
+        let mut entry = testkit::status_entry(CONTROLLER, set, "parentRef");
+        entry["parentRef"]["kind"] = json!("ListenerSet");
+        let mut route = testkit::http_route(name, &[], 1);
+        route.status = Some(serde_json::from_value(json!({ "parents": [entry] })).unwrap());
+        route
+    }
+
+    /// A route's entry for a ListenerSet lives as long as the set has a
+    /// Gateway of ours. The set's name was read as a Gateway's: every class
+    /// pass removed the entry of a live one.
+    #[tokio::test]
+    async fn a_route_keeps_its_entry_for_a_live_listener_set_only() {
+        let mut p = pipeline();
+        apply(&mut p.cluster.gateways, testkit::gateway("gw", 1));
+        let sets = &mut p.cluster.listener_sets;
+        apply(sets, listener_set("live", "gw", FIELD_MANAGER));
+        apply(
+            sets,
+            listener_set("orphan", "deleted-gw", "example.com/other"),
+        );
+        for set in ["live", "orphan", "deleted"] {
+            apply(&mut p.cluster.http_routes, route_on_set(set, set));
+        }
+
+        assert!(pass(&p.ctx).await);
+        assert_eq!(p.api.status_patch("httproutes", "live"), None);
+        for set in ["orphan", "deleted"] {
+            let patch = p.api.status_patch("httproutes", set).expect(set);
+            assert_eq!(patch["status"]["parents"], json!([]));
+        }
+    }
+
+    /// A set left without a Gateway of ours loses the status we wrote, and
+    /// only that: it said Programmed for good. Another controller's set is
+    /// not ours to write.
+    #[tokio::test]
+    async fn an_orphaned_listener_set_loses_our_status() {
+        let mut p = pipeline();
+        let gw = testkit::gateway("gw", 1);
+        apply(&mut p.cluster.gateways, gw.clone());
+        let mut foreign = testkit::gateway("foreign", 1);
+        foreign.spec.gateway_class_name = "other".into();
+        apply(&mut p.cluster.gateways, foreign);
+        apply(
+            &mut p.cluster.gateway_classes,
+            class("other", "example.com/other"),
+        );
+        let sets = &mut p.cluster.listener_sets;
+        apply(sets, listener_set("web", "gw", FIELD_MANAGER));
+        apply(sets, listener_set("moved", "foreign", FIELD_MANAGER));
+        apply(sets, listener_set("theirs", "foreign", "example.com/other"));
+        let writes = |p: &Pipeline, set: &str| p.api.status_patches("listenersets", set);
+
+        assert!(pass(&p.ctx).await);
+        assert!(writes(&p, "web").is_empty());
+        assert_eq!(writes(&p, "moved").len(), 1);
+
+        p.cluster
+            .gateways
+            .apply_watcher_event(&watcher::Event::Delete(gw));
+        p.api.clear();
+        assert!(pass(&p.ctx).await);
+        let released = writes(&p, "web");
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].get("status"), None, "{}", released[0]);
+        assert_eq!(released[0]["metadata"]["uid"], "web-uid");
+        assert_eq!(released[0]["metadata"]["resourceVersion"], "4");
+        assert!(writes(&p, "theirs").is_empty());
+    }
+
+    /// A BackendTLSPolicy's entry for a deleted Gateway goes as a route's
+    /// does: no pass removed it.
+    #[tokio::test]
+    async fn a_deleted_gateway_loses_our_backend_tls_entries() {
+        let mut p = pipeline();
+        let policy = json!({
+            "metadata": {"name": "p", "namespace": "default", "resourceVersion": "1"},
+            "spec": {"targetRefs": [], "validation": {"hostname": "x.test"}},
+            "status": {"ancestors": [
+                testkit::status_entry(CONTROLLER, "gw", "ancestorRef"),
+                testkit::status_entry("example.com/other", "gw", "ancestorRef"),
+            ]},
+        });
+        let policy = serde_json::from_value(policy).unwrap();
+        apply(&mut p.cluster.backend_tls_policies, policy);
+
+        assert!(pass(&p.ctx).await);
+        let patch = p.api.status_patch("backendtlspolicies", "p").unwrap();
+        let left = patch["status"]["ancestors"].as_array().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0]["controllerName"], "example.com/other");
     }
 
     /// A removal refused on a stale read (409) is retried within the

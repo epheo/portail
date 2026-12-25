@@ -4,6 +4,7 @@
 
 use std::fmt::Debug;
 
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ManagedFieldsEntry;
 use k8s_openapi::jiff::Timestamp;
 use kube::api::{Api, Patch, PatchParams};
 use kube::Client;
@@ -13,6 +14,7 @@ use serde_json::{json, Value};
 
 use gateway_api::gatewayclasses::GatewayClass;
 use gateway_api::gateways::{Gateway, GatewayListeners};
+use gateway_api::listenersets::ListenerSet;
 
 use crate::kubernetes::features::SUPPORTED_FEATURES;
 use crate::kubernetes::naming::FIELD_MANAGER;
@@ -115,13 +117,13 @@ fn str_at<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
-fn now() -> String {
+pub(super) fn now() -> String {
     Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
 /// Give each condition in `entry["conditions"]` its lastTransitionTime: the
 /// observed one while type, status and reason are unchanged, else `now`.
-fn stamp_conditions(entry: &mut Value, observed: &[Value], now: &str) {
+pub(super) fn stamp_conditions(entry: &mut Value, observed: &[Value], now: &str) {
     let Some(conditions) = entry.get_mut("conditions").and_then(Value::as_array_mut) else {
         return;
     };
@@ -158,7 +160,7 @@ fn transition_time_json(
 }
 
 /// `value` without any lastTransitionTime.
-fn without_transition_times(value: &Value) -> Value {
+pub(super) fn without_transition_times(value: &Value) -> Value {
     fn strip(v: &mut Value) {
         match v {
             Value::Object(map) => {
@@ -340,7 +342,7 @@ fn conditions_current(observed: &Value, desired: &Value) -> bool {
 /// update strategy takes every field but status from the stored object, uid
 /// included, before validation compares uids.
 /// Returns the object written, `None` when the write failed.
-async fn apply_status<K>(api: Api<K>, obj: &K, status: Value) -> Option<K>
+async fn apply_status<K>(api: Api<K>, obj: &K, status: Option<Value>) -> Option<K>
 where
     K: kube::Resource + Clone + DeserializeOwned + Debug,
     <K as kube::Resource>::DynamicType: Default,
@@ -362,12 +364,14 @@ where
     if let Some(rv) = &meta.resource_version {
         metadata["resourceVersion"] = json!(rv);
     }
-    let body = json!({
+    let mut body = json!({
         "apiVersion": K::api_version(&dt),
         "kind": K::kind(&dt),
         "metadata": metadata,
-        "status": status,
     });
+    if let Some(status) = status {
+        body["status"] = status;
+    }
     match api
         .patch_status(
             &name,
@@ -413,53 +417,74 @@ fn stamp_status(desired: &mut Value, observed: &Value, now: &str) {
 }
 
 /// Bring the Gateway status to `desired`, which must come from
-/// [`desired_gateway_status`] for this Gateway. Server-side apply: the
-/// field manager owns exactly what `desired` lists.
+/// [`desired_gateway_status`] for this Gateway.
 pub(crate) async fn write_gateway_status(
     client: &Client,
     gateway: &Gateway,
-    mut desired: Value,
+    desired: Value,
 ) -> Write {
-    let observed = observed_gateway_status(gateway);
-    if gateway_status_current(&observed, &desired) {
-        return Write::Current;
-    }
-    stamp_status(&mut desired, &observed, &now());
-    let ns = gateway.namespace().unwrap_or_else(|| "default".to_string());
-    apply_status(
-        Api::<Gateway>::namespaced(client.clone(), &ns),
-        gateway,
-        desired,
-    )
-    .await
-    .map_or(Write::Failed, |_| Write::Patched)
+    write_listening_status(client, gateway, observed_gateway_status(gateway), desired).await
 }
 
 /// Bring a ListenerSet's status to `desired`, from the set's Gateway's
-/// pass: compared, stamped and applied as a Gateway's is, both having
-/// `conditions` and `listeners`.
+/// pass.
 pub(crate) async fn write_listener_set_status(
     client: &Client,
-    set: &gateway_api::listenersets::ListenerSet,
-    mut desired: Value,
+    set: &ListenerSet,
+    desired: Value,
 ) -> Write {
     let observed = set
         .status
         .as_ref()
         .and_then(|s| serde_json::to_value(s).ok())
         .unwrap_or_else(|| json!({}));
+    write_listening_status(client, set, observed, desired).await
+}
+
+/// Bring a status of `conditions` and `listeners` to `desired`.
+/// Server-side apply: the field manager owns exactly what `desired` lists.
+async fn write_listening_status<K>(
+    client: &Client,
+    obj: &K,
+    observed: Value,
+    mut desired: Value,
+) -> Write
+where
+    K: kube::Resource<DynamicType = (), Scope = k8s_openapi::NamespaceResourceScope>
+        + Clone
+        + DeserializeOwned
+        + Debug,
+{
     if gateway_status_current(&observed, &desired) {
         return Write::Current;
     }
     stamp_status(&mut desired, &observed, &now());
+    let ns = obj.namespace().unwrap_or_else(|| "default".to_string());
+    apply_status(Api::namespaced(client.clone(), &ns), obj, Some(desired))
+        .await
+        .map_or(Write::Failed, |_| Write::Patched)
+}
+
+/// Whether `set` holds a status this controller wrote. A ListenerSet's
+/// status names no controller: only its field manager tells.
+pub(crate) fn holds_our_status(set: &ListenerSet) -> bool {
+    set.managed_fields().iter().any(is_our_status)
+}
+
+/// Whether a managedFields entry is this controller's, on a status.
+pub(crate) fn is_our_status(entry: &ManagedFieldsEntry) -> bool {
+    entry.manager.as_deref() == Some(FIELD_MANAGER)
+        && entry.subresource.as_deref() == Some("status")
+}
+
+/// Take back what this controller wrote on `set`: an apply that lists no
+/// status drops every field it owned, and the CRD's defaults return,
+/// "Waiting for controller".
+pub(crate) async fn release_listener_set_status(client: &Client, set: &ListenerSet) -> Write {
     let ns = set.namespace().unwrap_or_else(|| "default".to_string());
-    apply_status(
-        Api::<gateway_api::listenersets::ListenerSet>::namespaced(client.clone(), &ns),
-        set,
-        desired,
-    )
-    .await
-    .map_or(Write::Failed, |_| Write::Patched)
+    apply_status(Api::namespaced(client.clone(), &ns), set, None)
+        .await
+        .map_or(Write::Failed, |_| Write::Patched)
 }
 
 /// The GatewayClass status this controller owns, without timestamps:
@@ -554,7 +579,7 @@ pub(crate) async fn write_class_status(
     if conditions_due {
         let mut conditions = json!({ "conditions": desired["conditions"].take() });
         stamp_status(&mut conditions, &observed, &now());
-        match apply_status(api.clone(), class, conditions).await {
+        match apply_status(api.clone(), class, Some(conditions)).await {
             Some(written) => resource_version = written.metadata.resource_version,
             None => return Write::Failed,
         }
@@ -692,228 +717,6 @@ pub(crate) fn backend_tls_ancestor_entry(
     })
 }
 
-/// The (controller, Gateway) pair whose entries a pass owns in an atomic
-/// status list. Gateway API keys route parents and policy ancestors by
-/// controllerName plus the Gateway ref.
-pub(crate) struct Owner<'a> {
-    pub controller: &'a str,
-    pub gw_name: &'a str,
-    pub gw_ns: &'a str,
-    /// The ListenerSets naming the Gateway, by (namespace, name): a route's
-    /// entry for one of them is this Gateway's pass's too.
-    pub sets: &'a [(String, String)],
-}
-
-impl Owner<'_> {
-    /// `ref_field` is "parentRef" on routes and "ancestorRef" on policies.
-    pub fn owns(&self, entry: &Value, ref_field: &str) -> bool {
-        let parent = &entry[ref_field];
-        let (name, ns) = (parent["name"].as_str(), parent["namespace"].as_str());
-        entry["controllerName"].as_str() == Some(self.controller)
-            && match parent["kind"].as_str().unwrap_or("Gateway") {
-                "Gateway" => name == Some(self.gw_name) && ns == Some(self.gw_ns),
-                "ListenerSet" => self
-                    .sets
-                    .iter()
-                    .any(|(set_ns, set)| ns == Some(set_ns) && name == Some(set)),
-                _ => false,
-            }
-    }
-}
-
-/// Foreign entries stay verbatim; ours are replaced by `new`.
-fn merge_owned(
-    existing: &[Value],
-    is_ours: impl Fn(&Value) -> bool,
-    new: Vec<Value>,
-) -> Vec<Value> {
-    existing
-        .iter()
-        .filter(|e| !is_ours(e))
-        .cloned()
-        .chain(new)
-        .collect()
-}
-
-/// Stamp each desired entry from our observed entry with the same ref.
-fn stamp_owned(
-    desired: Vec<Value>,
-    observed: &[Value],
-    is_ours: impl Fn(&Value) -> bool,
-    ref_field: &str,
-    now: &str,
-) -> Vec<Value> {
-    desired
-        .into_iter()
-        .map(|mut entry| {
-            let prior = observed
-                .iter()
-                .filter(|e| is_ours(e))
-                .find(|e| e[ref_field] == entry[ref_field])
-                .and_then(|e| e["conditions"].as_array())
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            stamp_conditions(&mut entry, prior, now);
-            entry
-        })
-        .collect()
-}
-
-/// An object's atomic status list as the reflector last saw it.
-pub(crate) struct ObservedEntries {
-    pub resource_version: Option<String>,
-    pub entries: Vec<Value>,
-}
-
-/// Whether our entries in `observed` equal `desired`, timestamps aside.
-fn owned_entries_current(
-    observed: &[Value],
-    is_ours: impl Fn(&Value) -> bool,
-    desired: &[Value],
-) -> bool {
-    let ours: Vec<Value> = observed
-        .iter()
-        .filter(|e| is_ours(e))
-        .map(without_transition_times)
-        .collect();
-    ours == desired
-}
-
-/// Bring our entries in an atomic status list (route `parents`, policy
-/// `ancestors`) to `desired`; an empty `desired` removes them.
-///
-/// The list is atomic, so a write carries every entry: read-modify-write
-/// over the reflector's copy, with its resourceVersion as precondition. A
-/// stale copy then fails with 409 instead of dropping a concurrent writer's
-/// entry, and that writer's update re-triggers the pass. Gateway API
-/// RouteStatus.parents: implementations "MUST perform a read-modify-write
-/// cycle on this field before modifying it".
-pub(crate) async fn write_owned_entries<K>(
-    client: &Client,
-    namespace: &str,
-    name: &str,
-    (list_field, ref_field): (&str, &str),
-    owner: &Owner<'_>,
-    observed: &ObservedEntries,
-    desired: Vec<Value>,
-    field_manager: &str,
-) -> Write
-where
-    K: kube::Resource<Scope = k8s_openapi::NamespaceResourceScope>
-        + Clone
-        + DeserializeOwned
-        + Debug,
-    <K as kube::Resource>::DynamicType: Default,
-{
-    let is_ours = |e: &Value| owner.owns(e, ref_field);
-    if owned_entries_current(&observed.entries, is_ours, &desired) {
-        return Write::Current;
-    }
-    let stamped = stamp_owned(desired, &observed.entries, is_ours, ref_field, &now());
-    let entries = merge_owned(&observed.entries, is_ours, stamped);
-    patch_entries::<K>(
-        client,
-        namespace,
-        name,
-        list_field,
-        observed,
-        entries,
-        field_manager,
-    )
-    .await
-}
-
-/// Remove the entries `departed` picks from an atomic status list, every
-/// other entry kept verbatim; the same read-modify-write as
-/// [`write_owned_entries`].
-pub(crate) async fn remove_entries<K>(
-    client: &Client,
-    namespace: &str,
-    name: &str,
-    list_field: &str,
-    observed: &ObservedEntries,
-    departed: impl Fn(&Value) -> bool,
-    field_manager: &str,
-) -> Write
-where
-    K: kube::Resource<Scope = k8s_openapi::NamespaceResourceScope>
-        + Clone
-        + DeserializeOwned
-        + Debug,
-    <K as kube::Resource>::DynamicType: Default,
-{
-    if !observed.entries.iter().any(&departed) {
-        return Write::Current;
-    }
-    let entries = merge_owned(&observed.entries, departed, vec![]);
-    patch_entries::<K>(
-        client,
-        namespace,
-        name,
-        list_field,
-        observed,
-        entries,
-        field_manager,
-    )
-    .await
-}
-
-/// Write `entries` as the whole `status.<list_field>`, on the condition
-/// that the object is still at the resourceVersion they were read from.
-async fn patch_entries<K>(
-    client: &Client,
-    namespace: &str,
-    name: &str,
-    list_field: &str,
-    observed: &ObservedEntries,
-    entries: Vec<Value>,
-    field_manager: &str,
-) -> Write
-where
-    K: kube::Resource<Scope = k8s_openapi::NamespaceResourceScope>
-        + Clone
-        + DeserializeOwned
-        + Debug,
-    <K as kube::Resource>::DynamicType: Default,
-{
-    let mut status = serde_json::Map::new();
-    status.insert(list_field.to_string(), Value::Array(entries));
-    let mut patch = json!({ "status": status });
-    if let Some(rv) = &observed.resource_version {
-        patch["metadata"] = json!({ "resourceVersion": rv });
-    }
-
-    let kind = K::kind(&Default::default()).to_string();
-    let api: Api<K> = Api::namespaced(client.clone(), namespace);
-    match api
-        .patch_status(
-            name,
-            &PatchParams::apply(field_manager),
-            &Patch::Merge(patch),
-        )
-        .await
-    {
-        Ok(_) => {
-            debug!("Updated {} {}/{} status", kind, namespace, name);
-            Write::Patched
-        }
-        Err(kube::Error::Api(e)) if e.code == 409 => {
-            debug!(
-                "{} {}/{} changed since read; its update re-runs this pass",
-                kind, namespace, name
-            );
-            Write::Failed
-        }
-        Err(e) => {
-            warn!(
-                "Failed to update {} {}/{} status: {}",
-                kind, namespace, name, e
-            );
-            Write::Failed
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -980,203 +783,6 @@ mod tests {
         assert!(condition("Accepted", true, "Accepted", "ok", None)
             .get("observedGeneration")
             .is_none());
-    }
-
-    fn parent_entry(
-        controller: &str,
-        gateway: &str,
-        section: Option<&str>,
-        port: Option<i32>,
-        cond_reason: &str,
-    ) -> serde_json::Value {
-        let mut pref = json!({
-            "group": "gateway.networking.k8s.io",
-            "kind": "Gateway",
-            "name": gateway,
-            "namespace": "default",
-        });
-        if let Some(s) = section {
-            pref["sectionName"] = json!(s);
-        }
-        if let Some(p) = port {
-            pref["port"] = json!(p);
-        }
-        json!({
-            "controllerName": controller,
-            "parentRef": pref,
-            "conditions": [{
-                "type": "Accepted",
-                "status": "True",
-                "reason": cond_reason,
-                "lastTransitionTime": format!("2020-01-01T00:00:00Z{}", cond_reason),
-            }],
-        })
-    }
-
-    fn owner() -> Owner<'static> {
-        Owner {
-            controller: "portail",
-            gw_name: "gw",
-            gw_ns: "default",
-            sets: &[],
-        }
-    }
-
-    /// Timestamps carry over only between entries for the same full ref:
-    /// two refs may differ only by port.
-    #[test]
-    fn stamping_matches_the_full_parent_ref() {
-        let observed = vec![
-            parent_entry("portail", "gw", Some("http"), None, "section-http"),
-            parent_entry("portail", "gw", None, Some(8080), "port-8080"),
-            parent_entry("portail", "gw", None, Some(9090), "port-9090"),
-            parent_entry("other", "gw", None, None, "foreign"),
-        ];
-        let own = owner();
-        let is_ours = |e: &Value| own.owns(e, "parentRef");
-        let time_of = |section: Option<&str>, port: Option<i32>, reason: &str| {
-            let mut desired = parent_entry("portail", "gw", section, port, reason);
-            desired["conditions"][0]
-                .as_object_mut()
-                .unwrap()
-                .remove("lastTransitionTime");
-            let stamped = stamp_owned(vec![desired], &observed, is_ours, "parentRef", "now");
-            stamped[0]["conditions"][0]["lastTransitionTime"].clone()
-        };
-        assert_eq!(
-            time_of(None, Some(9090), "port-9090"),
-            "2020-01-01T00:00:00Zport-9090"
-        );
-        assert_eq!(
-            time_of(Some("http"), None, "section-http"),
-            "2020-01-01T00:00:00Zsection-http"
-        );
-        // The bare ref only exists under another controller: not ours to reuse.
-        assert_eq!(time_of(None, None, "foreign"), "now");
-    }
-
-    #[test]
-    fn merge_keeps_foreign_entries_and_replaces_ours() {
-        let existing = vec![
-            parent_entry("other-controller", "gw", None, None, "foreign-controller"),
-            parent_entry("portail", "other-gw", None, None, "foreign-gateway"),
-            parent_entry("portail", "gw", Some("stale-section"), None, "stale"),
-        ];
-        let own = owner();
-        let new_entries = vec![parent_entry("portail", "gw", Some("http"), None, "fresh")];
-
-        let merged = merge_owned(&existing, |e| own.owns(e, "parentRef"), new_entries);
-
-        let reasons: Vec<&str> = merged
-            .iter()
-            .map(|e| e["conditions"][0]["reason"].as_str().unwrap())
-            .collect();
-        // Foreign controller and foreign Gateway survive; our stale
-        // sectionName entry is replaced wholesale by the fresh one.
-        assert_eq!(
-            reasons,
-            vec!["foreign-controller", "foreign-gateway", "fresh"]
-        );
-    }
-
-    #[test]
-    fn policy_ancestors_use_the_same_ownership() {
-        let ours = policy_ancestor_entry("portail", "gw", "default", true, "Accepted", "ok", None);
-        let other_gw =
-            policy_ancestor_entry("portail", "gw2", "default", true, "Accepted", "ok", None);
-        let own = owner();
-        assert!(own.owns(&ours, "ancestorRef"));
-        assert!(!own.owns(&other_gw, "ancestorRef"));
-        assert!(!own.owns(&ours, "parentRef"));
-    }
-
-    fn rps(generation: Option<i64>) -> RouteParentStatus {
-        RouteParentStatus {
-            controller_name: "portail".into(),
-            parent_kind: "Gateway",
-            gateway_name: "gw".into(),
-            gateway_namespace: "default".into(),
-            section_name: Some("http".into()),
-            port: None,
-            accepted: true,
-            accepted_reason: "Accepted",
-            message: "Accepted".into(),
-            refs_resolved: true,
-            refs_reason: "ResolvedRefs",
-            refs_message: "All references resolved".into(),
-            programmed: true,
-            generation,
-        }
-    }
-
-    /// What the apiserver hands back after we wrote `entries`, through the
-    /// typed route status the reflector stores.
-    fn stored_route_parents(entries: Vec<Value>) -> Vec<Value> {
-        let typed: gateway_api::experimental::httproutes::v1::HttpRouteStatus =
-            serde_json::from_value(json!({ "parents": entries })).unwrap();
-        typed
-            .parents
-            .iter()
-            .map(|p| serde_json::to_value(p).unwrap())
-            .collect()
-    }
-
-    /// Written entries read back as current: no PATCH on the echo of our
-    /// own write, and none on any later pass while nothing changes.
-    #[test]
-    fn written_route_parents_read_back_current() {
-        let own = owner();
-        let is_ours = |e: &Value| own.owns(e, "parentRef");
-        let desired = vec![route_parent_entry(&rps(Some(3)))];
-        let mut theirs = rps(Some(1));
-        theirs.controller_name = "other".into();
-        let observed = stamp_owned(
-            vec![route_parent_entry(&theirs)],
-            &[],
-            |_| false,
-            "parentRef",
-            "2020-01-01T00:00:00Z",
-        );
-
-        assert!(!owned_entries_current(&observed, is_ours, &desired));
-        let stamped = stamp_owned(desired.clone(), &observed, is_ours, "parentRef", &now());
-        let written = merge_owned(&observed, is_ours, stamped);
-        let stored = stored_route_parents(written);
-        assert!(owned_entries_current(&stored, is_ours, &desired));
-
-        // A spec bump moves observedGeneration: the entry is due again.
-        let bumped = vec![route_parent_entry(&rps(Some(4)))];
-        assert!(!owned_entries_current(&stored, is_ours, &bumped));
-        // Nothing to say any more: our entry must go, the foreign one stays.
-        assert!(!owned_entries_current(&stored, is_ours, &[]));
-        let stripped = merge_owned(&stored, is_ours, vec![]);
-        assert_eq!(stripped.len(), 1);
-        assert_eq!(stripped[0]["controllerName"], "other");
-    }
-
-    #[test]
-    fn written_policy_ancestors_read_back_current() {
-        use crate::kubernetes::crds::RateLimitPolicyStatus;
-        let own = owner();
-        let is_ours = |e: &Value| own.owns(e, "ancestorRef");
-        let desired = vec![policy_ancestor_entry(
-            "portail",
-            "gw",
-            "default",
-            false,
-            "Conflicted",
-            "older policy wins",
-            Some(2),
-        )];
-        let stamped = stamp_owned(desired.clone(), &[], is_ours, "ancestorRef", &now());
-        let typed: RateLimitPolicyStatus =
-            serde_json::from_value(json!({ "ancestors": stamped })).unwrap();
-        let stored: Vec<Value> = typed
-            .ancestors
-            .iter()
-            .map(|a| serde_json::to_value(a).unwrap())
-            .collect();
-        assert!(owned_entries_current(&stored, is_ours, &desired));
     }
 
     fn gateway() -> Gateway {
@@ -1406,23 +1012,5 @@ mod tests {
             !class_status_current(&frozen, &desired),
             "a stale feature list"
         );
-    }
-
-    /// The departed entries go, every other entry stays verbatim.
-    #[test]
-    fn departed_entries_leave_the_rest() {
-        let existing = vec![
-            parent_entry("portail", "gone", None, None, "departed"),
-            parent_entry("other", "gone", None, None, "foreign"),
-            parent_entry("portail", "gw", None, None, "live"),
-        ];
-        let departed =
-            |e: &Value| e["controllerName"] == "portail" && e["parentRef"]["name"] == "gone";
-        let kept = merge_owned(&existing, departed, vec![]);
-        let reasons: Vec<&str> = kept
-            .iter()
-            .map(|e| e["conditions"][0]["reason"].as_str().unwrap())
-            .collect();
-        assert_eq!(reasons, ["foreign", "live"]);
     }
 }
