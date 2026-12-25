@@ -14,7 +14,7 @@ use anyhow::Result;
 
 use super::reply::send_error_response;
 use super::ConnectionState;
-use crate::logging::warn;
+use crate::proxy::backend_pool::warn_throttled;
 use crate::proxy::backend_pool::{log_local_exhaustion, ConnectError};
 use crate::proxy::deadline::within;
 use crate::proxy::health::HealthRegistry;
@@ -164,12 +164,12 @@ pub(super) async fn connect_to_backend(
             Ok(None)
         }
         Some(Err(e)) => {
-            warn!("Backend {} connect failed: {}", backend_addr, e);
+            warn_throttled!("Backend {} connect failed: {}", backend_addr, e);
             fail_connect(state, backend_ref, client, 502, again).await?;
             Ok(None)
         }
         None => {
-            warn!("Backend {} connect timeout", backend_addr);
+            warn_throttled!("Backend {} connect timeout", backend_addr);
             fail_connect(state, backend_ref, client, 504, again).await?;
             Ok(None)
         }

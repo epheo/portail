@@ -16,7 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use super::{ConnectionState, CLIENT_BUF};
-use crate::logging::warn;
+use crate::proxy::backend_pool::warn_throttled;
 use crate::proxy::chunked::ChunkedStream;
 use crate::proxy::deadline::{progress, step_within};
 use crate::proxy::http_filters::MIRROR_BODY_MAX;
@@ -244,7 +244,7 @@ fn tee_mirror_chunk(mirror_body: &mut Option<Vec<u8>>, overflow: &mut bool, chun
                 mb.extend_from_slice(chunk);
             } else {
                 *overflow = true;
-                warn!(
+                warn_throttled!(
                     "mirror body exceeds {}B cap, skipping mirror for this request",
                     MIRROR_BODY_MAX
                 );

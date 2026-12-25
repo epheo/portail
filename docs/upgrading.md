@@ -21,6 +21,7 @@
 - A request mirror's backend now does its work: its connection closed as soon as the copy was sent, and many servers cancel a request then. Expect more load on it, and its answers' bytes, dropped, on the data plane's network.
 - An HTTP/1.0 client asking for keep-alive gets `Connection: close` and the close: a connection per request. It was left open without being told.
 - An error a backend answers before it has the whole request body goes to the client at once, and the upload stops there. It waited for the upload's end. A backend that sends an error's head and still reads the rest before its body is cut short. HTTP/1 closes the connection after it, HTTP/2 the stream.
+- A warning a request sets off is logged once per 10 s, with the count of those left out. An alert that counts log lines sees fewer: count `portail_` metrics or access log lines.
 - A backendRef's `weight` is its share of the traffic. Each of its addresses had all of it: a headless Service of three pods drew three times its share.
 
 ## From 0.3.0

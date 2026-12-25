@@ -23,9 +23,11 @@ use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue};
 use http::HeaderMap;
 
-use crate::logging::{debug, warn};
+use crate::logging::debug;
 use crate::metrics::METRICS;
-use crate::proxy::backend_pool::{connect_tcp, BackendProto, ConnectError};
+use crate::proxy::backend_pool::{
+    connect_tcp, log_local_exhaustion, warn_throttled, BackendProto, ConnectError,
+};
 use crate::proxy::h2_bridge::{unless_reset, H2Ctx};
 use crate::proxy::health::HealthRegistry;
 use crate::proxy::http_filters::{extract_header_mods, response_header_mods, HeaderModifications};
@@ -55,7 +57,7 @@ pub(crate) fn is_grpc(headers: &HeaderMap) -> bool {
 /// answer streamed back with the backend's trailers.
 ///
 /// `routes` is the table the stream started under, for as long as it
-/// lasts: a streaming call holds it as an upgraded tunnel does.
+/// lasts.
 pub(crate) async fn serve_stream(
     req: http::Request<h2::RecvStream>,
     mut respond: h2::server::SendResponse<Bytes>,
@@ -438,14 +440,11 @@ async fn connect(
     let (id, send) = match open(backend, ctx, key.clone()).await {
         Ok(opened) => opened,
         Err(ConnectError::Local(e)) => {
-            warn!(
-                "gRPC backend {}: no connection for want of resources: {}",
-                addr, e
-            );
+            log_local_exhaustion(addr, &e);
             return Err("proxy out of resources");
         }
         Err(ConnectError::Backend(e)) => {
-            warn!("gRPC backend {} connect failed: {}", addr, e);
+            warn_throttled!("gRPC backend {} connect failed: {}", addr, e);
             if ctx.health.record_failure(addr) {
                 HealthRegistry::spawn_probe(ctx.health.clone(), addr, backend.proto.clone(), true);
             }

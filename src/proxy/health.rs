@@ -191,8 +191,8 @@ impl HealthRegistry {
                 entry.status.store(STATUS_HEALTHY, Ordering::Release);
                 if was_unhealthy {
                     crate::metrics::METRICS.backends_recovered_total.inc();
+                    info!("Backend {} recovered (passive success)", addr);
                 }
-                info!("Backend {} recovered (passive success)", addr);
             }
         }
         // Not registered = was always healthy, nothing to reset.
@@ -215,7 +215,8 @@ impl HealthRegistry {
         }
 
         let new_count = entry.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
-        warn!("Backend {} failure #{}", addr, new_count);
+        // The caller logs why, throttled: one per request here is a flood.
+        debug!("Backend {} failure #{}", addr, new_count);
 
         if new_count >= FAILURE_THRESHOLD {
             // Transition HEALTHY → UNHEALTHY if not already done.
