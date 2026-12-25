@@ -161,8 +161,10 @@ type GaiError = (libc::c_int, String);
 /// Service must have its name back.
 ///
 /// After a searched step without an answer no other is asked, but `last`'s and
-/// the bare name. getaddrinfo does the same after a timeout: a silent server
-/// costs two of them, not one per step.
+/// the bare name: a silent server must not cost a timeout per step.
+/// getaddrinfo stops so after a timeout but goes on after a SERVFAIL, which has
+/// the same error code here: a foreign domain listed before the cluster's and
+/// failing hides a Service not found yet.
 fn walk(
     steps: &[Step],
     last: Option<&Found>,
@@ -585,6 +587,18 @@ mod tests {
             _ => err(libc::EAI_NONAME),
         });
         assert_eq!(said, Ok(addrs(&[V4])));
+    }
+
+    /// An outage of its own step does not move a Service to the bare name,
+    /// which an upstream that rewrites "no such name" answers.
+    #[test]
+    fn an_unanswered_name_is_not_looked_for_later_in_the_list() {
+        let said = walked(Some(&was(&[V4])), |step, _| match step {
+            CLUSTER => err(libc::EAI_AGAIN),
+            BARE => Ok(addrs(&["10.9.9.9:0"])),
+            _ => err(libc::EAI_NONAME),
+        });
+        assert!(unanswered(said));
     }
 
     /// Gone from its step, a name is found at a later one at once.
