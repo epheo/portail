@@ -95,8 +95,9 @@ pub struct HttpRequestInfo<'a> {
     pub host: &'a str,
     pub path: &'a str,
     pub query_string: &'a str,
-    /// Version-resolved: an explicit Connection token wins, else HTTP/1.1
-    /// defaults to keep-alive and HTTP/1.0 to close.
+    /// HTTP/1.1 without `Connection: close`. Never HTTP/1.0: a client that
+    /// asks it to stay open waits for an answer that says so or for the
+    /// close, and hung on neither.
     pub keepalive: bool,
     /// Raw header bytes for lazy header matching (zero-copy)
     pub header_data: &'a [u8],
@@ -634,7 +635,7 @@ pub fn extract_routing_info(request_data: &[u8]) -> Result<HttpRequestInfo<'_>, 
         host,
         path,
         query_string,
-        keepalive: explicit_keepalive.unwrap_or(!is_http10),
+        keepalive: !is_http10 && explicit_keepalive != Some(false),
         header_data,
         head_len: pos + 2,
         content_length,
@@ -645,7 +646,7 @@ pub fn extract_routing_info(request_data: &[u8]) -> Result<HttpRequestInfo<'_>, 
         header_violation: violation,
         strip_spans,
         upgrade_span,
-        expect_continue,
+        expect_continue: expect_continue && !is_http10,
     })
 }
 

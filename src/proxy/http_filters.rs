@@ -594,14 +594,22 @@ pub(crate) const MIRROR_BODY_MAX: usize = 1024 * 1024; // 1 MB
 /// mirrors are shed instead of accumulating 5s × RPS tasks of buffered bodies.
 static MIRROR_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(256);
 
+/// Bound on the mirrors sent whole and waiting for their answer, which hold
+/// a socket and no copy. Past it one is closed as soon as it is sent.
+static MIRROR_ANSWERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1024);
+
 /// Fire-and-forget mirror dispatch with fraction-based sampling and timeout.
 ///
 /// Iterates rule filters looking for `RequestMirror` variants.
 /// For each target, draws against the configured fraction to decide whether
-/// to mirror. Spawned tasks are bounded by a total 5s timeout
-/// (2s connect + 3s write) to prevent leaked tasks from slow/dead backends,
-/// and by `MIRROR_PERMITS` in flight.
-pub(crate) fn dispatch_mirrors(filters: &[HttpFilter], data: &[u8]) {
+/// to mirror. Spawned tasks are bounded by a total 5s timeout, their connect
+/// by 2s of it, to prevent leaked tasks from slow/dead backends, and by
+/// `MIRROR_PERMITS` in flight.
+///
+/// The answer is read and dropped: many servers abandon a request whose
+/// client is gone, so closing once it was sent cancelled the copy. `head`,
+/// one the proxy assembled, gains a `Connection: close` for its end to show.
+pub(crate) fn dispatch_mirrors(filters: &[HttpFilter], head: &[u8], body: &[u8]) {
     for filter in filters {
         let (addr, fraction, proto) = match filter {
             HttpFilter::RequestMirror {
@@ -624,11 +632,10 @@ pub(crate) fn dispatch_mirrors(filters: &[HttpFilter], data: &[u8]) {
             }
         };
 
-        let data = data.to_vec();
+        const CLOSE: &[u8] = b"Connection: close\r\n\r\n";
+        let lines = head.strip_suffix(b"\r\n").unwrap_or(head);
+        let data = [lines, CLOSE, body].concat();
         tokio::spawn(async move {
-            let _permit = permit;
-            // Total timeout: 5s covers connect + write. Prevents leaked tasks
-            // when the mirror backend is slow or unreachable.
             let result = tokio::time::timeout(Duration::from_secs(5), async {
                 // A copy that cannot go out as its backend is spoken to
                 // does not go out: never in the clear to a TLS port.
@@ -636,8 +643,11 @@ pub(crate) fn dispatch_mirrors(filters: &[HttpFilter], data: &[u8]) {
                 if let Ok(Ok(mut conn)) =
                     tokio::time::timeout(Duration::from_secs(2), connect).await
                 {
-                    let _ = conn.write_all(&data).await;
-                    let _ = conn.flush().await;
+                    let sent = conn.write_all(&data).await.is_ok() && conn.flush().await.is_ok();
+                    drop((data, permit));
+                    if let (true, Ok(_waiting)) = (sent, MIRROR_ANSWERS.try_acquire()) {
+                        let _ = tokio::io::copy(&mut conn, &mut tokio::io::sink()).await;
+                    }
                 }
             })
             .await;
@@ -1523,10 +1533,48 @@ mod tests {
                 fraction: crate::routing::Fraction::ALL,
                 proto: proto.clone(),
             };
-            dispatch_mirrors(&[mirror], GET_A);
+            dispatch_mirrors(&[mirror], GET_A, b"");
             let seen = delivered(&mut seen).await;
-            let want = if copied { GET_A } else { b"" };
-            assert_eq!(seen.as_bytes(), want, "{proto:?}");
+            let want = if copied {
+                "GET / HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n"
+            } else {
+                ""
+            };
+            assert_eq!(seen, want, "{proto:?}");
         }
+    }
+
+    /// The copy's connection stays open until it is answered: servers cancel
+    /// the work of a client that is gone, and the copy did nothing.
+    #[tokio::test]
+    async fn a_mirror_waits_for_its_answer() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mirror = HttpFilter::RequestMirror {
+            backend_addr: listener.local_addr().unwrap(),
+            fraction: crate::routing::Fraction::ALL,
+            proto: crate::proxy::backend_pool::BackendProto::Plain,
+        };
+        dispatch_mirrors(
+            &[mirror],
+            b"POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\n",
+            b"body",
+        );
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let want = b"POST / HTTP/1.1\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody";
+        let mut seen = vec![0; want.len()];
+        sock.read_exact(&mut seen).await.unwrap();
+        assert_eq!(seen, want);
+
+        let mut more = [0u8; 1];
+        let working = Duration::from_millis(300);
+        let gone = tokio::time::timeout(working, sock.read(&mut more)).await;
+        assert!(gone.is_err(), "closed before its answer: {gone:?}");
+        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+        sock.shutdown().await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(4), sock.read(&mut more)).await;
+        assert_eq!(ended.expect("still open").unwrap(), 0);
     }
 }

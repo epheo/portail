@@ -514,7 +514,8 @@ impl TestCa {
     }
 
     /// A TLS backend whose certificate carries `dns` and `uris`. It
-    /// answers every request head with `reply`, and yields all bytes a
+    /// answers every request head with `reply`, closing where the head asks
+    /// for it, and yields all bytes a
     /// connection delivered once it closes: none for one that did not
     /// finish its handshake.
     pub(crate) async fn backend(
@@ -536,12 +537,16 @@ impl TestCa {
                 tokio::spawn(async move {
                     let (mut seen, mut chunk, mut answered) = (Vec::new(), [0u8; 4096], 0);
                     if let Ok(mut tls) = acceptor.accept(sock).await {
+                        let close: &[u8] = b"\r\nConnection: close\r\n";
                         'conn: while let Ok(n @ 1..) = tls.read(&mut chunk).await {
                             seen.extend_from_slice(&chunk[..n]);
                             while let Some(end) = find_header_end(&seen[answered..]) {
+                                let head = &seen[answered..answered + end];
+                                let last = head.windows(close.len()).any(|w| w == close);
                                 answered += end;
                                 if tls.write_all(&reply).await.is_err()
                                     || tls.flush().await.is_err()
+                                    || last
                                 {
                                     break 'conn;
                                 }

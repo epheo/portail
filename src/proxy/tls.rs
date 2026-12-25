@@ -90,6 +90,25 @@ impl AsyncWrite for Connection {
 }
 
 impl Connection {
+    /// Read into `buf` what a backend sends, while the last of its request
+    /// goes out. TLS takes a write whole though the socket had no room for
+    /// all of it, and only a flush sends the rest: with none, the backend
+    /// waits for its request and the proxy for its answer. Not awaited on its
+    /// own: a backend may answer and never read it.
+    pub(crate) async fn read_answer(
+        &mut self,
+        buf: &mut (impl bytes::BufMut + ?Sized),
+    ) -> io::Result<usize> {
+        use tokio::io::AsyncReadExt;
+        std::future::poll_fn(|cx| {
+            // A failed one shows in the read.
+            let _ = Pin::new(&mut *self).poll_flush(cx);
+            let read = std::pin::pin!(self.read_buf(&mut *buf));
+            std::future::Future::poll(read, cx)
+        })
+        .await
+    }
+
     /// Whether an idle pooled connection can carry another request: the peer
     /// has neither closed it nor sent a byte nobody asked for. TLS must also
     /// hold no record it already read, such as a close_notify.

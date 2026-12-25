@@ -2,7 +2,6 @@
 //! and framed. Nothing here knows which protocol the client speaks.
 
 use anyhow::Result;
-use tokio::io::AsyncReadExt;
 
 use crate::logging::debug;
 use crate::proxy::chunked::ChunkedStream;
@@ -93,16 +92,16 @@ pub(crate) async fn arrived_head(
         .unwrap_or(Ok(HeadRead::Unanswered))
 }
 
-/// Phase 1: read response headers from the backend into `header_buf`. Performs
+/// Phase 1: read response headers from the backend into `header_buf`, after
+/// what it holds: dropped while it waits, a later call goes on. Performs
 /// NO writes to the client; aborting/timeout/error before this returns leaves the
 /// client wire untouched, so the caller can still emit a clean `504`.
 pub(crate) async fn read_response_head(
     backend: &mut Connection,
     header_buf: &mut Vec<u8>,
 ) -> Result<HeadRead> {
-    header_buf.clear();
     let mut interim_seen = 0u32;
-    let mut answered = false;
+    let mut answered = !header_buf.is_empty();
 
     loop {
         // Check before reading: a swallowed interim response leaves the next
@@ -140,7 +139,7 @@ pub(crate) async fn read_response_head(
         // read_buf with little spare capacity degrades to tiny reads; keep a
         // full read's worth reserved (and spare > 0 makes Ok(0) mean EOF).
         header_buf.reserve(RESPONSE_HEAD_INITIAL);
-        match backend.read_buf(header_buf).await {
+        match backend.read_answer(header_buf).await {
             Ok(1..) => answered = true,
             Ok(0) | Err(_) if !answered => return Ok(HeadRead::Unanswered),
             Ok(_) => return Err(anyhow::anyhow!("backend closed mid response head")),

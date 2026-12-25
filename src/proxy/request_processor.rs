@@ -1522,7 +1522,7 @@ mod tests {
             (b"GET / HTTP/1.1\r\nHost: nope.test\r\n\r\n", false),
             (
                 b"GET / HTTP/1.0\r\nHost: nope.test\r\nConnection: keep-alive\r\n\r\n",
-                false,
+                true,
             ),
             (
                 b"POST / HTTP/1.1\r\nHost: nope.test\r\nContent-Length: 44\r\nConnection: close\r\n\r\n",
