@@ -179,6 +179,9 @@ URLRewrite and RequestRedirect path modifiers replace the path only. The
 query string is kept as sent, in the forwarded request and in a
 redirect's `Location`.
 
+A RequestRedirect without `port` goes to its `scheme`'s well-known port, 80
+or 443. Without `scheme` either, to the listener's.
+
 ## Rate Limiting
 
 Per-client token bucket, attached per listener. Clients are keyed by source
@@ -329,6 +332,9 @@ Filters:
 - A path modifier replaces the path only: the request keeps its query. A `replaceFullPath` or `replacePrefixMatch` value with a query of its own puts it first: `/login?next=home` on `/old?a=1` gives `/login?next=home&a=1`.
 - The `&` goes in only when both queries are non-empty and the value's does not already end in `&`: `/login?next=home&` on `/old?a=1` gives `/login?next=home&a=1`.
 - A backendRef filter must be a `RequestHeaderModifier` or `ResponseHeaderModifier`.
+- A backendRef's `ResponseHeaderModifier` applies before its rule's: where both set a header, the rule's value stays.
+- `set` leaves one line of a header, however many it came in. Where two entries of a `set` name one header, the first counts.
+- Entries of an `add` all count, even naming one header: two `Set-Cookie` lines take two.
 - `RequestMirror` keeps its share exact: `fraction: {numerator: 1, denominator: 1000}` mirrors one request in a thousand.
 - `percent` must be 0 to 100; a `fraction` needs a denominator of at least 1 and a numerator no larger.
 - A `RequestMirror` sets `percent` or `fraction`, not both.

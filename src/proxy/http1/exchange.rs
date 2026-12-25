@@ -21,7 +21,8 @@ use crate::proxy::deadline::{clamp_to_deadline, deadline_after, within};
 use crate::proxy::http_filters::{
     apply_request_header_modifications, apply_response_header_mods, assemble_forward_headers,
     assemble_forward_headers_slow, dispatch_mirrors, extract_header_mods, extract_url_rewrite,
-    sanitize_response_headers, ForwardedLines, HeaderModifications, OriginForm,
+    response_header_mods, sanitize_response_headers, ForwardedLines, HeaderModifications,
+    OriginForm,
 };
 use crate::proxy::relay;
 use crate::proxy::request_processor::{client_done, ClientSent, RequestMeta};
@@ -438,7 +439,7 @@ pub(super) async fn proxy_http_request(
 
         // Forward response headers (SAFE→UNSAFE transition lives inside this call;
         // on timeout the helper emits a 504 — no client bytes written yet).
-        let resp_mods = extract_response_mods(rule, backend_ref);
+        let resp_mods = response_header_mods(rule, backend_ref);
         let (mut framing, keep) = loop {
             // An early answer is one already here: a backend that only stalled
             // gets no fresh budget to answer in.
@@ -451,7 +452,7 @@ pub(super) async fn proxy_http_request(
                 &mut state.header_buf,
                 &mut state.scratch_buf,
                 &mut state.filter_buf,
-                resp_mods.as_ref(),
+                &resp_mods,
                 &state.cors_lines,
                 again,
                 head_wait,
@@ -924,7 +925,7 @@ async fn forward_response_headers(
     header_buf: &mut Vec<u8>,
     scratch: &mut Vec<u8>,
     filter_buf: &mut Vec<u8>,
-    resp_mods: Option<&HeaderModifications<'_>>,
+    resp_mods: &[Option<HeaderModifications<'_>>; 2],
     cors: &[u8],
     again: &mut Again<'_>,
     head_wait: Option<(Pin<&mut tokio::time::Sleep>, Option<tokio::time::Instant>)>,
@@ -1019,12 +1020,13 @@ async fn forward_response_headers(
         !keep,
         scratch,
     );
-    let headers: &mut Vec<u8> = if let Some(mods) = resp_mods {
-        apply_response_header_mods(scratch, mods, filter_buf);
-        filter_buf
-    } else {
-        scratch
-    };
+    // The references trade places, not the buffers: an idle connection gives
+    // up `scratch`, grown by a large request head, and keeps `filter_buf`.
+    let (mut headers, mut spare) = (scratch, filter_buf);
+    for mods in resp_mods.iter().flatten() {
+        apply_response_header_mods(headers, mods, spare);
+        std::mem::swap(&mut headers, &mut spare);
+    }
     // Last: the rule's CORS filter has the final word on these headers,
     // over the backend and over a header modifier.
     if !cors.is_empty() {
@@ -1036,14 +1038,6 @@ async fn forward_response_headers(
     let tail = &header_buf[resp_header_end..tail_end];
     write_with_tail(client, headers, keep_len, tail).await?;
     Ok(HeaderPhase::Proxied { framing, keep })
-}
-
-/// Extract response header modifications from rule + backend filters (zero-alloc borrows).
-fn extract_response_mods<'a>(
-    rule: &'a HttpRouteRule,
-    backend: &'a crate::routing::Backend,
-) -> Option<HeaderModifications<'a>> {
-    extract_header_mods(&rule.filters, true).or_else(|| extract_header_mods(&backend.filters, true))
 }
 
 #[cfg(test)]
@@ -1284,6 +1278,56 @@ mod tests {
         .await;
         assert!(seen.starts_with("GET /x HTTP/1.1\r\n"), "{seen}");
         assert!(seen.contains("\r\nHost: set.example\r\n"), "{seen}");
+    }
+
+    /// A rule's response modifier hid its backendRef's. Both apply, the
+    /// rule's last.
+    #[tokio::test]
+    async fn a_rule_and_its_backend_both_modify_the_answer() {
+        let set = |headers: &[(&str, &str)]| HttpFilter::ResponseHeaderModifier {
+            add: Arc::new(vec![]),
+            set: Arc::new(
+                headers
+                    .iter()
+                    .map(|(name, value)| HttpHeader {
+                        name: name.to_string(),
+                        value: value.to_string(),
+                    })
+                    .collect(),
+            ),
+            remove: Arc::new(vec![]),
+        };
+        for (of_rule, of_backend) in [(true, true), (true, false), (false, true), (false, false)] {
+            let (addr, _rx) = backend(OK.as_bytes()).await;
+            let mut target = Backend::new(addr.ip().to_string(), addr.port()).unwrap();
+            if of_backend {
+                target.filters = vec![set(&[("X-Backend", "b"), ("X-Both", "backend")])];
+            }
+            let filters = if of_rule {
+                vec![set(&[("X-Rule", "r"), ("X-Both", "rule")])]
+            } else {
+                vec![]
+            };
+            let rule = HttpRouteRule::new(
+                PathMatchType::Prefix,
+                "/".into(),
+                vec![],
+                vec![],
+                filters,
+                vec![target],
+            );
+            let mut rt = RouteTable::new();
+            rt.add_http_route("a.test", rule);
+            let (mut client, _task) = serve(rt);
+            client.write_all(GET_A).await.unwrap();
+            let out = response(&mut client).await;
+            let has = |line: &str| out.contains(&format!("\r\n{line}\r\n"));
+            assert_eq!(has("X-Rule: r"), of_rule, "{out}");
+            assert_eq!(has("X-Both: rule"), of_rule, "{out}");
+            assert_eq!(has("X-Backend: b"), of_backend, "{out}");
+            assert_eq!(has("X-Both: backend"), of_backend && !of_rule, "{out}");
+            assert!(out.ends_with("\r\n\r\nok"), "{out}");
+        }
     }
 
     #[tokio::test]
@@ -2272,6 +2316,99 @@ mod tests {
                 "{retry}: {answer}"
             );
             assert_eq!(seen.load(Ordering::SeqCst), usize::from(status == "200 OK"));
+        }
+    }
+
+    /// The answer meets the modifiers of the backend that gave it, then the
+    /// rule's, then its CORS filter, whose word on the origin is final.
+    #[tokio::test]
+    async fn an_answer_meets_its_backends_filters_then_the_rules_then_cors() {
+        let set = |value: &str| {
+            serde_json::json!({"type": "ResponseHeaderModifier", "responseHeaderModifier": {"set": [
+                {"name": format!("X-{value}"), "value": value},
+                {"name": "X-Last", "value": value},
+                {"name": "Access-Control-Allow-Origin", "value": value},
+            ]}})
+        };
+        let (busy, _) = scripted(vec![Some(BUSY)]).await;
+        let (good, _) = scripted(vec![Some(OK)]).await;
+        let with = |backend: SocketAddr, name: &str| {
+            let mut backend = to(backend);
+            backend["filters"] = serde_json::json!([set(name)]);
+            backend
+        };
+        let rt = retrying(serde_json::json!({
+            "filters": [
+                {"type": "CORS", "cors": {"allowOrigins": ["https://app.test"]}},
+                set("rule"),
+            ],
+            "retry": {"codes": [503], "attempts": 1},
+            "backendRefs": [with(busy, "first"), with(good, "second")],
+        }));
+        let (mut client, _engine) = serve(rt);
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: a.test\r\nOrigin: https://app.test\r\n\r\n")
+            .await
+            .unwrap();
+        let out = response(&mut client).await;
+        assert!(out.starts_with("HTTP/1.1 200 "), "{out}");
+        let lines: Vec<&str> = out.lines().collect();
+        for (line, times) in [
+            ("X-second: second", 1),
+            ("X-first: first", 0),
+            ("X-rule: rule", 1),
+            ("X-Last: rule", 1),
+        ] {
+            let got = lines.iter().filter(|&&l| l == line).count();
+            assert_eq!(got, times, "{line} in {out}");
+        }
+        let lower = out.to_ascii_lowercase();
+        let origins: Vec<&str> = lower
+            .lines()
+            .filter_map(|l| l.strip_prefix("access-control-allow-origin: "))
+            .collect();
+        assert_eq!(origins, ["https://app.test"], "{out}");
+    }
+
+    /// A response modifier leaves a waiting connection no buffer grown by a
+    /// large request head: `filter_buf` stays with it, unlike `scratch_buf`.
+    #[tokio::test]
+    async fn a_response_modifier_keeps_no_large_buffer() {
+        let modifier = serde_json::json!({
+            "type": "ResponseHeaderModifier",
+            "responseHeaderModifier": {"set": [{"name": "X-A", "value": "a"}]}
+        });
+        for of_backend in [false, true] {
+            let (addr, _seen) = scripted(vec![Some(OK)]).await;
+            let mut target = to(addr);
+            if of_backend {
+                target["filters"] = serde_json::json!([modifier]);
+            }
+            let rt = retrying(serde_json::json!({
+                "filters": [modifier], "backendRefs": [target]
+            }));
+            let mut state = conn_state(rt, false);
+            let (mut client, inner) = tokio::io::duplex(64 * 1024);
+            let mut engine = Connection::Mem {
+                inner,
+                aborted: Default::default(),
+            };
+            let mut buf = Vec::new();
+            let request = format!(
+                "GET / HTTP/1.1\r\nHost: a.test\r\nCookie: {}\r\n\r\n",
+                "c".repeat(40_000)
+            );
+            let asked = async {
+                client.write_all(request.as_bytes()).await.unwrap();
+                let out = response(&mut client).await;
+                drop(client);
+                out
+            };
+            let served = crate::proxy::http1::serve_http(&mut engine, &mut buf, &mut state, false);
+            let (_, out) = tokio::join!(served, asked);
+            assert!(out.contains("\r\nX-A: a\r\n"), "{out}");
+            let kept = state.filter_buf.capacity();
+            assert!(kept < 4096, "{kept} bytes, of_backend={of_backend}");
         }
     }
 

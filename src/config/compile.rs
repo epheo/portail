@@ -636,14 +636,14 @@ fn table_filter(f: &HttpRouteFilter) -> Result<CompiledFilter<'_>, RouteError> {
         HttpRouteFilter::RequestHeaderModifier { config } => {
             routing::HttpFilter::RequestHeaderModifier {
                 add: Arc::new(config.add.clone()),
-                set: Arc::new(config.set.clone()),
+                set: Arc::new(first_of_each_name(&config.set)),
                 remove: Arc::new(config.remove.clone()),
             }
         }
         HttpRouteFilter::ResponseHeaderModifier { config } => {
             routing::HttpFilter::ResponseHeaderModifier {
                 add: Arc::new(config.add.clone()),
-                set: Arc::new(config.set.clone()),
+                set: Arc::new(first_of_each_name(&config.set)),
                 remove: Arc::new(config.remove.clone()),
             }
         }
@@ -670,6 +670,21 @@ fn table_filter(f: &HttpRouteFilter) -> Result<CompiledFilter<'_>, RouteError> {
             })
         }
     }))
+}
+
+/// Of the entries naming one header, in any case, the first counts and the
+/// others are ignored (HTTPHeader).
+fn first_of_each_name(set: &[HttpHeader]) -> Vec<HttpHeader> {
+    let mut kept: Vec<HttpHeader> = Vec::with_capacity(set.len());
+    for header in set {
+        if !kept
+            .iter()
+            .any(|k| k.name.eq_ignore_ascii_case(&header.name))
+        {
+            kept.push(header.clone());
+        }
+    }
+    kept
 }
 
 /// Gateway API v1.4.1 bounds: percent 0 to 100, or a fraction whose
@@ -745,6 +760,34 @@ mod tests {
         assert!(compile_regex("a #b", "query param match")
             .unwrap()
             .is_match("a #b"));
+    }
+
+    /// HTTP/1 sent both entries, gRPC the last.
+    #[test]
+    fn the_first_set_entry_of_a_header_counts() {
+        for (kind, field) in [
+            ("RequestHeaderModifier", "requestHeaderModifier"),
+            ("ResponseHeaderModifier", "responseHeaderModifier"),
+        ] {
+            let entries = serde_json::json!([
+                {"name": "X-Dup", "value": "first"},
+                {"name": "x-dup", "value": "second"},
+                {"name": "X-Other", "value": "kept"},
+            ]);
+            let filter: HttpRouteFilter = serde_json::from_value(serde_json::json!({
+                "type": kind, field: {"set": entries}
+            }))
+            .unwrap();
+            let set = match table_filter(&filter) {
+                Ok(CompiledFilter::Ready(
+                    routing::HttpFilter::RequestHeaderModifier { set, .. }
+                    | routing::HttpFilter::ResponseHeaderModifier { set, .. },
+                )) => set,
+                _ => panic!("{kind}"),
+            };
+            let set: Vec<_> = set.iter().map(|h| (&*h.name, &*h.value)).collect();
+            assert_eq!(set, [("X-Dup", "first"), ("X-Other", "kept")], "{kind}");
+        }
     }
 
     fn mirror(percent: Option<u32>, fraction: Option<(u32, u32)>) -> RequestMirrorConfig {

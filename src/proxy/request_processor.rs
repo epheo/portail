@@ -433,16 +433,14 @@ fn build_redirect_location(
             crate::proxy::http_filters::query_glue(value_query),
         ),
     };
-    let scheme_changed = scheme.is_some() && final_scheme != default_scheme;
-
     // Determine effective port:
     // 1. Explicit port from redirect filter → always use it
-    // 2. Scheme changed but no port specified → use new scheme's default (omit)
-    // 3. Scheme unchanged and no port specified → preserve incoming port
+    // 2. Scheme from the filter, even the request's own: its well-known port
+    // 3. Neither: the listener's
     let effective_port = match port {
         Some(p) => Some(p),
-        None if scheme_changed => None, // use default for new scheme
-        None => Some(incoming_port),    // preserve incoming port
+        None if scheme.is_some() => None,
+        None => Some(incoming_port),
     };
 
     // Omit port if it's the well-known default for the final scheme
@@ -1036,6 +1034,33 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// Without a port, a filter's scheme brings its well-known one even
+    /// where the request came by that scheme: it kept the listener's.
+    #[test]
+    fn a_redirect_scheme_brings_its_own_port() {
+        for (scheme, port, tls, incoming, want) in [
+            (Some("https"), None, true, 8443, "https://r.test/"),
+            (Some("http"), None, false, 8080, "http://r.test/"),
+            (Some("https"), None, false, 8080, "https://r.test/"),
+            (
+                Some("https"),
+                Some(8443),
+                true,
+                8443,
+                "https://r.test:8443/",
+            ),
+            (Some("https"), Some(443), true, 8443, "https://r.test/"),
+            (None, None, true, 8443, "https://r.test:8443/"),
+            (None, None, true, 443, "https://r.test/"),
+            (None, None, false, 443, "http://r.test:443/"),
+        ] {
+            let own = if tls { "https" } else { "http" };
+            let got =
+                build_redirect_location(scheme, "r.test", port, ("/", None), "", own, incoming);
+            assert_eq!(got, want, "{scheme:?} {port:?} by {own} on {incoming}");
+        }
     }
 
     /// A redirect path replaces the request's path only (HTTPPathModifier):
