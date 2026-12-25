@@ -5,7 +5,7 @@
 
 use kube::runtime::reflector::Store;
 use kube::ResourceExt;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gateway_api::gateways::Gateway;
@@ -13,7 +13,6 @@ use gateway_api::gateways::Gateway;
 use super::gateway_backends;
 use super::reconcile::{class_owner, ClassOwner};
 use super::validate::{resolve_gateway_certs, served_gateway, validate_gateway};
-use super::watch::StatusReports;
 use super::{ControllerCtx, ResourceCache};
 use crate::config::PortailConfig;
 use crate::kubernetes::addresses::resolve_network_cidrs;
@@ -27,9 +26,9 @@ use crate::kubernetes::services::{
     referenced_backends, resolve_named_target_ports, retain_referenced,
 };
 use crate::kubernetes::status;
+use crate::kubernetes::status_list::{Observed, Owner, StatusList};
 use crate::logging::error;
 use crate::sync::{GatewayKey, NetworkCidrs};
-use gateway_api::backendtlspolicies::BackendTlsPolicy;
 
 /// One Gateway, translated.
 pub(crate) struct Plan {
@@ -137,52 +136,6 @@ fn gateway_policies(
         .collect()
 }
 
-/// A route's `status.parents` or a policy's `status.ancestors` as the store
-/// holds it.
-pub(crate) struct Observed {
-    pub kind: &'static str,
-    pub namespace: String,
-    pub name: String,
-    pub entries: status::ObservedEntries,
-}
-
-fn by_identity(a: &Observed, b: &Observed) -> std::cmp::Ordering {
-    (a.kind, &a.namespace, &a.name).cmp(&(b.kind, &b.namespace, &b.name))
-}
-
-pub(super) fn observed_route<R: GatewayRoute + kube::Resource>(r: &R) -> Observed {
-    Observed {
-        kind: R::KIND,
-        namespace: r.route_namespace().to_string(),
-        name: r.identity().0.to_string(),
-        entries: status::ObservedEntries {
-            resource_version: r.meta().resource_version.clone(),
-            entries: r.status_parents_json(),
-        },
-    }
-}
-
-pub(super) fn observed_policy(p: &RateLimitPolicy) -> Observed {
-    Observed {
-        kind: "RateLimitPolicy",
-        namespace: p.namespace().unwrap_or_default(),
-        name: p.name_any(),
-        entries: status::ObservedEntries {
-            resource_version: p.metadata.resource_version.clone(),
-            entries: p
-                .status
-                .as_ref()
-                .map(|s| {
-                    s.ancestors
-                        .iter()
-                        .filter_map(|a| serde_json::to_value(a).ok())
-                        .collect()
-                })
-                .unwrap_or_default(),
-        },
-    }
-}
-
 /// Every route this pass owes status: the snapshot's, which target this
 /// Gateway, and the store's routes whose status still carries our entry for
 /// it although they no longer do. Those get no entry, so ours is removed:
@@ -200,27 +153,23 @@ fn observed_routes(
         out: &mut Vec<Observed>,
         targeting: &[Arc<R>],
         store: &Store<R>,
-        (controller, parents): (&str, &Parents),
+        (owner, parents): (&Owner, &Parents),
     ) where
-        R: GatewayRoute + StatusReports + kube::Resource + Clone,
-        R::DynamicType: Default + Eq + std::hash::Hash + Clone,
+        R: GatewayRoute + StatusList + Clone + 'static,
     {
-        out.extend(targeting.iter().map(|r| observed_route(&**r)));
+        out.extend(targeting.iter().map(|r| r.observed()));
         // An entry of ours for the Gateway or one of its sets, on a route
         // that names neither any more.
-        let reports = |r: &R| {
-            r.reports(controller, parents.gateway_ns, parents.gateway_name)
-                || parents
-                    .sets
-                    .iter()
-                    .any(|(ns, set)| r.reports(controller, ns, set))
-        };
         out.extend(
             store
                 .state()
                 .iter()
-                .filter(|r| !parents.targeted(r.parent_refs(), r.route_namespace()) && reports(r))
-                .map(|r| observed_route(&**r)),
+                .filter(|r| {
+                    !parents.targeted(r.parent_refs(), r.route_namespace())
+                        && r.reported(owner.controller)
+                            .any(|p| owner.owns(owner.controller, p))
+                })
+                .map(|r| r.observed()),
         );
     }
     let parents = Parents {
@@ -228,83 +177,42 @@ fn observed_routes(
         gateway_ns: gw_ns,
         sets: &snapshot.listener_sets,
     };
-    let owner = (controller, &parents);
+    let owner = Owner {
+        controller,
+        gw_name,
+        gw_ns,
+        sets: &snapshot.listener_sets,
+    };
+    let owner = (&owner, &parents);
     let mut out = Vec::new();
     push(&mut out, &snapshot.http_routes, &cache.http_routes, owner);
     push(&mut out, &snapshot.grpc_routes, &cache.grpc_routes, owner);
     push(&mut out, &snapshot.tcp_routes, &cache.tcp_routes, owner);
     push(&mut out, &snapshot.tls_routes, &cache.tls_routes, owner);
     push(&mut out, &snapshot.udp_routes, &cache.udp_routes, owner);
-    out.sort_by(by_identity);
-    out
+    sorted(out)
 }
 
-/// Every policy this pass owes status: the snapshot's, which target this
-/// Gateway, and the ones still carrying our entry for it, as for routes.
-fn observed_policies(
-    targeting: &[Arc<RateLimitPolicy>],
-    store: &Store<RateLimitPolicy>,
-    controller: &str,
-    gw_name: &str,
-    gw_ns: &str,
+/// Every policy this pass owes status: the `judged`, as they were judged, so
+/// an edit since refuses the write, and those of `store` still carrying our
+/// entry for this Gateway, as for routes.
+fn observed_policies<P: StatusList>(
+    judged: &[Arc<P>],
+    store: &[Arc<P>],
+    owner: &Owner,
 ) -> Vec<Observed> {
-    let stale = store
-        .state()
-        .into_iter()
-        .filter(|p| !p.targets_gateway(gw_ns, gw_name) && p.reports(controller, gw_ns, gw_name));
-    let mut out: Vec<Observed> = targeting
-        .iter()
-        .cloned()
-        .chain(stale)
-        .map(|p| observed_policy(&p))
-        .collect();
-    out.sort_by(by_identity);
-    out
+    let id = |p: &P| (p.namespace(), p.name_any());
+    let known: HashSet<_> = judged.iter().map(|p| id(p)).collect();
+    let stale = store.iter().filter(|p| {
+        let mut reported = p.reported(owner.controller);
+        reported.any(|parent| owner.owns(owner.controller, parent)) && !known.contains(&id(p))
+    });
+    sorted(judged.iter().chain(stale).map(|p| p.observed()).collect())
 }
 
-/// Every BackendTLSPolicy this pass owes status: the ones judged for this
-/// Gateway, and those whose status still holds our entry for it. The
-/// latter is bookkeeping: a policy's change wakes the Gateways it names.
-fn observed_backend_tls(
-    judged: &[crate::kubernetes::backend_tls::PolicyStatus],
-    store: &crate::kubernetes::reads::Recorded<BackendTlsPolicy>,
-    controller: &str,
-    gw_name: &str,
-    gw_ns: &str,
-) -> Vec<Observed> {
-    let mut out: Vec<Observed> = store
-        .all_unrecorded()
-        .iter()
-        .filter(|p| {
-            let (ns, name) = (p.namespace().unwrap_or_default(), p.name_any());
-            judged.iter().any(|j| j.namespace == ns && j.name == name)
-                || p.status.iter().flat_map(|s| s.ancestors.iter()).any(|a| {
-                    a.controller_name == controller
-                        && a.ancestor_ref.name == gw_name
-                        && a.ancestor_ref.namespace.as_deref().unwrap_or(&ns) == gw_ns
-                })
-        })
-        .map(|p| Observed {
-            kind: "BackendTLSPolicy",
-            namespace: p.namespace().unwrap_or_default(),
-            name: p.name_any(),
-            entries: status::ObservedEntries {
-                resource_version: p.metadata.resource_version.clone(),
-                entries: p
-                    .status
-                    .as_ref()
-                    .map(|s| {
-                        s.ancestors
-                            .iter()
-                            .filter_map(|a| serde_json::to_value(a).ok())
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-            },
-        })
-        .collect();
-    out.sort_by(by_identity);
-    out
+fn sorted(mut observed: Vec<Observed>) -> Vec<Observed> {
+    observed.sort_by(|a, b| a.identity().cmp(&b.identity()));
+    observed
 }
 
 /// This controller's Gateways with their listener ports: what a backendRef
@@ -349,7 +257,7 @@ pub(crate) async fn translate(
     let listener_sets: Vec<(String, String)> = crate::kubernetes::listener_sets::attached(
         gateway,
         &gw_ns,
-        &ctx.cache.listener_sets.all(),
+        &ctx.cache.listener_sets,
         &ctx.cache.namespaces,
     )
     .iter()
@@ -494,6 +402,23 @@ pub(crate) async fn translate(
         .filter(|named| *named != me)
         .collect();
     ctx.backends.record(me, targets);
+    let owner = Owner {
+        controller: &ctx.controller_name,
+        gw_name: &gw_name,
+        gw_ns: &gw_ns,
+        sets: &[],
+    };
+    // Bookkeeping: a policy's change wakes the Gateways it names.
+    let tls_policies = ctx.cache.backend_tls_policies.all_unrecorded();
+    let judged_tls: Vec<_> = tls_policies
+        .iter()
+        .filter(|p| {
+            let (ns, name) = (p.namespace().unwrap_or_default(), p.name_any());
+            let mut judged = backend_tls.statuses.iter();
+            judged.any(|j| j.namespace == ns && j.name == name)
+        })
+        .cloned()
+        .collect();
     let statuses = Statuses {
         accepted,
         listeners,
@@ -506,18 +431,10 @@ pub(crate) async fn translate(
         ),
         observed_policies: observed_policies(
             &snapshot.rate_limit_policies,
-            &ctx.cache.rate_limit_policies,
-            &ctx.controller_name,
-            &gw_name,
-            &gw_ns,
+            &ctx.cache.rate_limit_policies.state(),
+            &owner,
         ),
-        observed_backend_tls: observed_backend_tls(
-            &backend_tls.statuses,
-            &ctx.cache.backend_tls_policies,
-            &ctx.controller_name,
-            &gw_name,
-            &gw_ns,
-        ),
+        observed_backend_tls: observed_policies(&judged_tls, &tls_policies, &owner),
         backend_tls: backend_tls.statuses,
         listener_sets: snapshot.listener_sets.clone(),
         routes: result.route_status,
@@ -528,4 +445,43 @@ pub(crate) async fn translate(
         networks,
         statuses,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testkit::{self, CONTROLLER};
+    use super::*;
+
+    /// A judged policy is written once, from the copy judged: an edit since
+    /// then refuses it. One that left the Gateway is written while it holds our
+    /// entry.
+    #[test]
+    fn a_policy_is_observed_once_as_it_was_judged() {
+        let policy = |name: &str, target: &str, version: &str, controller: &str| {
+            let mut policy = testkit::rate_limit_policy(name, target);
+            policy.metadata.resource_version = Some(version.into());
+            let entry = testkit::status_entry(controller, "gw", "ancestorRef");
+            let status = serde_json::json!({ "ancestors": [entry] });
+            policy.status = Some(serde_json::from_value(status).unwrap());
+            Arc::new(policy)
+        };
+        let judged = [policy("judged", "gw", "1", CONTROLLER)];
+        let store = [
+            policy("judged", "gw", "2", CONTROLLER),
+            policy("left", "gw2", "3", CONTROLLER),
+            policy("theirs", "gw2", "4", "example.com/other"),
+        ];
+        let owner = Owner {
+            controller: CONTROLLER,
+            gw_name: "gw",
+            gw_ns: "default",
+            sets: &[],
+        };
+        let observed = observed_policies(&judged, &store, &owner);
+        let seen: Vec<_> = observed
+            .iter()
+            .map(|o| (o.name.as_str(), o.resource_version.as_deref()))
+            .collect();
+        assert_eq!(seen, [("judged", Some("1")), ("left", Some("3"))]);
+    }
 }

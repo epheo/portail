@@ -2931,37 +2931,6 @@ fn test_route_acceptance_tracked() {
     assert_eq!(result.route_status[0].namespace, "default");
 }
 
-/// `status_parents_json` must yield exactly what serializing the whole
-/// route and reading `/status/parents` used to yield — the fingerprint's
-/// clobber detection depends on that equivalence.
-#[test]
-fn status_parents_json_matches_full_route_serialization() {
-    let mut route = test_http_route();
-    assert!(
-        route.status_parents_json().is_empty(),
-        "no status -> no parents"
-    );
-
-    route.status = Some(HttpRouteStatus {
-        parents: vec![HttpRouteStatusParents {
-            controller_name: "epheo.eu/portail".to_string(),
-            parent_ref: HttpRouteStatusParentsParentRef {
-                name: "test-gw".to_string(),
-                section_name: Some("http".to_string()),
-                ..Default::default()
-            },
-            conditions: vec![],
-        }],
-    });
-
-    let via_full = serde_json::to_value(&route)
-        .unwrap()
-        .pointer("/status/parents")
-        .and_then(|v| v.as_array().cloned())
-        .unwrap();
-    assert_eq!(route.status_parents_json(), via_full);
-}
-
 // ---- Attachment: the table serves a route exactly where status attaches it ----
 
 use crate::routing::RouteTable;
