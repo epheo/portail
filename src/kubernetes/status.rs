@@ -214,6 +214,7 @@ pub(crate) fn listener_entry(
         "name": listener.name,
         "attachedRoutes": attached_routes,
         "supportedKinds": if ls.supported_kinds.is_empty()
+            && ls.accepted
             && ls.resolved_refs
             && super::reconciler::listener_is_served(listener)
         {

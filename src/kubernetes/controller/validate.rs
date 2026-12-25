@@ -382,7 +382,7 @@ pub(super) fn validate_gateway(
             ls.accepted = false;
             ls.accepted_reason = "UnsupportedValue".into();
             ls.accepted_message = "spec.tls.frontend asks for client certificates, which are not \
-                 supported: not served, rather than open to any client"
+                 supported: not served, rather than served without the check"
                 .into();
         } else if let Some(&reason) = conflicts.get(listener.name.as_str()) {
             let message = if reason == "ProtocolConflict" {
@@ -436,11 +436,12 @@ pub(super) fn validate_gateway(
 
         // A listener it cannot serve takes no kind at all
         // (TLSRouteListenerTerminateNotSupported), as no route attaches there.
-        let served: &[&str] = if listener_is_served(listener) {
-            status::route_kinds_for_protocol(&listener.protocol)
-        } else {
-            &[]
-        };
+        let served: &[&str] =
+            if listener_is_served(listener) && !wants_client_certs(gateway, listener) {
+                status::route_kinds_for_protocol(&listener.protocol)
+            } else {
+                &[]
+            };
         // Check allowedRoutes.kinds validity and compute supportedKinds
         if let Some(allowed_routes) = &listener.allowed_routes {
             if let Some(kinds) = &allowed_routes.kinds {

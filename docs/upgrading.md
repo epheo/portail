@@ -10,7 +10,7 @@
 
 ## From 0.4.0
 
-- An HTTPS listener whose Gateway sets a client certificate `validation` in `spec.tls.frontend` was served to any client. It is now `Accepted=False`, reason `UnsupportedValue`, and closed.
+- An HTTPS listener whose Gateway sets a client certificate `validation` in `spec.tls.frontend` was served to any client. It is now `Accepted=False`, reason `UnsupportedValue`, and closed, in mode `AllowInsecureFallback` too.
 - Find them first: `kubectl get gateways -A -o json | jq -r '.items[] | select(.spec.tls.frontend) | "\(.metadata.namespace)/\(.metadata.name)"'`.
 
 ## From 0.3.0

@@ -273,7 +273,7 @@ Kubernetes mode:
 - A `Conflicted` listener, not distinct from another on its port, is not served: nothing binds, no route attaches, and a parentRef naming it reports `NoMatchingParent`.
 - HTTPS and TLS listeners can share a port if their hostnames differ: one socket serves both, by SNI (see [Shared TLS Ports](#shared-tls-ports)). Any other two protocols on one port are `ProtocolConflict`.
 - A TLS listener is served in `Passthrough` mode only: TLSRoute is passthrough here, and an HTTPS listener terminates. A TLS listener in `Terminate` mode reports `Accepted=False` with reason `UnsupportedValue`, binds nothing and takes no route.
-- Client certificates (`spec.tls.frontend`) are not supported. The HTTPS listeners a `validation` applies to report `Accepted=False` with reason `UnsupportedValue`, bind nothing and take no route: served, they would be open to any client.
+- Client certificates (`spec.tls.frontend`) are not supported. The HTTPS listeners a `validation` applies to, whatever its `mode`, report `Accepted=False` with reason `UnsupportedValue`, bind nothing and take no route: served, they would skip the check.
 - `spec.tls.backend` is ignored: a backend that asks for a client certificate gets none.
 - A listener portail does not serve (an unsupported protocol, TLS `Terminate`, client certificates) conflicts with no other: it is rejected alone.
 - Equally specific matches go to the oldest route (`creationTimestamp`), then to the first by the string `{namespace}/{name}`: `a-b/c` comes before `a/z`.
