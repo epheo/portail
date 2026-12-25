@@ -485,8 +485,8 @@ impl Applier {
     /// Bring /readyz in line, up or down. Returns whether every required
     /// endpoint has a live accept loop.
     ///
-    /// Without a table each request is a 404: a rollout would replace pods
-    /// that serve with one that does not yet.
+    /// Without a table nothing is routed: a rollout would replace pods that
+    /// serve with one that does not yet.
     fn settle_readiness(&self, served: &Served) -> bool {
         let (live, endpoints) = {
             let dp = lock(&self.data_plane);
@@ -1206,30 +1206,49 @@ mod tests {
         });
     }
 
-    /// The listeners accept while the first table waits on DNS, and every
-    /// request is a 404 until it is there: /readyz says no. It said yes, and
-    /// a rollout replaced pods that served.
-    #[tokio::test]
-    async fn not_ready_before_the_first_table() {
+    /// A listener bound by a retry of the snapshot already served turns the
+    /// pod Ready, with no build to do it.
+    #[test]
+    fn a_retried_bind_turns_ready() {
+        alone("a_retried_bind_turns_ready", async {
+            let (mut applier, ready) = applier();
+            let (_, tcp) = free_ports();
+            let holder = std::net::TcpListener::bind(("0.0.0.0", tcp)).unwrap();
+            let snapshot = to_named(tcp, "127.0.0.1");
+            applier.apply(&snapshot).await;
+            assert!(!ready.load(Ordering::Acquire));
+            drop(holder);
+            applier.reapply(&snapshot).await;
+            assert!(ready.load(Ordering::Acquire));
+        });
+    }
+
+    /// The listeners accept while the first table waits on DNS, and nothing
+    /// is routed until it is there: /readyz says no. It said yes, and a
+    /// rollout replaced pods that served.
+    #[test]
+    fn not_ready_before_the_first_table() {
         static READY: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
         static SEEN: Mutex<Vec<bool>> = Mutex::new(Vec::new());
-        let (mut applier, ready) = applier();
-        READY.set(ready.clone()).unwrap();
-        applier.lookup = |_, _| {
-            let ready = READY.get().unwrap().load(Ordering::Acquire);
-            SEEN.lock().unwrap().push(ready);
-            crate::dns::at(&[1])
-        };
-        let (_, tcp) = free_ports();
+        alone("not_ready_before_the_first_table", async {
+            let (mut applier, ready) = applier();
+            READY.set(ready.clone()).unwrap();
+            applier.lookup = |_, _| {
+                let ready = READY.get().unwrap().load(Ordering::Acquire);
+                SEEN.lock().unwrap().push(ready);
+                crate::dns::at(&[1])
+            };
+            let (_, tcp) = free_ports();
 
-        applier.apply(&to_named(tcp, "a.svc")).await;
-        assert!(ready.load(Ordering::Acquire));
-        applier.apply(&to_named(tcp, "b.svc")).await;
-        assert!(ready.load(Ordering::Acquire));
-        applier.clear().await;
-        applier.apply(&to_named(tcp, "b.svc")).await;
-        assert!(ready.load(Ordering::Acquire));
-        assert_eq!(*SEEN.lock().unwrap(), [false, true, false]);
+            applier.apply(&to_named(tcp, "a.svc")).await;
+            assert!(ready.load(Ordering::Acquire));
+            applier.apply(&to_named(tcp, "b.svc")).await;
+            assert!(ready.load(Ordering::Acquire));
+            applier.clear().await;
+            applier.apply(&to_named(tcp, "b.svc")).await;
+            assert!(ready.load(Ordering::Acquire));
+            assert_eq!(*SEEN.lock().unwrap(), [false, true, false]);
+        });
     }
 
     fn snapshot_of(config: serde_json::Value) -> Snapshot {
