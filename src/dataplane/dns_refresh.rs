@@ -4,9 +4,10 @@
 //! backends' names resolve to. Headless pods come and go without any
 //! Gateway/Route/EndpointSlice change, so freshness is bounded by DNS, not the
 //! apiserver: this task asks again, on an interval, for each name the live table
-//! was built from, and builds and swaps a new table **only when a name's set of
-//! addresses changed**. A name DNS does not answer for keeps its last addresses
-//! (see [`Answers`]): an outage of DNS is not one of the backends.
+//! was built from, builds a new table when a name's set of addresses changed,
+//! and swaps it in **only when it dials other addresses**. A name DNS does not
+//! answer for keeps its last ones (see [`Answers`]): an outage of DNS is not one
+//! of the backends.
 //!
 //! It deliberately reuses the existing `Arc<ArcSwap<RouteTable>>` swap that
 //! already backs config reload - a DNS change triggers the same atomic swap an
@@ -28,7 +29,6 @@
 //! From two cells, a tick could pair an older config with a newer table and
 //! CAS a table built from the older config into place.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::core::BuildPolicy;
 use crate::config::PortailConfig;
-use crate::dns::{Answers, LookupError};
+use crate::dns::{Answers, Found, LookupError};
 use crate::logging::{debug, info, warn};
 use crate::metrics::METRICS;
 use crate::proxy::health::HealthRegistry;
@@ -51,16 +51,16 @@ pub struct Published {
 }
 
 impl Published {
-    /// Build `config`'s table, a name that `resolve` gets no answer for at
-    /// its `last` addresses. Blocks: DNS, and regex compilation.
+    /// Build `config`'s table, a name that gets no answer where `last` had
+    /// it. Blocks: DNS, and regex compilation.
     pub(super) fn build(
         config: Arc<PortailConfig>,
         last: &Answers,
-        resolve: impl Fn(&str, u16) -> Result<Vec<SocketAddr>, LookupError>,
+        lookup: impl Fn(&str, Option<&Found>) -> Result<Found, LookupError>,
     ) -> anyhow::Result<Self> {
         let mut answers = Answers::default();
         let table = config.build_route_table(BuildPolicy::Lenient, &mut |name, port| {
-            Ok(answers.ask(last, name, port, &resolve)?)
+            Ok(answers.ask(last, name, port, &lookup)?)
         })?;
         Ok(Self {
             config,
@@ -69,21 +69,31 @@ impl Published {
         })
     }
 
-    /// This config built on what DNS says now. `None`: every name has the
-    /// addresses it had, and nothing was built. Blocks, as
-    /// [`build`](Self::build) does.
+    /// This config on what DNS says now. `None`: every name has the
+    /// addresses it had, and nothing was built. This very table, when the
+    /// one built dials no other address. Blocks, as [`build`](Self::build).
     fn refreshed(
         &self,
-        resolve: impl Fn(&str, u16) -> Result<Vec<SocketAddr>, LookupError>,
+        lookup: impl Fn(&str, Option<&Found>) -> Result<Found, LookupError>,
     ) -> anyhow::Result<Option<Self>> {
-        let now = self.answers.again(resolve);
-        if now.same_sets(&self.answers) {
+        let answers = self.answers.again(lookup);
+        if answers.same_sets(&self.answers) {
             return Ok(None);
         }
-        Self::build(self.config.clone(), &Answers::default(), |name, port| {
-            now.get(name, port)
-        })
-        .map(Some)
+        let table = self
+            .config
+            .build_route_table(BuildPolicy::Lenient, &mut |name, port| {
+                Ok(answers.get(name, port)?)
+            })?;
+        Ok(Some(Self {
+            config: self.config.clone(),
+            table: if table.dials_as(&self.table) {
+                self.table.clone()
+            } else {
+                Arc::new(table)
+            },
+            answers: Arc::new(answers),
+        }))
     }
 }
 
@@ -135,7 +145,7 @@ pub fn spawn_dns_refresh(
             };
             let was = pair.clone();
             let refreshed =
-                tokio::task::spawn_blocking(move || was.refreshed(crate::dns::resolve)).await;
+                tokio::task::spawn_blocking(move || was.refreshed(crate::dns::lookup)).await;
             let built = match refreshed {
                 Ok(Ok(Some(built))) => built,
                 Ok(Ok(None)) => {
@@ -166,6 +176,7 @@ pub fn spawn_dns_refresh(
                     METRICS.dns_refresh_superseded_total.inc();
                     debug!("DNS refresh: an apply swapped concurrently; dropping re-resolved table")
                 }
+                SwapOutcome::Unchanged => METRICS.dns_refresh_unchanged_total.inc(),
             }
         }
     });
@@ -174,6 +185,8 @@ pub fn spawn_dns_refresh(
 /// Outcome of one DNS-refresh swap attempt.
 #[derive(Debug, PartialEq, Eq)]
 enum SwapOutcome {
+    /// The live table already dials these addresses: only the answers moved.
+    Unchanged,
     /// Re-resolved table installed.
     Swapped,
     /// A concurrent writer (the Applier) swapped first — re-resolve dropped.
@@ -193,6 +206,7 @@ fn apply_refresh(
     pair: &Arc<Published>,
     built: Published,
 ) -> SwapOutcome {
+    let same = Arc::ptr_eq(&pair.table, &built.table);
     let prev = routes.compare_and_swap(&pair.table, built.table.clone());
     if !Arc::ptr_eq(&pair.table, &prev) {
         return SwapOutcome::Superseded;
@@ -200,12 +214,17 @@ fn apply_refresh(
     // The next tick must compare against what is now live. An apply
     // that published since keeps its newer pair.
     published.compare_and_swap(&Some(pair.clone()), Some(Arc::new(built)));
-    SwapOutcome::Swapped
+    if same {
+        SwapOutcome::Unchanged
+    } else {
+        SwapOutcome::Swapped
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dns::{at, down};
 
     /// Two hostnames, each to its own Service.
     fn config() -> Arc<PortailConfig> {
@@ -223,26 +242,15 @@ mod tests {
         Arc::new(serde_json::from_value(config).unwrap())
     }
 
-    type Found = Result<Vec<SocketAddr>, LookupError>;
+    type Said = Result<Found, LookupError>;
 
-    /// DNS answering `a` for a.svc and `b` for b.svc.
-    fn dns(a: &'static [u8], b: &'static [u8]) -> impl Fn(&str, u16) -> Found {
-        move |name, port| {
-            let ips = if name == "a.svc" { a } else { b };
-            Ok(ips.iter().map(|&i| ([10, 0, 0, i], port).into()).collect())
-        }
+    /// DNS answering `a` for a.svc and `b` for b.svc, none for no address.
+    fn dns(a: &'static [u8], b: &'static [u8]) -> impl Fn(&str, Option<&Found>) -> Said {
+        move |name, _| at(if name == "a.svc" { a } else { b })
     }
 
-    fn down(_: &str, _: u16) -> Found {
-        Err(LookupError::NoAnswer("SERVFAIL".into()))
-    }
-
-    fn gone(_: &str, _: u16) -> Found {
-        Err(LookupError::NoAddress("NXDOMAIN".into()))
-    }
-
-    fn built(resolve: impl Fn(&str, u16) -> Found) -> Published {
-        Published::build(config(), &Answers::default(), resolve).unwrap()
+    fn built(lookup: impl Fn(&str, Option<&Found>) -> Said) -> Published {
+        Published::build(config(), &Answers::default(), lookup).unwrap()
     }
 
     /// Where `host`'s requests go, in address order.
@@ -304,9 +312,9 @@ mod tests {
         assert!(was.refreshed(down).unwrap().is_none());
 
         // One name unanswered, the other moved: only the other changes.
-        let half = |name: &str, port| match name {
-            "a.svc" => down(name, port),
-            _ => dns(&[], &[5])(name, port),
+        let half = |name: &str, last: Option<&Found>| match name {
+            "a.svc" => down(name, last),
+            _ => at(&[5]),
         };
         let now = was.refreshed(half).unwrap().unwrap();
         assert_eq!(
@@ -315,11 +323,47 @@ mod tests {
         );
         assert_eq!(backends(&now.table, "b.example"), ["10.0.0.5:8001"]);
 
-        let now = was.refreshed(gone).unwrap().unwrap();
+        let now = was.refreshed(dns(&[], &[])).unwrap().unwrap();
         assert!(backends(&now.table, "a.example").is_empty());
         // And back, once it has addresses again.
         let now = now.refreshed(dns(&[6], &[3])).unwrap().unwrap();
         assert_eq!(backends(&now.table, "a.example"), ["10.0.0.6:8001"]);
+    }
+
+    /// An ExternalName dials one address of its set: records that come and
+    /// go around it move nothing, and swap nothing.
+    #[test]
+    fn a_set_that_moves_around_the_address_dialed_swaps_nothing() {
+        let mut config = (*config()).clone();
+        let external = ("a.svc".to_string(), 8001);
+        config
+            .endpoint_overrides
+            .insert(external, vec![("a.example.org".to_string(), 443)]);
+        let one = |ips: &'static [u8]| {
+            move |name: &str, _: Option<&Found>| {
+                at(if name == "a.example.org" { ips } else { &[9] })
+            }
+        };
+        let was = Published::build(Arc::new(config), &Answers::default(), one(&[1, 2])).unwrap();
+        let picked = backends(&was.table, "a.example");
+        let (kept, other): (&[u8], &[u8]) = if picked == ["10.0.0.1:443"] {
+            (&[1], &[2])
+        } else {
+            (&[2], &[1])
+        };
+        let (published, routes, pair) = applied(was);
+
+        let now = pair.refreshed(one(kept)).unwrap().unwrap();
+        let outcome = apply_refresh(&published, &routes, &pair, now);
+        assert_eq!(outcome, SwapOutcome::Unchanged);
+        assert!(Arc::ptr_eq(&routes.load_full(), &pair.table));
+        // The answers moved on: the next refresh compares against them.
+        let pair = published.load_full().unwrap();
+        assert!(pair.refreshed(one(kept)).unwrap().is_none());
+
+        let now = pair.refreshed(one(other)).unwrap().unwrap();
+        let outcome = apply_refresh(&published, &routes, &pair, now);
+        assert_eq!(outcome, SwapOutcome::Swapped);
     }
 
     /// A config applied during an outage dials the names it shares with the

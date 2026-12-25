@@ -1,5 +1,7 @@
 use super::*;
 
+use super::build::resolve_socket_addrs;
+
 fn query_string_contains_param(query: &str, name: &str, value: &str) -> bool {
     find_query_param_value(query, name).is_some_and(|v| v == value)
 }
@@ -26,6 +28,15 @@ fn rule(path_type: PathMatchType, path: &str, backends: Vec<Backend>) -> HttpRou
     )
 }
 
+// --- STRICT_DNS multi-A resolution + refresh comparison ---------------------
+// Tests stay hermetic: IP literals only, never the system resolver.
+
+#[test]
+fn resolve_socket_addrs_ip_literal_is_single_and_resolver_free() {
+    let addrs = resolve_socket_addrs("192.168.1.1", 443).unwrap();
+    assert_eq!(addrs, vec!["192.168.1.1:443".parse().unwrap()]);
+}
+
 #[test]
 fn all_with_weight_ip_literal_yields_one_weighted_backend() {
     let backends = Backend::all_with_weight("10.0.0.5".to_string(), 8080, 3).unwrap();
@@ -34,6 +45,40 @@ fn all_with_weight_ip_literal_yields_one_weighted_backend() {
     assert_eq!(backends[0].weight, 3);
     // Original address is retained for TLS SNI.
     assert_eq!(backends[0].server_name, "10.0.0.5");
+}
+
+#[test]
+fn dials_as_compares_each_rules_addresses_whatever_their_order() {
+    let table = |a: &[u16], b: &[u16]| {
+        let mut t = RouteTable::new();
+        for (host, ports) in [("a", a), ("b", b)] {
+            let backends = ports.iter().map(|&p| backend(p)).collect();
+            t.add_http_route(host, rule(PathMatchType::Prefix, "/", backends));
+        }
+        t
+    };
+    let was = table(&[1, 2], &[3]);
+    assert!(was.dials_as(&table(&[2, 1], &[3])));
+    assert!(!was.dials_as(&table(&[1, 2, 4], &[3])));
+    assert!(!was.dials_as(&table(&[1, 4], &[3])));
+    // The same addresses overall, under other hosts.
+    assert!(!was.dials_as(&table(&[3], &[1, 2])));
+}
+
+#[test]
+fn dials_as_covers_l4_and_tls_backends() {
+    let table = |tcp: u16, udp: u16, tls: u16| {
+        let mut t = RouteTable::new();
+        t.add_tcp_route(7000, vec![backend(tcp)]);
+        t.add_udp_route(7000, vec![backend(udp)]);
+        t.add_tls_route(0, "svc.example.com", vec![backend(tls)]);
+        t
+    };
+    let was = table(1, 2, 3);
+    assert!(was.dials_as(&table(1, 2, 3)));
+    for other in [table(9, 2, 3), table(1, 9, 3), table(1, 2, 9)] {
+        assert!(!was.dials_as(&other));
+    }
 }
 
 #[test]

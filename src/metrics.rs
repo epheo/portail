@@ -89,7 +89,7 @@ metrics! {
     pool_stale_retries_total: "Requests replayed on a fresh connection after a pooled one died before answering",
     http_retries_total: "Attempts made again under a rule's retry, after a failed connect, a listed status or a backend timeout",
     udp_session_overflow_drops_total: "UDP datagrams dropped because their listener was at its session cap",
-    dns_lookup_failures_total: "Backend name lookups DNS did not answer, the name's last addresses kept",
+    dns_lookup_failures_total: "Backend name lookups DNS did not answer: a name keeps the addresses it had",
     dns_refresh_swaps_total: "DNS refresh passes that installed a changed backend set",
     dns_refresh_superseded_total: "DNS refresh passes dropped because an apply swapped concurrently",
     dns_refresh_unchanged_total: "DNS refresh passes with an unchanged backend set",

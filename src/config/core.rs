@@ -329,7 +329,9 @@ impl Resolver<'_, '_> {
 
 /// The address a one-target backend (an ExternalName endpoint) uses: a
 /// function of the address set, not of its order. A resolver that only
-/// reorders the set keeps the pick, whatever else rebuilds the table.
+/// reorders the set keeps the pick, so the refresh swaps nothing until the
+/// set changes. The resolver's first
+/// address changed with every reorder.
 /// Hashed with this process's own random keys rather than the smallest
 /// address: each pod still picks its own member of the set, as the
 /// resolver's rotation spread them before.
@@ -378,17 +380,19 @@ impl PortailConfig {
     /// Like [`Self::to_route_table`], but a route that fails its check, or a
     /// backendRef or mirror DNS cannot resolve, fails the build.
     pub fn to_route_table_strict(&self) -> Result<RouteTable> {
-        self.build_route_table(BuildPolicy::Strict, &mut |name, port| {
-            Ok(crate::dns::resolve(name, port)?)
-        })
+        self.build_route_table(
+            BuildPolicy::Strict,
+            &mut crate::routing::resolve_socket_addrs,
+        )
     }
 
     /// Convert configuration to RouteTable for runtime use. What cannot be
     /// built is left out (see [`BuildPolicy::Lenient`]).
     pub fn to_route_table(&self) -> Result<RouteTable> {
-        self.build_route_table(BuildPolicy::Lenient, &mut |name, port| {
-            Ok(crate::dns::resolve(name, port)?)
-        })
+        self.build_route_table(
+            BuildPolicy::Lenient,
+            &mut crate::routing::resolve_socket_addrs,
+        )
     }
 
     pub(crate) fn build_route_table(
@@ -875,7 +879,8 @@ fn rule_filters(
                 let https = resolver.app_protocol(backend) == Some("https");
                 // Copies go to one endpoint (HTTPRequestMirrorFilter.backendRef).
                 // The smallest address, not the resolver's first: records
-                // reordered between two builds would move the copies.
+                // reordered between lookups would change the table, and the
+                // refresh would swap on every tick.
                 let mut smallest: Option<(SocketAddr, Box<str>)> = None;
                 resolver.endpoints(
                     &backend.name,
@@ -2553,8 +2558,8 @@ mod tests {
         assert_eq!(live.backends.len(), 2);
     }
 
-    /// An apply rebuilds the table whatever DNS says: records it reorders
-    /// must not move a mirror.
+    /// The DNS refresh swaps a table that dials other addresses: a resolver
+    /// that only reorders a mirror's records must not move the mirror.
     #[test]
     fn a_mirror_keeps_its_address_when_dns_reorders_records() {
         let json = r#"{
@@ -2580,21 +2585,21 @@ mod tests {
         };
         let one = build([[10, 0, 0, 2], [10, 0, 0, 1]]);
         let other = build([[10, 0, 0, 1], [10, 0, 0, 2]]);
-        for table in [one, other] {
-            let rule = table
-                .find_http_route("m.example.com", "GET", "/", &[], "", 8080)
-                .unwrap();
-            assert!(
-                matches!(&rule.filters[..], [crate::routing::HttpFilter::RequestMirror { backend_addr, .. }]
-                    if *backend_addr == ([10, 0, 0, 1], 9999).into()),
-                "{:?}",
-                rule.filters
-            );
-        }
+        assert!(one.dials_as(&other));
+        let rule = one
+            .find_http_route("m.example.com", "GET", "/", &[], "", 8080)
+            .unwrap();
+        assert!(
+            matches!(&rule.filters[..], [crate::routing::HttpFilter::RequestMirror { backend_addr, .. }]
+                if *backend_addr == ([10, 0, 0, 1], 9999).into()),
+            "{:?}",
+            rule.filters
+        );
     }
 
-    /// An ExternalName endpoint once took the resolver's first address,
-    /// which moved with every reordered answer.
+    /// An ExternalName endpoint took the resolver's first address: an answer
+    /// that only reordered the set changed the table, and the DNS refresh
+    /// swapped it on most ticks.
     #[test]
     fn an_external_name_keeps_its_address_while_its_set_stands() {
         let json = r#"{
@@ -2632,6 +2637,7 @@ mod tests {
         for order in [[2, 3, 1], [3, 1, 2], [3, 2, 1]] {
             let reordered = build(&order);
             assert_eq!(picked(&reordered), picked(&table), "{order:?}");
+            assert!(reordered.dials_as(&table));
         }
 
         let std::net::IpAddr::V4(ip) = picked(&table).ip() else {
@@ -2643,6 +2649,7 @@ mod tests {
             .collect();
         let moved = build(&rest);
         assert_ne!(picked(&moved), picked(&table), "the picked address left");
+        assert!(!moved.dials_as(&table));
     }
 
     /// A mirror DNS cannot resolve used to fail the whole lenient build, so
