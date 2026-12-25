@@ -1133,7 +1133,14 @@ impl BackendSelector {
         let counter = self.next_counter(key);
         let index = if healthy_weight == total_weight || healthy_weight == 0 {
             // Every backend healthy, or panic routing over all of them.
-            let stride = slot_stride(backends, total_weight);
+            // All of weight 1, the common case, is told without a pass over
+            // them. Weights of 0 can make up the same total: picks then
+            // come in a row, shares still exact.
+            let stride = if total_weight == backends.len() as u64 {
+                1
+            } else {
+                slot_stride(backends, total_weight)
+            };
             nth_weighted(
                 backends,
                 counter.wrapping_mul(stride) % total_weight,
@@ -1188,7 +1195,7 @@ fn select_degraded(
     for b in backends {
         if !forwards(b) {
             rejected += b.weight as u64;
-        } else if b.weight > 0 && takes(b) {
+        } else if takes(b) {
             healthy += b.weight as u64;
         }
     }
@@ -1222,7 +1229,7 @@ fn nth_weighted(
 ) -> Option<usize> {
     let mut cumulative: u64 = 0;
     backends.iter().position(|b| {
-        if b.weight > 0 && counts(b) {
+        if counts(b) {
             cumulative += b.weight as u64;
         }
         cumulative > slot
