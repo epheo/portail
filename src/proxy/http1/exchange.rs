@@ -1020,11 +1020,13 @@ async fn forward_response_headers(
         !keep,
         scratch,
     );
+    // The references trade places, not the buffers: an idle connection gives
+    // up `scratch`, grown by a large request head, and keeps `filter_buf`.
+    let (mut headers, mut spare) = (scratch, filter_buf);
     for mods in resp_mods.iter().flatten() {
-        apply_response_header_mods(scratch, mods, filter_buf);
-        std::mem::swap(scratch, filter_buf);
+        apply_response_header_mods(headers, mods, spare);
+        std::mem::swap(&mut headers, &mut spare);
     }
-    let headers = scratch;
     // Last: the rule's CORS filter has the final word on these headers,
     // over the backend and over a header modifier.
     if !cors.is_empty() {
@@ -2315,6 +2317,57 @@ mod tests {
             );
             assert_eq!(seen.load(Ordering::SeqCst), usize::from(status == "200 OK"));
         }
+    }
+
+    /// The answer meets the modifiers of the backend that gave it, then the
+    /// rule's, then its CORS filter, whose word on the origin is final.
+    #[tokio::test]
+    async fn an_answer_meets_its_backends_filters_then_the_rules_then_cors() {
+        let set = |value: &str| {
+            serde_json::json!({"type": "ResponseHeaderModifier", "responseHeaderModifier": {"set": [
+                {"name": format!("X-{value}"), "value": value},
+                {"name": "X-Last", "value": value},
+                {"name": "Access-Control-Allow-Origin", "value": value},
+            ]}})
+        };
+        let (busy, _) = scripted(vec![Some(BUSY)]).await;
+        let (good, _) = scripted(vec![Some(OK)]).await;
+        let with = |backend: SocketAddr, name: &str| {
+            let mut backend = to(backend);
+            backend["filters"] = serde_json::json!([set(name)]);
+            backend
+        };
+        let rt = retrying(serde_json::json!({
+            "filters": [
+                {"type": "CORS", "cors": {"allowOrigins": ["https://app.test"]}},
+                set("rule"),
+            ],
+            "retry": {"codes": [503], "attempts": 1},
+            "backendRefs": [with(busy, "first"), with(good, "second")],
+        }));
+        let (mut client, _engine) = serve(rt);
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: a.test\r\nOrigin: https://app.test\r\n\r\n")
+            .await
+            .unwrap();
+        let out = response(&mut client).await;
+        assert!(out.starts_with("HTTP/1.1 200 "), "{out}");
+        let lines: Vec<&str> = out.lines().collect();
+        for (line, times) in [
+            ("X-second: second", 1),
+            ("X-first: first", 0),
+            ("X-rule: rule", 1),
+            ("X-Last: rule", 1),
+        ] {
+            let got = lines.iter().filter(|&&l| l == line).count();
+            assert_eq!(got, times, "{line} in {out}");
+        }
+        let lower = out.to_ascii_lowercase();
+        let origins: Vec<&str> = lower
+            .lines()
+            .filter_map(|l| l.strip_prefix("access-control-allow-origin: "))
+            .collect();
+        assert_eq!(origins, ["https://app.test"], "{out}");
     }
 
     /// Once part of the body is still the client's to send there is nothing
