@@ -29,7 +29,8 @@ pub struct Applier {
     data_plane: Arc<Mutex<DataPlane>>,
     routes: Arc<ArcSwap<RouteTable>>,
     perf: PerformanceConfig,
-    /// /readyz: the snapshot's endpoints have live accept loops.
+    /// /readyz: a table is published and the snapshot's endpoints have live
+    /// accept loops.
     ready: Arc<AtomicBool>,
     /// The last built config and the table built from it, for the DNS
     /// refresh to re-resolve. `None` until a table builds.
@@ -433,15 +434,7 @@ impl Applier {
             .last
             .clone()
             .filter(|applied| applied.fingerprint == fingerprint);
-        // Which listeners terminate nothing is the pass's to say: asked
-        // after it.
-        let is_ready = |dp: &Mutex<DataPlane>| {
-            let dp = lock(dp);
-            dp.is_ready_for_endpoints(&served.required(&dp))
-        };
-
-        if is_ready(&self.data_plane) {
-            self.ready.store(true, Ordering::Release);
+        if self.settle_readiness(served) {
             if let Some(applied) = &unchanged {
                 return DataPlaneState {
                     rebuilt: false,
@@ -452,18 +445,9 @@ impl Applier {
         }
 
         let bind_errors = self.ensure_listeners(&binds).await;
-        let ready = is_ready(&self.data_plane);
-        // Store the truth in BOTH directions: readiness must also drop when a
-        // required endpoint has no live accept loop and the rebind above failed,
-        // not only rise on success.
-        let was_ready = self.ready.swap(ready, Ordering::AcqRel);
-        if ready && !was_ready {
-            info!(
-                "Data plane ready: {} listener endpoint(s) live, {:.1}s after start",
-                served.required(&lock(&self.data_plane)).len(),
-                self.started.elapsed().as_secs_f32()
-            );
-        }
+        // Before the build, which may wait on DNS: a listener that failed to
+        // bind shows at once.
+        self.settle_readiness(served);
         if let Some(applied) = unchanged {
             return DataPlaneState {
                 rebuilt: false,
@@ -486,6 +470,7 @@ impl Applier {
             }
             Err(e) => Some(e.to_string()),
         };
+        self.settle_readiness(served);
         self.last = Some(Applied {
             fingerprint,
             build_error: build_error.clone(),
@@ -495,6 +480,30 @@ impl Applier {
             build_error,
             bind_errors,
         }
+    }
+
+    /// Bring /readyz in line, up or down. Returns whether every required
+    /// endpoint has a live accept loop.
+    ///
+    /// Without a table each request is a 404: a rollout would replace pods
+    /// that serve with one that does not yet.
+    fn settle_readiness(&self, served: &Served) -> bool {
+        let (live, endpoints) = {
+            let dp = lock(&self.data_plane);
+            // Which listeners terminate nothing is the last pass's to say.
+            let required = served.required(&dp);
+            (dp.is_ready_for_endpoints(&required), required.len())
+        };
+        let ready = live && self.published.load().is_some();
+        let was_ready = self.ready.swap(ready, Ordering::AcqRel);
+        if ready && !was_ready {
+            info!(
+                "Data plane ready: {} listener endpoint(s) live, {:.1}s after start",
+                endpoints,
+                self.started.elapsed().as_secs_f32()
+            );
+        }
+        live
     }
 
     /// Bind the data plane to `binds` (see [`Served::binds`]) and close what
@@ -1195,6 +1204,55 @@ mod tests {
             assert!(ready.load(Ordering::Acquire));
             assert!(!bindable(http) && !bindable(tcp));
         });
+    }
+
+    /// The listeners accept while the first table waits on DNS, and every
+    /// request is a 404 until it is there: /readyz says no. It said yes, and
+    /// a rollout replaced pods that served.
+    #[tokio::test]
+    async fn not_ready_before_the_first_table() {
+        static READY: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
+        static SEEN: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+        let (mut applier, ready) = applier();
+        READY.set(ready.clone()).unwrap();
+        applier.lookup = |_, _| {
+            let ready = READY.get().unwrap().load(Ordering::Acquire);
+            SEEN.lock().unwrap().push(ready);
+            crate::dns::at(&[1])
+        };
+        let (_, tcp) = free_ports();
+
+        applier.apply(&to_named(tcp, "a.svc")).await;
+        assert!(ready.load(Ordering::Acquire));
+        applier.apply(&to_named(tcp, "b.svc")).await;
+        assert!(ready.load(Ordering::Acquire));
+        applier.clear().await;
+        applier.apply(&to_named(tcp, "b.svc")).await;
+        assert!(ready.load(Ordering::Acquire));
+        assert_eq!(*SEEN.lock().unwrap(), [false, true, false]);
+    }
+
+    fn snapshot_of(config: serde_json::Value) -> Snapshot {
+        let gateway = GatewayRef {
+            namespace: "default".into(),
+            name: "gw".into(),
+            uid: "gw-uid".into(),
+            generation: 1,
+        };
+        Snapshot::from_config(gateway, serde_json::from_value(config).unwrap(), vec![])
+    }
+
+    /// A TCP listener on `port` whose route dials `backend`.
+    fn to_named(port: u16, backend: &str) -> Snapshot {
+        snapshot_of(serde_json::json!({
+            "gateway": {"name": "gw", "listeners": [
+                {"name": "tcp", "protocol": "TCP", "port": port},
+            ]},
+            "tcpRoutes": [{
+                "parentRefs": [{"name": "gw", "sectionName": "tcp"}],
+                "rules": [{"backendRefs": [{"name": backend, "port": 9}]}],
+            }],
+        }))
     }
 
     /// A newer controller's snapshot, with a field this data plane does not

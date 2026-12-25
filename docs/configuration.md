@@ -85,7 +85,7 @@ in standalone mode:
 - `GET /livez`: always `200` once the process is up. Liveness only: "should
   this process be restarted", never "is it ready".
 - `GET /readyz` (any non-metrics path): `200`, else `503`. A data plane: once
-  it applied a configuration and bound every listener of it; it stays `200`
+  it has a route table and bound every listener of its configuration; it stays `200`
   through `--shutdown-delay` after SIGTERM. Standalone: once its listener
   ports are bound. The controller: once its caches synced and its CA loaded,
   standbys included.
