@@ -78,18 +78,7 @@ fn lookup_in(
         // The hosts file has no absolute names.
         return ask(name, &[], &query);
     }
-    let steps = steps(resolv_conf, name);
-    let was = last.and_then(|last| Some((last, steps.iter().position(|s| *s == last.step)?)));
-    match was {
-        Some((last, at)) => {
-            let found = ask(&last.step, &last.addrs, &query)?;
-            // A wildcard domain late in the list answers for a Service that
-            // is missing: the Service has its name back once it answers.
-            let earlier = steps[..at].iter().find_map(|s| ask(s, &[], &query).ok());
-            Ok(earlier.unwrap_or(found))
-        }
-        None => walk(&steps, &query),
-    }
+    walk(&steps(resolv_conf, name), last, query)
 }
 
 fn in_hosts(hosts: &str, name: &str) -> bool {
@@ -102,9 +91,9 @@ fn in_hosts(hosts: &str, name: &str) -> bool {
 
 /// The absolute names `name` stands for under `resolv_conf`, in the order
 /// resolv.conf(5) has them asked.
-fn steps(resolv_conf: &str, name: &str) -> Vec<String> {
+fn steps(resolv_conf: &str, name: &str) -> Vec<Step> {
     if name.ends_with('.') {
-        return vec![name.to_string()];
+        return vec![Step::Bare(name.to_string())];
     }
     let (mut search, mut ndots) = (Vec::new(), 1);
     for line in resolv_conf.lines() {
@@ -127,12 +116,12 @@ fn steps(resolv_conf: &str, name: &str) -> Vec<String> {
             _ => {}
         }
     }
-    let bare = format!("{name}.");
-    let mut steps: Vec<String> = search
+    let bare = Step::Bare(format!("{name}."));
+    let mut steps: Vec<Step> = search
         .iter()
         .map(|suffix| match suffix.trim_matches('.') {
             "" => bare.clone(),
-            suffix => format!("{bare}{suffix}."),
+            suffix => Step::Searched(format!("{name}.{suffix}.")),
         })
         .collect();
     if name.matches('.').count() >= ndots {
@@ -145,30 +134,65 @@ fn steps(resolv_conf: &str, name: &str) -> Vec<String> {
     steps
 }
 
+/// An absolute name to ask for.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Step {
+    /// The name itself: where an external name is.
+    Bare(String),
+    /// The name under a suffix of the search list.
+    Searched(String),
+}
+
+impl Step {
+    fn name(&self) -> &str {
+        match self {
+            Self::Bare(name) | Self::Searched(name) => name,
+        }
+    }
+}
+
 type GaiError = (libc::c_int, String);
 
-/// The first of `steps` that has addresses. After one without an answer only
-/// the bare name is asked, as getaddrinfo does after a timeout: four steps of a
-/// silent server cost four of them, and an external name is a bare one.
+/// The first of `steps` that has addresses.
+///
+/// `last` is where the name was. Its step alone says whether the name is
+/// gone or unanswered. The steps before it are asked each time: a wildcard
+/// domain late in the list answers for a Service that is missing, and the
+/// Service must have its name back.
+///
+/// After a searched step without an answer no other is asked, but `last`'s and
+/// the bare name. getaddrinfo does the same after a timeout: a silent server
+/// costs two of them, not one per step.
 fn walk(
-    steps: &[String],
+    steps: &[Step],
+    last: Option<&Found>,
     query: impl Fn(&str, libc::c_int) -> Result<Vec<SocketAddr>, GaiError>,
 ) -> Result<Found, LookupError> {
+    let mut unanswered = None;
+    let mut gone = None;
     let mut none = LookupError::NoAddress("no name to ask for".to_string());
-    for (at, step) in steps.iter().enumerate() {
-        match ask(step, &[], &query) {
-            Err(why @ LookupError::NoAddress(_)) => none = why,
+    let mut search = true;
+    for step in steps {
+        let was = last.filter(|last| last.step == step.name());
+        let searched = matches!(step, Step::Searched(_));
+        if searched && !search && was.is_none() {
+            continue;
+        }
+        let had = was.map_or(&[][..], |was| &was.addrs);
+        match ask(step.name(), had, &query) {
             Err(why @ LookupError::NoAnswer(_)) => {
-                // The one that every other starts with.
-                let bare = steps[at + 1..]
-                    .iter()
-                    .find(|bare| step.starts_with(bare.as_str()));
-                return bare.and_then(|bare| ask(bare, &[], &query).ok()).ok_or(why);
+                if was.is_some() {
+                    return Err(why);
+                }
+                search &= !searched;
+                unanswered.get_or_insert(why);
             }
+            Err(why) if was.is_some() => gone = Some(why),
+            Err(why) => none = why,
             found => return found,
         }
     }
-    Err(none)
+    Err(gone.or(unanswered).unwrap_or(none))
 }
 
 /// The addresses of `step`, which had `had`. A family that gets no answer
@@ -200,7 +224,11 @@ fn ask(
             Ok(more) => addrs.extend(more),
             Err((libc::EAI_NODATA | libc::EAI_NONAME, _)) => {}
             Err((_, e)) => {
-                addrs.extend(had.iter().filter(|addr| of_family(addr)));
+                let kept: Vec<_> = had.iter().filter(|addr| of_family(addr)).collect();
+                if !kept.is_empty() {
+                    note_kept(step, kept.len(), &e);
+                }
+                addrs.extend(kept);
                 unanswered = Some(LookupError::NoAnswer(why(&e)));
             }
         }
@@ -214,6 +242,14 @@ fn ask(
         step: step.to_string(),
         addrs,
     })
+}
+
+fn note_kept(name: &str, addrs: usize, why: &str) {
+    METRICS.dns_answers_kept_total.inc();
+    warn!(
+        "No DNS answer for backend {}, its last {} address(es) kept: {}",
+        name, addrs, why
+    );
 }
 
 /// getaddrinfo(3) itself: std's `ToSocketAddrs` does not give its error code.
@@ -286,13 +322,7 @@ impl Answers {
             let was = last.found(name);
             let mut said = lookup(name, was);
             if let (Err(LookupError::NoAnswer(why)), Some(was)) = (&said, was) {
-                METRICS.dns_answers_kept_total.inc();
-                warn!(
-                    "No DNS answer for backend {}, its last {} address(es) kept: {}",
-                    name,
-                    was.addrs.len(),
-                    why
-                );
+                note_kept(name, was.addrs.len(), why);
                 said = Ok(was.clone());
             }
             self.0.insert(name.to_string(), said);
@@ -375,6 +405,12 @@ mod tests {
 
     type Said = Result<Vec<SocketAddr>, GaiError>;
 
+    /// The names of [`steps`].
+    fn step_names(resolv_conf: &str, name: &str) -> Vec<String> {
+        let steps = steps(resolv_conf, name);
+        steps.iter().map(|s| s.name().to_string()).collect()
+    }
+
     fn addrs(of: &[&str]) -> Vec<SocketAddr> {
         of.iter().map(|a| a.parse().unwrap()).collect()
     }
@@ -409,7 +445,7 @@ mod tests {
     #[test]
     fn a_name_is_asked_for_in_resolv_confs_order() {
         assert_eq!(
-            steps(POD, NAME),
+            step_names(POD, NAME),
             [
                 "web.prod.svc.ns.svc.cluster.local.",
                 "web.prod.svc.svc.cluster.local.",
@@ -425,12 +461,15 @@ mod tests {
             "search old older\ndomain corp ignored\noptions ndots:9 ndots:",
             "search corp . corp\noptions ndots:0",
         ] {
-            assert_eq!(steps(conf, NAME), bare_first, "{conf:?}");
+            assert_eq!(step_names(conf, NAME), bare_first, "{conf:?}");
         }
         // The root in the list is the bare name.
-        assert_eq!(steps("search . corp\noptions ndots:99", NAME), bare_first);
-        assert_eq!(steps("", "host"), ["host."]);
-        assert_eq!(steps(POD, "api.example.org."), ["api.example.org."]);
+        assert_eq!(
+            step_names("search . corp\noptions ndots:99", NAME),
+            bare_first
+        );
+        assert_eq!(step_names("", "host"), ["host."]);
+        assert_eq!(step_names(POD, "api.example.org."), ["api.example.org."]);
     }
 
     #[test]
@@ -497,9 +536,10 @@ mod tests {
     fn only_the_step_that_had_a_name_speaks_for_it() {
         let was = was(&[V4]);
         let cluster = |code| {
-            walked(Some(&was), move |step, _| {
-                assert_eq!(step, CLUSTER, "no other step is asked");
-                err(code)
+            walked(Some(&was), move |step, _| match step {
+                CLUSTER => err(code),
+                BARE if code == libc::EAI_NONAME => err(libc::EAI_AGAIN),
+                _ => err(libc::EAI_NONAME),
             })
         };
         for code in [libc::EAI_AGAIN, libc::EAI_FAIL, libc::EAI_SYSTEM] {
@@ -530,6 +570,78 @@ mod tests {
         }
         let back = look(Some(&wildcard), Ok(addrs(&[V4])));
         assert_eq!(back, was(&[V4]));
+    }
+
+    /// The wildcard's own DNS failing must not hold the name there.
+    #[test]
+    fn a_name_leaves_a_silent_step_for_an_earlier_one() {
+        let bare = Found {
+            step: BARE.into(),
+            addrs: addrs(&["10.9.9.9:0"]),
+        };
+        let said = walked(Some(&bare), |step, _| match step {
+            CLUSTER => Ok(addrs(&[V4])),
+            BARE => err(libc::EAI_AGAIN),
+            _ => err(libc::EAI_NONAME),
+        });
+        assert_eq!(said, Ok(addrs(&[V4])));
+    }
+
+    /// Gone from its step, a name is found at a later one at once.
+    #[test]
+    fn a_name_moves_to_a_later_step() {
+        let said = walked(Some(&was(&[V4])), |step, _| match step {
+            BARE => Ok(addrs(&[V6])),
+            _ => err(libc::EAI_NONAME),
+        });
+        assert_eq!(said, Ok(addrs(&[V6])));
+    }
+
+    /// An external name behind a silent cluster zone costs one timeout, not
+    /// one per search step, on a first walk and on each refresh.
+    #[test]
+    fn a_silent_zone_is_asked_once() {
+        let bare = Found {
+            step: BARE.into(),
+            addrs: addrs(&[V4]),
+        };
+        for last in [None, Some(&bare)] {
+            let silent = std::cell::Cell::new(0);
+            let said = walked(last, |step, _| {
+                if step == BARE {
+                    return Ok(addrs(&[V4]));
+                }
+                silent.set(silent.get() + 1);
+                err(libc::EAI_AGAIN)
+            });
+            assert_eq!(said, Ok(addrs(&[V4])));
+            assert_eq!(silent.get(), 1);
+        }
+    }
+
+    /// With a low ndots the bare name comes first: an upstream that does not
+    /// answer for it must not hide the Service.
+    #[test]
+    fn a_first_walk_goes_past_a_silent_bare_name() {
+        let conf = POD.replace("ndots:5", "ndots:2");
+        let said = lookup_in(NAME, None, "", &conf, |step, _| match step {
+            CLUSTER => Ok(addrs(&[V4])),
+            BARE => err(libc::EAI_AGAIN),
+            _ => err(libc::EAI_NONAME),
+        });
+        assert_eq!(said, Ok(was(&[V4])));
+    }
+
+    /// `a.` starts `a.b.` too, and is a search step all the same.
+    #[test]
+    fn a_suffix_is_not_taken_for_the_bare_name() {
+        let conf = "search a.b a\noptions ndots:5";
+        let said = lookup_in(NAME, None, "", conf, |step, _| match step {
+            "web.prod.svc.a.b." => err(libc::EAI_AGAIN),
+            BARE => Ok(addrs(&[V4])),
+            _ => panic!("{step} asked after a failure"),
+        });
+        assert_eq!(said.unwrap().addrs, addrs(&[V4]));
     }
 
     #[test]
