@@ -1,9 +1,9 @@
 //! What follows from which Gateways are ours: GatewayClass status
 //! (Accepted, observedGeneration, supportedFeatures) on every class naming
-//! this controller, and the removal of the status we wrote on routes,
-//! policies and ListenerSets for Gateways no longer ours. The leader writes, and only what
-//! differs from the store. No finalizer: `gateway-exists-finalizer` is
-//! optional in the spec.
+//! this controller, and the removal of the status we wrote: on routes and
+//! policies for Gateways no longer ours, on ListenerSets for Gateways gone.
+//! The leader writes, and only what differs from the store. No finalizer:
+//! `gateway-exists-finalizer` is optional in the spec.
 
 use std::sync::Arc;
 use std::time::Duration;

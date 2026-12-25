@@ -177,7 +177,7 @@ pub(crate) struct Observed {
     field: ListField,
     pub namespace: String,
     pub name: String,
-    resource_version: Option<String>,
+    pub resource_version: Option<String>,
     entries: Vec<Value>,
 }
 

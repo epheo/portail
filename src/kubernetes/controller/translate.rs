@@ -446,3 +446,42 @@ pub(crate) async fn translate(
         statuses,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::testkit::{self, CONTROLLER};
+    use super::*;
+
+    /// A judged policy is written once, from the copy judged: an edit since
+    /// then refuses it. One that left the Gateway is written while it holds our
+    /// entry.
+    #[test]
+    fn a_policy_is_observed_once_as_it_was_judged() {
+        let policy = |name: &str, target: &str, version: &str, controller: &str| {
+            let mut policy = testkit::rate_limit_policy(name, target);
+            policy.metadata.resource_version = Some(version.into());
+            let entry = testkit::status_entry(controller, "gw", "ancestorRef");
+            let status = serde_json::json!({ "ancestors": [entry] });
+            policy.status = Some(serde_json::from_value(status).unwrap());
+            Arc::new(policy)
+        };
+        let judged = [policy("judged", "gw", "1", CONTROLLER)];
+        let store = [
+            policy("judged", "gw", "2", CONTROLLER),
+            policy("left", "gw2", "3", CONTROLLER),
+            policy("theirs", "gw2", "4", "example.com/other"),
+        ];
+        let owner = Owner {
+            controller: CONTROLLER,
+            gw_name: "gw",
+            gw_ns: "default",
+            sets: &[],
+        };
+        let observed = observed_policies(&judged, &store, &owner);
+        let seen: Vec<_> = observed
+            .iter()
+            .map(|o| (o.name.as_str(), o.resource_version.as_deref()))
+            .collect();
+        assert_eq!(seen, [("judged", Some("1")), ("left", Some("3"))]);
+    }
+}

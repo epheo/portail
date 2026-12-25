@@ -302,6 +302,7 @@ A ListenerSet adds listeners to a Gateway from another object, often another nam
 - A set's status: `Accepted=False` with `NotAllowed` when its Gateway does not admit it, `ListenersNotValid` when none of its listeners is accepted with its references resolved; `Programmed` once its valid listeners are.
 - The Gateway counts its accepted sets in `status.attachedListenerSets`.
 - A set whose Gateway is deleted goes back to the CRD's own status, `Waiting for controller`.
+- A set whose Gateway is another controller's keeps the status portail last wrote until that controller writes its own.
 - Without the ListenerSet CRD installed, Gateways are served without sets.
 
 ## HTTPRoute Rules
