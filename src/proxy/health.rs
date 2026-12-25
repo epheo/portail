@@ -188,11 +188,11 @@ impl HealthRegistry {
             let was_unhealthy = entry.status.load(Ordering::Acquire) != STATUS_HEALTHY;
             if was_unhealthy || entry.consecutive_failures.load(Ordering::Relaxed) > 0 {
                 entry.consecutive_failures.store(0, Ordering::Relaxed);
-                entry.status.store(STATUS_HEALTHY, Ordering::Release);
-                if was_unhealthy {
+                // Swapped: of several successes at once, one is the recovery.
+                if entry.status.swap(STATUS_HEALTHY, Ordering::AcqRel) != STATUS_HEALTHY {
                     crate::metrics::METRICS.backends_recovered_total.inc();
+                    info!("Backend {} recovered (passive success)", addr);
                 }
-                info!("Backend {} recovered (passive success)", addr);
             }
         }
         // Not registered = was always healthy, nothing to reset.
@@ -203,7 +203,10 @@ impl HealthRegistry {
     /// Returns `true` if the caller should spawn a recovery probe via
     /// [`HealthRegistry::spawn_probe`]. Separating the decision from the
     /// spawn keeps this method synchronous and trivially testable.
-    pub fn record_failure(&self, addr: SocketAddr) -> bool {
+    ///
+    /// `why` goes in the line that names the ejection: the caller's own is
+    /// throttled, and another backend's may have taken its place.
+    pub fn record_failure(&self, addr: SocketAddr, why: &dyn std::fmt::Display) -> bool {
         let entry = self
             .backends
             .entry(addr)
@@ -215,7 +218,8 @@ impl HealthRegistry {
         }
 
         let new_count = entry.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
-        warn!("Backend {} failure #{}", addr, new_count);
+        // A warning per request here is a flood.
+        debug!("Backend {} failure #{}: {}", addr, new_count, why);
 
         if new_count >= FAILURE_THRESHOLD {
             // Transition HEALTHY → UNHEALTHY if not already done.
@@ -236,8 +240,8 @@ impl HealthRegistry {
                     .backends_marked_unhealthy_total
                     .inc();
                 warn!(
-                    "Backend {} marked UNHEALTHY after {} consecutive failures",
-                    addr, new_count
+                    "Backend {} marked UNHEALTHY after {} consecutive failures, the last: {}",
+                    addr, new_count, why
                 );
             }
 
@@ -427,7 +431,7 @@ mod tests {
         let r = HealthRegistry::new();
         let a = addr(8081);
         for _ in 0..(FAILURE_THRESHOLD - 1) {
-            assert!(!r.record_failure(a));
+            assert!(!r.record_failure(a, &"refused"));
         }
         assert!(r.is_healthy(&a));
     }
@@ -437,11 +441,11 @@ mod tests {
         let r = HealthRegistry::new();
         let a = addr(8082);
         for _ in 0..(FAILURE_THRESHOLD - 1) {
-            r.record_failure(a);
+            r.record_failure(a, &"refused");
         }
         assert!(r.is_healthy(&a));
 
-        let should_spawn = r.record_failure(a);
+        let should_spawn = r.record_failure(a, &"refused");
         assert!(!r.is_healthy(&a));
         // Exactly one caller should win the probe CAS
         assert!(should_spawn);
@@ -453,10 +457,10 @@ mod tests {
         let a = addr(8083);
         // Cross the threshold
         for _ in 0..(FAILURE_THRESHOLD - 1) {
-            r.record_failure(a);
+            r.record_failure(a, &"refused");
         }
-        let first = r.record_failure(a); // crosses threshold, CAS wins
-        let second = r.record_failure(a); // status already PROBING, CAS fails
+        let first = r.record_failure(a, &"refused"); // crosses threshold, CAS wins
+        let second = r.record_failure(a, &"refused"); // status already PROBING, CAS fails
         assert!(first);
         assert!(!second);
     }
@@ -465,8 +469,8 @@ mod tests {
     fn test_success_resets_failure_count() {
         let r = HealthRegistry::new();
         let a = addr(8084);
-        r.record_failure(a);
-        r.record_failure(a);
+        r.record_failure(a, &"refused");
+        r.record_failure(a, &"refused");
         // Below threshold — still healthy
         assert!(r.is_healthy(&a));
 
@@ -488,7 +492,7 @@ mod tests {
             !r.tracked.load(Ordering::Relaxed),
             "a success alone tracks nothing"
         );
-        r.record_failure(a);
+        r.record_failure(a, &"refused");
         assert!(r.tracked.load(Ordering::Relaxed));
         r.prune(&RouteTable::new());
         assert!(!r.tracked.load(Ordering::Relaxed));
@@ -517,7 +521,7 @@ mod tests {
             })
         };
         let writer = racer(|r| {
-            r.record_failure(addr(8087));
+            r.record_failure(addr(8087), &"refused");
         });
         let pruner = racer(|r| r.prune(&RouteTable::new()));
         for _ in 0..ROUNDS {
@@ -623,9 +627,9 @@ mod tests {
     /// Mark `a` unhealthy and win the probe CAS, as a connection would.
     fn park(r: &HealthRegistry, a: SocketAddr) {
         for _ in 0..(FAILURE_THRESHOLD - 1) {
-            r.record_failure(a);
+            r.record_failure(a, &"refused");
         }
-        assert!(r.record_failure(a));
+        assert!(r.record_failure(a, &"refused"));
     }
 
     fn tcp_table(ports: &[u16]) -> RouteTable {

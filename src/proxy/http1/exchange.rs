@@ -16,9 +16,9 @@ use super::body::{
 };
 use super::reply::send_error_response;
 use super::{keep_open, ConnectionState, DrainWatch};
-use crate::logging::{debug, warn};
+use crate::logging::debug;
 use crate::metrics::METRICS;
-use crate::proxy::backend_pool::ConnectError;
+use crate::proxy::backend_pool::{warn_throttled, ConnectError};
 use crate::proxy::chunked::ChunkedStream;
 use crate::proxy::deadline::{clamp_to_deadline, deadline_after, within};
 use crate::proxy::http_filters::{
@@ -27,7 +27,6 @@ use crate::proxy::http_filters::{
     response_header_mods, sanitize_response_headers, ForwardedLines, HeaderModifications,
     OriginForm,
 };
-use crate::proxy::relay;
 use crate::proxy::request_processor::{client_done, ClientSent, RequestMeta};
 use crate::proxy::tls::Connection;
 use crate::proxy::upstream::response::{
@@ -401,7 +400,7 @@ pub(super) async fn proxy_http_request(
                 match tokio::time::timeout(remaining, relay_fut()).await {
                     Ok(r) => r?,
                     Err(_) => {
-                        warn!(
+                        warn_throttled!(
                             "Request body relay to backend {} exceeded request timeout",
                             backend_addr
                         );
@@ -425,7 +424,7 @@ pub(super) async fn proxy_http_request(
             RequestBody::Refused | RequestBody::BackendGone => (None, None, true),
             incomplete => {
                 if let RequestBody::Broken = incomplete {
-                    warn!(
+                    warn_throttled!(
                         "Rejecting request with malformed chunked body to backend {}",
                         backend_addr
                     );
@@ -524,9 +523,9 @@ pub(super) async fn proxy_http_request(
                 }
                 HeaderPhase::Unanswered => {
                     if answered_early {
-                        warn!("Backend {} stopped taking the request body", backend_addr);
+                        warn_throttled!("Backend {} stopped taking the request body", backend_addr);
                     } else {
-                        warn!("Backend {} closed without answering", backend_addr);
+                        warn_throttled!("Backend {} closed without answering", backend_addr);
                     }
                     state.refused(502);
                     send_error_response(client, 502, &state.cors_lines).await?;
@@ -550,7 +549,7 @@ pub(super) async fn proxy_http_request(
                 }
             }
             client.flush().await?;
-            relay::both_ways(&mut *client, &mut backend, state.idle_body_timeout).await;
+            state.tunnel = Some(backend);
             return Ok((false, None, backend_addr));
         }
 
@@ -579,7 +578,7 @@ pub(super) async fn proxy_http_request(
                 {
                     Ok(r) => r,
                     Err(_) => {
-                        warn!(
+                        warn_throttled!(
                             "Response body from backend {} ran past the rule's timeout; resetting client connection",
                             backend_addr
                         );
@@ -613,7 +612,7 @@ pub(super) async fn proxy_http_request(
                 return Ok((false, None, backend_addr));
             }
             Ok(BodyEnd::Broken) => {
-                warn!(
+                warn_throttled!(
                     "Backend {} sent malformed chunked framing; resetting client connection",
                     backend_addr
                 );
@@ -644,7 +643,7 @@ pub(super) async fn proxy_http_request(
         // The client connection stays open: the excess never reached it. Closing
         // it would let a backend padding with a stray CRLF close every client.
         if framing.overshoot {
-            warn!(
+            warn_throttled!(
                 "Backend {} sent bytes past the response framing end; excess dropped, not pooling connection",
                 backend_addr
             );
@@ -841,8 +840,8 @@ async fn send_request_with_retry(
             );
         }
         Err(e) => {
-            warn!("Backend {} send failed: {}", backend_addr, e);
-            fail_send(state, backend_ref, client).await?;
+            warn_throttled!("Backend {} send failed: {}", backend_addr, e);
+            fail_send(state, backend_ref, client, &e).await?;
             return Ok(None);
         }
     }
@@ -902,29 +901,31 @@ async fn resend_on_fresh(
             return Ok(None);
         }
         Ok(Err(e2)) => {
-            warn!(
+            warn_throttled!(
                 "Backend {} fresh-conn acquire failed after pool retry: {}",
-                backend_addr, e2
+                backend_addr,
+                e2
             );
-            fail_connect(state, backend_ref, client, 502, again).await?;
+            fail_connect(state, backend_ref, client, 502, &e2, again).await?;
             return Ok(None);
         }
         Err(_) => {
-            warn!(
+            warn_throttled!(
                 "Backend {} fresh-conn acquire timeout after pool retry",
                 backend_addr
             );
-            fail_connect(state, backend_ref, client, 504, again).await?;
+            fail_connect(state, backend_ref, client, 504, &"connect timeout", again).await?;
             return Ok(None);
         }
     };
     if let Err(e2) = write_with_tail(&mut backend, &mut state.scratch_buf, headers_len, body).await
     {
-        warn!(
+        warn_throttled!(
             "Backend {} send failed on fresh conn after pool retry: {}",
-            backend_addr, e2
+            backend_addr,
+            e2
         );
-        fail_send(state, backend_ref, client).await?;
+        fail_send(state, backend_ref, client, &e2).await?;
         return Ok(None);
     }
     Ok(Some(backend))
@@ -982,7 +983,7 @@ async fn forward_response_headers(
     let read = match read {
         Some(Ok(read)) => read,
         Some(Err(e)) => {
-            warn!("Backend response head failed: {}", e);
+            warn_throttled!("Backend response head failed: {}", e);
             send_error_response(client, 502, cors).await?;
             return Ok(HeaderPhase::ErrorSent(502));
         }
@@ -995,7 +996,7 @@ async fn forward_response_headers(
     let (resp_header_end, head, cuts) = match read {
         HeadRead::Head(end, head, cuts) => (end, head, cuts),
         HeadRead::Malformed => {
-            warn!("Backend sent a response head with ambiguous framing; rejecting");
+            warn_throttled!("Backend sent a response head with ambiguous framing; rejecting");
             send_error_response(client, 502, cors).await?;
             return Ok(HeaderPhase::ErrorSent(502));
         }
@@ -1018,7 +1019,7 @@ async fn forward_response_headers(
     // A 101 nobody asked for would turn the client connection into an
     // unframed tunnel; refuse it while the client wire is still clean.
     if framing.status == 101 && !expect_upgrade {
-        warn!("Backend sent 101 without an upgrade request; rejecting");
+        warn_throttled!("Backend sent 101 without an upgrade request; rejecting");
         send_error_response(client, 502, cors).await?;
         return Ok(HeaderPhase::ErrorSent(502));
     }
@@ -1917,9 +1918,12 @@ mod tests {
             assert_eq!(send_errors, 1, "from_pool={from_pool}");
             // One failure was recorded: the rest of the threshold trips it.
             for _ in 2..crate::proxy::health::FAILURE_THRESHOLD {
-                assert!(!state.health.record_failure(addr));
+                assert!(!state.health.record_failure(addr, &"refused"));
             }
-            assert!(state.health.record_failure(addr), "from_pool={from_pool}");
+            assert!(
+                state.health.record_failure(addr, &"refused"),
+                "from_pool={from_pool}"
+            );
         }
         let scrape = crate::metrics::render(true);
         let series = format!("portail_upstream_send_errors_total{{backend=\"{addr}\"}} 2\n");
@@ -1948,6 +1952,63 @@ mod tests {
         client.shutdown().await.unwrap();
         let ended = tokio::time::timeout(IDLE * 10, task).await;
         assert!(ended.is_ok(), "tunnel pinned after the client's FIN");
+    }
+
+    /// A tunnel held the table it was routed by: each change of the routes
+    /// left one more in memory, for as long as a WebSocket lived.
+    #[tokio::test]
+    async fn a_tunnel_does_not_hold_its_route_table() {
+        let (addr, _rx) = backend(SWITCHED).await;
+        let state = conn_state(routes(addr), false);
+        let table = Arc::clone(&state.routes);
+        let old = Arc::downgrade(&table.load_full());
+        let (mut client, _task) = serve_state(state);
+        client.write_all(UPGRADE).await.unwrap();
+        client
+            .read_exact(&mut vec![0u8; SWITCHED.len()])
+            .await
+            .unwrap();
+        table.store(Arc::new(RouteTable::new()));
+        let freed = async {
+            while old.strong_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        };
+        let freed = tokio::time::timeout(Duration::from_secs(4), freed).await;
+        assert!(freed.is_ok(), "held by the tunnel");
+    }
+
+    /// With every backend down, requests go on dialing: each logged two
+    /// lines, and a client picks how many it sends.
+    #[tokio::test]
+    async fn a_dead_backend_does_not_log_per_request() {
+        use crate::proxy::test_util::{in_own_process, Captured};
+        if !in_own_process(module_path!(), "a_dead_backend_does_not_log_per_request") {
+            return;
+        }
+        let (log, _subscriber) = Captured::warnings();
+        let (_held, refusing) = refusing_backend();
+        let health = conn_state(RouteTable::new(), false).health;
+        for _ in 0..50 {
+            let mut state = conn_state(routes(refusing), false);
+            state.health = Arc::clone(&health);
+            let (mut client, _task) = serve_state(state);
+            let out = exchange(&mut client, GET_A).await;
+            assert!(out.starts_with("HTTP/1.1 502 "), "{out}");
+        }
+        let log = log.text();
+        let with = |part: &str| log.lines().filter(|l| l.contains(part)).collect::<Vec<_>>();
+        assert_eq!(
+            with(&format!("{refusing} connect failed")).len(),
+            1,
+            "{log}"
+        );
+        // Its own line may be another backend's: this one says why too.
+        let [ejected] = with("marked UNHEALTHY")[..] else {
+            panic!("{log}");
+        };
+        assert!(ejected.contains("refused"), "{ejected}");
+        assert!(!log.contains("failure #"), "{log}");
     }
 
     #[tokio::test]

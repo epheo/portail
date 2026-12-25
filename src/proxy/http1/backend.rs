@@ -14,7 +14,7 @@ use anyhow::Result;
 
 use super::reply::send_error_response;
 use super::ConnectionState;
-use crate::logging::warn;
+use crate::proxy::backend_pool::warn_throttled;
 use crate::proxy::backend_pool::{log_local_exhaustion, ConnectError};
 use crate::proxy::deadline::within;
 use crate::proxy::health::HealthRegistry;
@@ -31,6 +31,7 @@ pub(super) async fn fail_connect(
     backend_ref: &crate::routing::Backend,
     client: &mut Connection,
     code: u16,
+    why: &(dyn std::fmt::Display + Sync),
     again: &mut super::exchange::Again<'_>,
 ) -> Result<()> {
     let label = backend_metric_label(backend_ref);
@@ -49,10 +50,10 @@ pub(super) async fn fail_connect(
         _ => again.after_refusal(),
     };
     if asked {
-        note_failure(state, backend_ref);
+        note_failure(state, backend_ref, why);
         return Ok(());
     }
-    fail_backend(state, client, backend_ref, code).await
+    fail_backend(state, client, backend_ref, code, why).await
 }
 
 /// A request that failed to send on a freshly connected backend conn: a
@@ -62,10 +63,12 @@ pub(super) async fn fail_send(
     state: &mut ConnectionState,
     backend_ref: &crate::routing::Backend,
     client: &mut Connection,
+    why: &(dyn std::fmt::Display + Sync),
 ) -> Result<()> {
     crate::metrics::record_backend_send_error(&backend_metric_label(backend_ref));
     state.listener_stats.upstream_send_errors.inc();
-    fail_backend(state, client, backend_ref, 502).await
+    let why = format!("send failed: {why}");
+    fail_backend(state, client, backend_ref, 502, &why).await
 }
 
 /// Record a backend failure (spawning a health probe if this newly trips the
@@ -76,16 +79,21 @@ async fn fail_backend(
     client: &mut Connection,
     backend_ref: &crate::routing::Backend,
     code: u16,
+    why: &(dyn std::fmt::Display + Sync),
 ) -> Result<()> {
-    note_failure(state, backend_ref);
+    note_failure(state, backend_ref, why);
     state.refused(code);
     send_error_response(client, code, &state.cors_lines).await
 }
 
 /// One more failure against the backend's health, and a probe once that
 /// ejects it.
-fn note_failure(state: &ConnectionState, backend_ref: &crate::routing::Backend) {
-    if state.health.record_failure(backend_ref.socket_addr) {
+fn note_failure(
+    state: &ConnectionState,
+    backend_ref: &crate::routing::Backend,
+    why: &dyn std::fmt::Display,
+) {
+    if state.health.record_failure(backend_ref.socket_addr, why) {
         HealthRegistry::spawn_probe(
             Arc::clone(&state.health),
             backend_ref.socket_addr,
@@ -164,13 +172,13 @@ pub(super) async fn connect_to_backend(
             Ok(None)
         }
         Some(Err(e)) => {
-            warn!("Backend {} connect failed: {}", backend_addr, e);
-            fail_connect(state, backend_ref, client, 502, again).await?;
+            warn_throttled!("Backend {} connect failed: {}", backend_addr, e);
+            fail_connect(state, backend_ref, client, 502, &e, again).await?;
             Ok(None)
         }
         None => {
-            warn!("Backend {} connect timeout", backend_addr);
-            fail_connect(state, backend_ref, client, 504, again).await?;
+            warn_throttled!("Backend {} connect timeout", backend_addr);
+            fail_connect(state, backend_ref, client, 504, &"connect timeout", again).await?;
             Ok(None)
         }
     }

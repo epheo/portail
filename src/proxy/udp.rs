@@ -21,7 +21,9 @@ use tokio_util::task::AbortOnDropHandle;
 use crate::config::PerformanceConfig;
 use crate::logging::{debug, info, warn};
 use crate::metrics::METRICS;
-use crate::proxy::backend_pool::{log_local_exhaustion, out_of_fds_or_memory, LogThrottle};
+use crate::proxy::backend_pool::{
+    log_local_exhaustion, out_of_fds_or_memory, warn_throttled, LogThrottle,
+};
 use crate::proxy::health::HealthRegistry;
 use crate::proxy::request_processor::{analyze_udp_request, RoutingResult};
 use crate::routing::{BackendSelector, RouteTable};
@@ -263,7 +265,7 @@ impl Sessions {
                     Ok(RoutingResult::UdpForward { backend_addr }) => Some((backend_addr, slot)),
                     Ok(_) => return,
                     Err(e) => {
-                        warn!("UDP routing error for port {}: {}", self.server_port, e);
+                        warn_throttled!("UDP routing error for port {}: {}", self.server_port, e);
                         return;
                     }
                 }

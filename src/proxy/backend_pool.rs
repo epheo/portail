@@ -299,6 +299,24 @@ impl LogThrottle {
     }
 }
 
+/// `warn!` for what a request can set off, at most once per window from
+/// each place it is written: a client picks how often it asks. The line
+/// names the backend it met; the count it carries covers every one.
+macro_rules! warn_throttled {
+    ($fmt:literal $(, $arg:expr)* $(,)?) => {{
+        static THROTTLE: $crate::proxy::backend_pool::LogThrottle =
+            $crate::proxy::backend_pool::LogThrottle::new();
+        if let Some(suppressed) = THROTTLE.admit_now() {
+            $crate::logging::warn!(
+                concat!($fmt, "; {} more since the last such line, any backend")
+                $(, $arg)*,
+                suppressed
+            );
+        }
+    }};
+}
+pub(crate) use warn_throttled;
+
 /// A failure that repeats as often as its trigger does (every connect out of
 /// fds, every datagram from a spoofed source): one line per window keeps the
 /// log from flooding while it lasts, and is still seen within seconds.

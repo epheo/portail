@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
-use crate::logging::warn;
+use crate::proxy::backend_pool::warn_throttled;
 use crate::proxy::http_parser::{is_forwarding_claim, StripSpans};
 use crate::routing::{Backend, HttpFilter, HttpHeader, HttpRouteRule, URLRewritePath};
 
@@ -627,7 +627,7 @@ pub(crate) fn dispatch_mirrors(filters: &[HttpFilter], head: &[u8], body: &[u8])
         let permit = match MIRROR_PERMITS.try_acquire() {
             Ok(p) => p,
             Err(_) => {
-                warn!("mirror capacity exhausted, shedding mirror to {}", addr);
+                warn_throttled!("mirror capacity exhausted, shedding mirror to {}", addr);
                 continue;
             }
         };
@@ -653,7 +653,7 @@ pub(crate) fn dispatch_mirrors(filters: &[HttpFilter], head: &[u8], body: &[u8])
             .await;
 
             if result.is_err() {
-                warn!("mirror dispatch to {} timed out", addr);
+                warn_throttled!("mirror dispatch to {} timed out", addr);
             }
         });
     }

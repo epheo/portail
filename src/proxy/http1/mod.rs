@@ -28,7 +28,7 @@ use crate::proxy::http_parser::{find_header_end, has_header_end};
 use crate::proxy::listener::{tcp_keepalive, ServeConfig};
 use crate::proxy::method::{is_method_byte, MAX_METHOD_LEN};
 use crate::proxy::proxy_protocol;
-use crate::proxy::relay::handle_tcp_connection;
+use crate::proxy::relay::{self, handle_tcp_connection};
 use crate::proxy::request_processor::{
     analyze_request, is_http_request, LocalReply, RoutingResult,
 };
@@ -169,6 +169,10 @@ pub(crate) struct ConnectionState {
     /// closing reply has nothing to linger for. Reset as each request
     /// starts: nothing is known yet of its client.
     pub(crate) client_done: bool,
+    /// The backend that took an upgrade. The caller tunnels, not the
+    /// exchange: a tunnel lives for days, and the exchange borrows from the
+    /// route table, which every later one would then outlive.
+    tunnel: Option<Connection>,
     /// `reset_on_drop` armed the client: the close must not undo it. Kept
     /// here rather than read back off the socket, a syscall every close
     /// would pay.
@@ -217,6 +221,7 @@ impl ConnectionState {
             linger: Linger::No,
             upload_cut: None,
             client_done: false,
+            tunnel: None,
             reset: false,
         }
     }
@@ -578,6 +583,12 @@ async fn serve_http(
                         client, buf, framing, backend, rule, &meta, state, timer,
                     )
                     .await?;
+                    if let Some(backend) = state.tunnel.take() {
+                        drop(route_table);
+                        relay::both_ways(&mut *client, backend, state.idle_body_timeout).await;
+                        crate::access_log::emit(access, state.last_status, Some(backend_addr));
+                        return Ok(Handoff::Close);
+                    }
                     if !meta.is_upgrade {
                         crate::metrics::REQUEST_DURATION.observe(request_started.elapsed());
                     }
