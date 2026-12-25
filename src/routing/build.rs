@@ -32,6 +32,7 @@ impl ListenerScope {
             })
             .collect();
         rule.total_weight = cumulative;
+        rule.slot_stride = super::slot_stride(&rule.backends, cumulative);
 
         let host_lower = route_host.to_ascii_lowercase();
 

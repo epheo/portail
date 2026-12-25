@@ -61,6 +61,14 @@ fn dials_as_compares_each_rules_addresses_whatever_their_order() {
     assert!(was.dials_as(&table(&[2, 1], &[3])));
     assert!(!was.dials_as(&table(&[1, 2, 4], &[3])));
     assert!(!was.dials_as(&table(&[1, 4], &[3])));
+    // The same addresses, shared out anew among the refs of a rule.
+    let shared = |weights: [u32; 3]| {
+        let mut t = RouteTable::new();
+        let backends = (1..).zip(weights).map(|(p, w)| weighted(p, w)).collect();
+        t.add_http_route("a", rule(PathMatchType::Prefix, "/", backends));
+        t
+    };
+    assert!(!shared([1, 1, 2]).dials_as(&shared([2, 1, 1])));
     // The same addresses overall, under other hosts.
     assert!(!was.dials_as(&table(&[3], &[1, 2])));
 }
@@ -849,6 +857,125 @@ fn test_l4_weighted_selection() {
         None,
         "weight-0 backend must get no traffic"
     );
+}
+
+/// A Service of ten pods and one of nine at the same weight: 9 and 10 per
+/// pod. Each gets its exact share, and none several requests in a row.
+#[test]
+fn a_heavy_weight_is_not_sent_in_a_burst() {
+    let backends: Vec<Backend> = (0..19)
+        .map(|i| weighted(8000 + i, if i < 10 { 9 } else { 10 }))
+        .collect();
+    let mut rt = RouteTable::new();
+    rt.add_http_route("a.test", rule(PathMatchType::Prefix, "/", backends.clone()));
+    let r = rt
+        .find_http_route("a.test", "GET", "/", &[], "", 0)
+        .unwrap();
+    let health = crate::proxy::health::HealthRegistry::new();
+    let selector = BackendSelector::new();
+    let http = |_| selector.select_healthy_weighted_backend(r, &health);
+    let l4 = |_| {
+        let picked = selector.select_l4_backend(1, &backends, &health)?;
+        backends
+            .iter()
+            .position(|b| b.socket_addr == picked.socket_addr)
+    };
+    let picks: [Vec<usize>; 2] = [
+        (0..180).map(http).map(Option::unwrap).collect(),
+        (0..180).map(l4).map(Option::unwrap).collect(),
+    ];
+    for picks in picks {
+        for (i, backend) in backends.iter().enumerate() {
+            let got = picks.iter().filter(|&&p| p == i).count();
+            assert_eq!(got, backend.weight as usize, "backend {i}");
+        }
+        assert!(picks.windows(2).all(|w| w[0] != w[1]), "{picks:?}");
+    }
+}
+
+/// With a pod down, the others still take turns: refs of 97, 89 and 83 pods
+/// at one weight sent 5000 requests in a row to one pod.
+#[test]
+fn an_unhealthy_backend_brings_no_burst() {
+    let pods = [13u16, 11, 9, 7];
+    let backends: Vec<Backend> = pods
+        .iter()
+        .flat_map(|&n| std::iter::repeat_n(9009 / u32::from(n), n.into()))
+        .zip(8000..)
+        .map(|(weight, port)| weighted(port, weight))
+        .collect();
+    let health = crate::proxy::health::HealthRegistry::new();
+    mark_unhealthy(&health, 8000);
+    let selector = BackendSelector::new();
+    let healthy: u32 = backends[1..].iter().map(|b| b.weight).sum();
+    let picks: Vec<u16> = (0..healthy)
+        .map(|_| selector.select_l4_backend(1, &backends, &health).unwrap())
+        .map(|b| b.socket_addr.port())
+        .collect();
+    assert!(picks.windows(2).all(|w| w[0] != w[1]));
+    for b in &backends[1..] {
+        let port = b.socket_addr.port();
+        let got = picks.iter().filter(|&&p| p == port).count();
+        assert_eq!(got, b.weight as usize, "{port}");
+    }
+}
+
+/// An invalid ref's share is exact and spaced out, a pod down or all of
+/// them: it answered 1287 requests in a row. The others still take turns.
+#[test]
+fn an_invalid_refs_share_is_spaced_with_a_backend_down() {
+    for all_down in [false, true] {
+        // Refs of 13, 11 and 9 pods and the invalid one, at one weight.
+        let mut backends = vec![Backend::rejecting(1287)];
+        for (n, weight) in [(13, 99), (11, 117), (9, 143)] {
+            for _ in 0..n {
+                backends.push(weighted(8000 + backends.len() as u16, weight));
+            }
+        }
+        let health = crate::proxy::health::HealthRegistry::new();
+        let down = if all_down { backends.len() } else { 2 };
+        for b in &backends[1..down] {
+            mark_unhealthy(&health, b.socket_addr.port());
+        }
+        let selector = BackendSelector::new();
+        let up: u32 = if all_down { 3 * 1287 } else { 3 * 1287 - 99 };
+        let picks: Vec<usize> = (0..4 * 1287 * 5)
+            .map(|_| {
+                let b = selector.select_l4_backend(1, &backends, &health).unwrap();
+                backends.iter().position(|o| std::ptr::eq(o, b)).unwrap()
+            })
+            .collect();
+        let refused = picks.iter().filter(|&&p| p == 0).count();
+        assert_eq!(refused, 1287 * 5);
+        assert!(
+            picks.windows(2).all(|w| w[0] != w[1]),
+            "all down: {all_down}"
+        );
+        let sent: Vec<usize> = picks.iter().copied().filter(|&p| p != 0).collect();
+        assert!(
+            sent.windows(2).all(|w| w[0] != w[1]),
+            "all down: {all_down}"
+        );
+        for (i, b) in backends.iter().enumerate().skip(1) {
+            let got = sent.iter().filter(|&&p| p == i).count() as f64;
+            let share = if !all_down && i == 1 {
+                0.0
+            } else {
+                f64::from(b.weight) / f64::from(up)
+            };
+            let want = share * sent.len() as f64;
+            assert!((got - want).abs() <= want * 0.01, "{i}: {got} for {want}");
+        }
+    }
+}
+
+#[test]
+fn a_slot_stride_visits_every_slot() {
+    for total in 2..500 {
+        let stride = slot_stride(&[weighted(1, total as u32)], total);
+        assert_eq!(gcd(stride, total), 1, "{stride} of {total}");
+    }
+    assert_eq!(slot_stride(&[weighted(1, 0)], 0), 1);
 }
 
 #[test]
