@@ -7,6 +7,7 @@
 - Remove it by hand, `kubectl patch gatewayclass <name> --subresource=status --type=json -p '[{"op":"remove","path":"/status/conditions/<index>"}]'`, or edit the class so the older controller rewrites its conditions.
 - 0.3.0 and older watch TLSRoute, TCPRoute and UDPRoute at alpha versions: downgrading to one needs the experimental channel's CRDs, the only ones that still serve them.
 - An older controller ignores GRPCRoute and ListenerSet: their traffic stops, and their statuses stay as last written.
+- 0.4.0 and older set a Gateway with no `replicas` back to one pod, whatever an autoscaler made it: write `replicas` first.
 
 ## From 0.4.0
 
@@ -18,6 +19,7 @@
 - Where two entries of a `set` name one header, in any case, the first counts. HTTP/1 sent both, gRPC the last. Two of `Host` were refused, and still are by an older data plane: upgrade it before writing them.
 - A rule's `timeouts.backendRequest` runs to the answer's last byte. It stopped at the first: a download or a stream that outlasts it is now cut. Raise it there, or unset it.
 - `backendRequest: 0s` is no limit. It meant the default, 30 s to the first byte.
+- A Gateway with no `replicas` in its GatewayParameters may be scaled by an autoscaler: the controller set it back to 1. It also no longer undoes a scale to 0.
 - A request mirror's backend now does its work: its connection closed as soon as the copy was sent, and many servers cancel a request then. Expect more load on it, and its answers' bytes, dropped, on the data plane's network.
 - An HTTP/1.0 client asking for keep-alive gets `Connection: close` and the close: a connection per request. It was left open without being told.
 - An error a backend answers before it has the whole request body goes to the client at once, and the upload stops there. It waited for the upload's end. A backend that sends an error's head and still reads the rest before its body is cut short. HTTP/1 closes the connection after it, HTTP/2 the stream.

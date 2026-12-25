@@ -35,7 +35,6 @@ metadata:
     name: public
     uid: public-uid
 spec:
-  replicas: 1
   selector:
     matchLabels:
       portail.epheo.eu/gateway: public
@@ -119,6 +118,13 @@ spec:
           type: RuntimeDefault
       serviceAccountName: portail-public
       terminationGracePeriodSeconds: 40
+      topologySpreadConstraints:
+      - labelSelector:
+          matchLabels:
+            portail.epheo.eu/gateway: public
+        maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
       volumes:
       - name: controller-token
         projected:

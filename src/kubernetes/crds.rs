@@ -139,8 +139,8 @@ pub struct GatewayParametersSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provisioning: Option<Provisioning>,
 
-    /// Data-plane pods (Managed). Default 1; static `networks[].ips`
-    /// require 1.
+    /// Data-plane pods (Managed). Unset: one, or what an autoscaler sets;
+    /// set, the controller holds it. Static `networks[].ips` require 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
     pub replicas: Option<i32>,

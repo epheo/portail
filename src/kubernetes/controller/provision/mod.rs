@@ -1014,7 +1014,7 @@ mod tests {
     fn params(replicas: i32, service_type: ServiceType) -> Params {
         Params {
             provisioning: Provisioning::Managed,
-            replicas,
+            replicas: Some(replicas),
             image: "ghcr.io/epheo/portail:test".into(),
             resources: Default::default(),
             worker_threads: None,

@@ -161,13 +161,14 @@ pub struct ControllerArgs {
     )]
     pub sync_peer_connections: usize,
 
-    /// Polls one Gateway's data planes may hold at once
+    /// Polls each Gateway's data planes are sure to hold at once
     ///
-    /// Each data-plane pod holds one. Over this a poll is answered 503 at
-    /// once: pods anyone with that namespace's admin can start on the
-    /// Gateway's ServiceAccount never take other Gateways' connections.
-    /// Held polls still take the controller's 1024: 128 Gateways at their
-    /// cap fill it, so whoever creates Gateways bounds them.
+    /// Each data-plane pod holds one. More come out of a reserve of 256 that
+    /// all Gateways share; with it taken, a poll is answered 503 at once.
+    /// Pods anyone with a namespace's admin can start on its Gateway's
+    /// ServiceAccount take that reserve at most. Held polls still take the
+    /// controller's 1024: 96 Gateways at their share and the reserve fill
+    /// it, so whoever creates Gateways bounds them.
     #[arg(
         long,
         value_name = "N",
@@ -195,9 +196,9 @@ pub struct ControllerArgs {
 /// the apiserver), and no single pod holds the whole cap of 1024.
 pub const DEFAULT_SYNC_PEER_CONNECTIONS: usize = 32;
 
-/// `--sync-gateway-polls`' default: a Gateway's replicas, twice over for a
-/// rollout, with room; 128 Gateways at the cap fill the controller's 1024
-/// connections.
+/// `--sync-gateway-polls`' default: a small Gateway's replicas, twice over
+/// for a rollout, with room; 96 Gateways at it, and the reserve for larger
+/// ones, fill the controller's 1024 connections.
 pub const DEFAULT_SYNC_GATEWAY_POLLS: usize = 8;
 
 /// Where a data plane reads the controller CA's PEM when

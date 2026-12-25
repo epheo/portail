@@ -89,8 +89,6 @@ pub(crate) struct SyncServer {
     /// Open connections by peer IP, and the most one may hold.
     peer_connections: Mutex<HashMap<IpAddr, usize>>,
     per_peer: usize,
-    /// The polls one Gateway's data planes may hold at once.
-    per_gateway: usize,
     body_reads: Semaphore,
     /// The pods whose body is being read.
     body_readers: Mutex<std::collections::HashSet<InstanceId>>,
@@ -99,8 +97,8 @@ pub(crate) struct SyncServer {
 
 impl SyncServer {
     /// `per_peer`: the open connections one peer IP may hold
-    /// (`--sync-peer-connections`); `per_gateway`: the polls one Gateway's
-    /// data planes may hold at once (`--sync-gateway-polls`).
+    /// (`--sync-peer-connections`); `per_gateway`: the polls each Gateway's
+    /// data planes are sure of (`--sync-gateway-polls`).
     pub(crate) fn new(
         ctx: Arc<ControllerCtx>,
         auth: Authenticator,
@@ -137,12 +135,11 @@ impl SyncServer {
             ctx,
             auth,
             signer,
-            holds: Holds::default(),
+            holds: Holds::new(per_gateway, connections / 4),
             lapses,
             connections: Arc::new(Semaphore::new(connections)),
             peer_connections: Mutex::default(),
             per_peer,
-            per_gateway,
             body_reads: Semaphore::new(MAX_BODY_READS),
             body_readers: Mutex::default(),
             shutdown,
@@ -320,9 +317,9 @@ impl SyncServer {
         instance: &InstanceId,
         peer: IpAddr,
     ) -> Response<Full<Bytes>> {
-        let Some(hold) = self.holds.begin(key, instance, self.per_gateway) else {
+        let Some(hold) = self.holds.begin(key, instance) else {
             METRICS.sync_throttled_total.inc();
-            return unavailable("this Gateway holds its share of polls");
+            return unavailable("this Gateway holds its share of polls, and the spare is taken");
         };
         // Held polls count against their Gateway, not their address: those
         // through the apiserver all share one, and one namespace's pods
@@ -500,20 +497,25 @@ fn not_signed(error: &str) -> Response<Full<Bytes>> {
 }
 
 /// One held poll per instance: a data plane asks again when its report
-/// changes, and the poll it gave up on would otherwise hold to expiry. A
-/// Gateway's instances hold at most `per_gateway` at once: pods minted on its
-/// ServiceAccount, by whoever administers its namespace, would otherwise
-/// take every connection the controller has.
-#[derive(Default)]
+/// changes, and the poll it gave up on would otherwise hold to expiry.
+///
+/// A Gateway's instances are sure of `per_gateway` at once, and more come out
+/// of `spare`, one reserve for every Gateway: pods minted on a ServiceAccount
+/// by whoever administers its namespace then take that reserve at most, while
+/// a Gateway scaled past its share is not refused in a quiet cluster.
 struct Holds {
     state: Mutex<HoldState>,
     next: AtomicU64,
+    per_gateway: usize,
+    spare: usize,
 }
 
 #[derive(Default)]
 struct HoldState {
     by_instance: HashMap<InstanceId, (u64, CancellationToken)>,
     by_gateway: HashMap<GatewayKey, usize>,
+    /// The polls past their Gateway's share, over all Gateways.
+    past_share: usize,
 }
 
 struct Hold<'a> {
@@ -525,22 +527,30 @@ struct Hold<'a> {
 }
 
 impl Holds {
-    /// `None` when `gateway` holds `per_gateway` polls of other instances.
-    fn begin(
-        &self,
-        gateway: &GatewayKey,
-        instance: &InstanceId,
-        per_gateway: usize,
-    ) -> Option<Hold<'_>> {
+    fn new(per_gateway: usize, spare: usize) -> Self {
+        Self {
+            state: Mutex::default(),
+            next: AtomicU64::default(),
+            per_gateway,
+            spare,
+        }
+    }
+
+    /// `None` when other instances hold `gateway`'s share and the spare is
+    /// taken.
+    fn begin(&self, gateway: &GatewayKey, instance: &InstanceId) -> Option<Hold<'_>> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let superseded = CancellationToken::new();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if !state.by_instance.contains_key(instance) {
-            let held = state.by_gateway.entry(gateway.clone()).or_insert(0);
-            if *held >= per_gateway {
-                return None;
+            let held = state.by_gateway.get(gateway).copied().unwrap_or(0);
+            if held >= self.per_gateway {
+                if state.past_share >= self.spare {
+                    return None;
+                }
+                state.past_share += 1;
             }
-            *held += 1;
+            state.by_gateway.insert(gateway.clone(), held + 1);
         }
         let previous = state
             .by_instance
@@ -567,11 +577,14 @@ impl Drop for Hold<'_> {
             .is_some_and(|(id, _)| *id == self.id)
         {
             state.by_instance.remove(&self.instance);
-            if let Some(held) = state.by_gateway.get_mut(&self.gateway) {
-                *held -= 1;
-                if *held == 0 {
-                    state.by_gateway.remove(&self.gateway);
-                }
+            let held = state.by_gateway.get(&self.gateway).copied().unwrap_or(0);
+            if held > self.holds.per_gateway {
+                state.past_share -= 1;
+            }
+            if held > 1 {
+                state.by_gateway.insert(self.gateway.clone(), held - 1);
+            } else {
+                state.by_gateway.remove(&self.gateway);
             }
         }
     }
@@ -2657,12 +2670,52 @@ mod tests {
         }
     }
 
-    /// A Gateway's data planes hold its share of polls at most: another
-    /// pod's poll is refused at once, a pod holding already may ask again,
-    /// and a poll answered frees its place.
+    /// Past its share a Gateway takes from the spare, and never what other
+    /// Gateways are sure of.
+    #[test]
+    fn the_spare_is_shared_and_no_gateways_share_is_taken() {
+        let holds = Holds::new(2, 3);
+        let gateway = |n: u32| GatewayKey::new("default", format!("gw-{n}"));
+        let begin =
+            |gw: u32, pod: u32| holds.begin(&gateway(gw), &InstanceId(format!("pod-{gw}-{pod}")));
+        let mut big: Vec<_> = (0..5).map(|pod| begin(1, pod).expect("spare")).collect();
+        assert!(begin(1, 5).is_none(), "share and spare are taken");
+        let other: Vec<_> = (0..2)
+            .map(|pod| begin(2, pod).expect("its share"))
+            .collect();
+        assert!(begin(2, 2).is_none(), "no spare is left");
+        drop(big.pop());
+        let past = begin(2, 2).expect("the spare is free again");
+        assert!(begin(1, 5).is_none());
+        drop((big, other, past));
+        let state = holds.state.lock().unwrap();
+        assert_eq!((state.past_share, state.by_gateway.len()), (0, 0));
+    }
+
+    /// A Gateway scaled past its share is not refused in a quiet cluster.
+    #[tokio::test(start_paused = true)]
+    async fn a_poll_past_the_share_is_held_out_of_the_spare() {
+        let f = Arc::new(fixture_holding(|_| {}, 1).await);
+        let v1 = f.publish(1);
+        for n in 1..=2 {
+            polled(&f, n, &v1).await;
+        }
+        let (first, past) = (hold(&f, 1, &v1), hold(&f, 2, &v1));
+        settle().await;
+        assert!(!first.is_finished() && !past.is_finished(), "both hold");
+        let v2 = f.publish(2);
+        assert_eq!(version_of(past.await.unwrap()).await, v2);
+        first.await.unwrap();
+        assert_eq!(f.server.holds.state.lock().unwrap().past_share, 0);
+    }
+
+    /// A Gateway's data planes hold its share of polls, with no spare left:
+    /// another pod's poll is refused at once, a pod holding already may ask
+    /// again, and a poll answered frees its place.
     #[tokio::test(start_paused = true)]
     async fn a_gateway_holds_its_share_of_polls() {
         let f = Arc::new(fixture_holding(|_| {}, 2).await);
+        f.server.holds.state.lock().unwrap().past_share = MAX_CONNECTIONS / 4;
         let v1 = f.publish(1);
         for n in 1..=3 {
             polled(&f, n, &v1).await;
