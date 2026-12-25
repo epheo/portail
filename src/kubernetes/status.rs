@@ -465,15 +465,17 @@ where
         .map_or(Write::Failed, |_| Write::Patched)
 }
 
-/// Whether `set` holds a status this controller wrote. A ListenerSet's
-/// status names no controller: only its field manager tells.
+/// Whether `set` holds a status written by portail, this install or another
+/// of the cluster: a ListenerSet's status names no controller, and every
+/// install has one field manager.
 pub(crate) fn holds_our_status(set: &ListenerSet) -> bool {
     set.managed_fields().iter().any(is_our_status)
 }
 
-/// Whether a managedFields entry is this controller's, on a status.
+/// Whether a managedFields entry is portail's apply of a status.
 pub(crate) fn is_our_status(entry: &ManagedFieldsEntry) -> bool {
     entry.manager.as_deref() == Some(FIELD_MANAGER)
+        && entry.operation.as_deref() == Some("Apply")
         && entry.subresource.as_deref() == Some("status")
 }
 

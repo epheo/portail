@@ -71,6 +71,12 @@ impl Departures {
         // A permit is kept while a pass runs: the next one sees the change.
         self.0.notify_one();
     }
+
+    /// Whether the class pass was woken since last asked.
+    #[cfg(test)]
+    pub(crate) fn woken(&self) -> bool {
+        self.0.notified().now_or_never().is_some()
+    }
 }
 
 /// Write class status and drop departed Gateways' entries on each item of
@@ -185,7 +191,7 @@ fn is_gone(ctx: &ControllerCtx, classes: &[Arc<GatewayClass>], parent: Parent<'_
 
 /// Remove what this controller wrote for departed Gateways and ListenerSets:
 /// its route parents and policy ancestors, and the status of sets left
-/// without a Gateway of ours. Returns false when a write failed.
+/// without a Gateway. Returns false when a write failed.
 async fn remove_departed(ctx: &ControllerCtx) -> bool {
     let classes = ctx.cache.gateway_classes.state();
     let gone = |parent: Parent<'_>| is_gone(ctx, &classes, parent);
@@ -215,12 +221,13 @@ async fn remove_departed(ctx: &ControllerCtx) -> bool {
         ok &= write != Write::Failed;
     }
     for set in cache.listener_sets.all_unrecorded() {
-        let orphan = gateway_of(&set).is_none_or(|(namespace, name)| {
-            gone(Parent {
-                kind: "Gateway",
-                namespace,
-                name,
-            })
+        // Only when there is no Gateway: one of another class may be another
+        // install's of this controller, whose status looks like ours.
+        let orphan = gateway_of(&set).is_none_or(|(ns, name)| {
+            cache
+                .gateways
+                .get(&ObjectRef::new(name).within(ns))
+                .is_none()
         });
         if orphan && status::holds_our_status(&set) {
             let write = status::release_listener_set_status(&ctx.client, &set).await;
@@ -243,6 +250,7 @@ fn collect<K: StatusList>(
             .filter(|parent| gone(*parent))
             .map(|parent| parent.to_string())
             .collect();
+        parents.sort();
         parents.dedup();
         if !parents.is_empty() {
             out.push((object.observed(), parents.join(", ")));
@@ -697,6 +705,13 @@ mod tests {
         .unwrap()
     }
 
+    /// A set of ours whose parentRef no longer names a Gateway: `gw` exists.
+    fn naming_a_service(name: &str) -> gateway_api::listenersets::ListenerSet {
+        let mut set = listener_set(name, "gw", FIELD_MANAGER);
+        set.spec.parent_ref.kind = Some("Service".into());
+        set
+    }
+
     /// A route named `name` with our entry for ListenerSet `set`.
     fn route_on_set(name: &str, set: &str) -> HttpRoute {
         let mut entry = testkit::status_entry(CONTROLLER, set, "parentRef");
@@ -719,21 +734,23 @@ mod tests {
             sets,
             listener_set("orphan", "deleted-gw", "example.com/other"),
         );
-        for set in ["live", "orphan", "deleted"] {
+        apply(sets, naming_a_service("elsewhere"));
+        for set in ["live", "orphan", "elsewhere", "deleted"] {
             apply(&mut p.cluster.http_routes, route_on_set(set, set));
         }
 
         assert!(pass(&p.ctx).await);
         assert_eq!(p.api.status_patch("httproutes", "live"), None);
-        for set in ["orphan", "deleted"] {
+        for set in ["orphan", "elsewhere", "deleted"] {
             let patch = p.api.status_patch("httproutes", set).expect(set);
             assert_eq!(patch["status"]["parents"], json!([]));
         }
     }
 
-    /// A set left without a Gateway of ours loses the status we wrote, and
-    /// only that: it said Programmed for good. Another controller's set is
-    /// not ours to write.
+    /// A set left without a Gateway loses the status we wrote: it said
+    /// Programmed for good. Another controller's status stays, and so does one
+    /// under our manager on a Gateway of another class: another install of
+    /// this controller, under its own name, serves it.
     #[tokio::test]
     async fn an_orphaned_listener_set_loses_our_status() {
         let mut p = pipeline();
@@ -748,13 +765,15 @@ mod tests {
         );
         let sets = &mut p.cluster.listener_sets;
         apply(sets, listener_set("web", "gw", FIELD_MANAGER));
-        apply(sets, listener_set("moved", "foreign", FIELD_MANAGER));
-        apply(sets, listener_set("theirs", "foreign", "example.com/other"));
+        apply(sets, listener_set("installs", "foreign", FIELD_MANAGER));
+        apply(sets, listener_set("theirs", "gw", "example.com/other"));
+        apply(sets, naming_a_service("elsewhere"));
         let writes = |p: &Pipeline, set: &str| p.api.status_patches("listenersets", set);
 
         assert!(pass(&p.ctx).await);
         assert!(writes(&p, "web").is_empty());
-        assert_eq!(writes(&p, "moved").len(), 1);
+        assert_eq!(writes(&p, "elsewhere").len(), 1);
+        assert!(writes(&p, "installs").is_empty());
 
         p.cluster
             .gateways
@@ -767,6 +786,7 @@ mod tests {
         assert_eq!(released[0]["metadata"]["uid"], "web-uid");
         assert_eq!(released[0]["metadata"]["resourceVersion"], "4");
         assert!(writes(&p, "theirs").is_empty());
+        assert!(writes(&p, "installs").is_empty());
     }
 
     /// A BackendTLSPolicy's entry for a deleted Gateway goes as a route's

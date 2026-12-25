@@ -723,6 +723,28 @@ mod tests {
         let woken = map_secret_to_gateways(&secret("cert"), &store, &sets);
         assert_eq!(names(&woken), ["b"]);
         assert!(map_secret_to_gateways(&secret("other"), &store, &sets).is_empty());
+        let mut elsewhere = secret("cert");
+        elsewhere.metadata.namespace = Some("elsewhere".into());
+        assert!(map_secret_to_gateways(&elsewhere, &store, &sets).is_empty());
+    }
+
+    /// A route naming a ListenerSet, in its spec or in our status, wakes the
+    /// set's Gateway, not a Gateway of the set's name.
+    #[test]
+    fn a_route_maps_to_the_gateways_of_its_listener_sets() {
+        let store = served_gateways(&["a", "b", "named", "reported"]);
+        let mut sets = reflector::store::Writer::default();
+        apply(&mut sets, listener_set("named", "a", "cert"));
+        apply(&mut sets, listener_set("reported", "b", "cert"));
+        let mut entry = testkit::status_entry(CONTROLLER, "reported", "parentRef");
+        entry["parentRef"]["kind"] = "ListenerSet".into();
+        let mut route = testkit::http_route("r", &["named"], 1);
+        route.spec.parent_refs.as_mut().unwrap()[0].kind = Some("ListenerSet".into());
+        route.status =
+            Some(serde_json::from_value(serde_json::json!({ "parents": [entry] })).unwrap());
+        let refs = &route.spec.parent_refs;
+        let woken = map_route_to_gateways(&route, refs, &store, &sets.as_reader(), CONTROLLER);
+        assert_eq!(names(&woken), ["a", "b"]);
     }
 
     /// A set wakes the Gateway it names and the one that read it, and says
@@ -1102,6 +1124,7 @@ mod tests {
         // The mark of a status we wrote stays, for a ListenerSet's release.
         let ours = |subresource: Option<&str>| ManagedFieldsEntry {
             manager: Some(crate::kubernetes::naming::FIELD_MANAGER.into()),
+            operation: Some("Apply".into()),
             subresource: subresource.map(Into::into),
             fields_v1: Some(Default::default()),
             ..Default::default()

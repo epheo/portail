@@ -321,7 +321,7 @@ pub async fn run(args: ControllerArgs, shutdown: CancellationToken) -> anyhow::R
 
     // The route watches find the Gateway of a route's ListenerSet here.
     let [rs1, rs2, rs3, rs4, rs5] = std::array::from_fn::<_, 5, _>(|_| store_listener_sets.clone());
-    let (rs6, rs7) = (store_listener_sets.clone(), store_listener_sets.clone());
+    let rs6 = store_listener_sets.clone();
     let ctx = Arc::new(ControllerCtx {
         client: client.clone(),
         controller_name: args.controller_name.clone(),
@@ -485,7 +485,6 @@ pub async fn run(args: ControllerArgs, shutdown: CancellationToken) -> anyhow::R
     let [gw12, gw13] = std::array::from_fn::<_, 2, _>(|_| store_gateways.clone());
     let controller_name = args.controller_name.clone();
     let (gw14, cn6) = (store_gateways.clone(), args.controller_name.clone());
-    let (gw15, reads7) = (store_gateways.clone(), ctx.reads.clone());
     let set_ctx = ctx.clone();
 
     let gw_controller = Controller::for_stream(gw_stream, store_gateways)
@@ -529,13 +528,7 @@ pub async fn run(args: ControllerArgs, shutdown: CancellationToken) -> anyhow::R
             readers(&reads3, &gw9, ReadKind::ReferenceGrant, &grant)
         })
         .watches_stream(listener_set_stream, move |set: ListenerSet| {
-            let read_by = readers(&reads7, &gw15, ReadKind::ListenerSet, &set);
-            let exists = rs7.get(&ObjectRef::from_obj(&set)).is_some();
-            let (woken, left) = map_set_to_gateways(&set, exists, read_by, &gw15);
-            if left {
-                set_ctx.departures.wake();
-            }
-            woken
+            listener_set_gateways(&set_ctx, &set)
         })
         // A class appearing or changing controllerName flips which Gateways
         // are ours, so re-evaluate all of them.
@@ -746,6 +739,20 @@ fn service_readers(
     woken
 }
 
+/// The Gateways a ListenerSet's event wakes, the class pass too when what we
+/// wrote for the set may be left behind.
+fn listener_set_gateways(ctx: &ControllerCtx, set: &ListenerSet) -> Vec<ObjectRef<Gateway>> {
+    let gateways = &ctx.cache.gateways;
+    let read_by = readers(&ctx.reads, gateways, ReadKind::ListenerSet, set);
+    let (ns, name) = (set.namespace().unwrap_or_default(), set.name_any());
+    let exists = ctx.cache.listener_sets.get(&ns, &name).is_some();
+    let (woken, left) = map_set_to_gateways(set, exists, read_by, gateways);
+    if left {
+        ctx.departures.wake();
+    }
+    woken
+}
+
 /// The Gateways of `store` a BackendTLSPolicy's status says `controller`
 /// wrote an ancestor entry for.
 fn reported_ancestors(
@@ -896,7 +903,7 @@ mod tests {
             .unwrap()
         };
         let (ours, theirs) = (set("ours", "gw"), set("theirs", "gw2"));
-        let p = passed(
+        let mut p = passed(
             testkit::gateway("gw", 1),
             testkit::http_route("r", &["gw"], 1),
             |p| {
@@ -912,6 +919,15 @@ mod tests {
             gw_ref()
         );
         assert!(woken(&p, ReadKind::ListenerSet, &theirs).is_empty());
+
+        assert_eq!(listener_set_gateways(&p.ctx, &ours), gw_ref());
+        assert!(!p.ctx.departures.woken(), "nothing left behind");
+        assert_eq!(listener_set_gateways(&p.ctx, &set("ours", "gw2")), gw_ref());
+        assert!(p.ctx.departures.woken(), "moved");
+        let deleted = kube::runtime::watcher::Event::Delete(ours.clone());
+        p.cluster.listener_sets.apply_watcher_event(&deleted);
+        assert_eq!(listener_set_gateways(&p.ctx, &ours), gw_ref());
+        assert!(p.ctx.departures.woken(), "deleted");
     }
 
     /// A cross-namespace backend reads the grants of its namespace alone.

@@ -5,7 +5,7 @@
 
 use kube::runtime::reflector::Store;
 use kube::ResourceExt;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gateway_api::gateways::Gateway;
@@ -193,25 +193,21 @@ fn observed_routes(
     sorted(out)
 }
 
-/// Every policy of `policies` this pass owes status: those `judged` for
-/// this Gateway, and the ones still carrying our entry for it, as for
-/// routes.
+/// Every policy this pass owes status: the `judged`, as they were judged, so
+/// an edit since refuses the write, and those of `store` still carrying our
+/// entry for this Gateway, as for routes.
 fn observed_policies<P: StatusList>(
-    policies: Vec<Arc<P>>,
-    judged: impl Fn(&P) -> bool,
+    judged: &[Arc<P>],
+    store: &[Arc<P>],
     owner: &Owner,
 ) -> Vec<Observed> {
-    let ours = |p: &P| {
-        p.reported(owner.controller)
-            .any(|parent| owner.owns(owner.controller, parent))
-    };
-    sorted(
-        policies
-            .iter()
-            .filter(|p| judged(p) || ours(p))
-            .map(|p| p.observed())
-            .collect(),
-    )
+    let id = |p: &P| (p.namespace(), p.name_any());
+    let known: HashSet<_> = judged.iter().map(|p| id(p)).collect();
+    let stale = store.iter().filter(|p| {
+        let mut reported = p.reported(owner.controller);
+        reported.any(|parent| owner.owns(owner.controller, parent)) && !known.contains(&id(p))
+    });
+    sorted(judged.iter().chain(stale).map(|p| p.observed()).collect())
 }
 
 fn sorted(mut observed: Vec<Observed>) -> Vec<Observed> {
@@ -412,6 +408,17 @@ pub(crate) async fn translate(
         gw_ns: &gw_ns,
         sets: &[],
     };
+    // Bookkeeping: a policy's change wakes the Gateways it names.
+    let tls_policies = ctx.cache.backend_tls_policies.all_unrecorded();
+    let judged_tls: Vec<_> = tls_policies
+        .iter()
+        .filter(|p| {
+            let (ns, name) = (p.namespace().unwrap_or_default(), p.name_any());
+            let mut judged = backend_tls.statuses.iter();
+            judged.any(|j| j.namespace == ns && j.name == name)
+        })
+        .cloned()
+        .collect();
     let statuses = Statuses {
         accepted,
         listeners,
@@ -423,20 +430,11 @@ pub(crate) async fn translate(
             &gw_ns,
         ),
         observed_policies: observed_policies(
-            ctx.cache.rate_limit_policies.state(),
-            |p| p.targets_gateway(&gw_ns, &gw_name),
+            &snapshot.rate_limit_policies,
+            &ctx.cache.rate_limit_policies.state(),
             &owner,
         ),
-        observed_backend_tls: observed_policies(
-            // Bookkeeping: a policy's change wakes the Gateways it names.
-            ctx.cache.backend_tls_policies.all_unrecorded(),
-            |p| {
-                let id = (p.namespace().unwrap_or_default(), p.name_any());
-                let mut judged = backend_tls.statuses.iter();
-                judged.any(|j| (&j.namespace, &j.name) == (&id.0, &id.1))
-            },
-            &owner,
-        ),
+        observed_backend_tls: observed_policies(&judged_tls, &tls_policies, &owner),
         backend_tls: backend_tls.statuses,
         listener_sets: snapshot.listener_sets.clone(),
         routes: result.route_status,

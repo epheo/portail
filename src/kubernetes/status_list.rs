@@ -20,6 +20,17 @@ pub(crate) struct Parent<'a> {
     pub name: &'a str,
 }
 
+impl<'a> Parent<'a> {
+    /// A ref's defaults: a Gateway, in the namespace of its object.
+    fn of(kind: Option<&'a str>, namespace: Option<&'a str>, name: &'a str, own: &'a str) -> Self {
+        Parent {
+            kind: kind.unwrap_or("Gateway"),
+            namespace: namespace.unwrap_or(own),
+            name,
+        }
+    }
+}
+
 impl std::fmt::Display for Parent<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} {}/{}", self.kind, self.namespace, self.name)
@@ -59,11 +70,7 @@ pub(crate) trait StatusList: Resource<DynamicType = ()> + Sized {
         let own_ns = self.meta().namespace.as_deref().unwrap_or("default");
         self.entries().iter().filter_map(move |entry| {
             let (by, kind, namespace, name) = Self::names(entry);
-            (by == controller).then_some(Parent {
-                kind: kind.unwrap_or("Gateway"),
-                namespace: namespace.unwrap_or(own_ns),
-                name,
-            })
+            (by == controller).then(|| Parent::of(kind, namespace, name, own_ns))
         })
     }
 
@@ -194,13 +201,10 @@ impl Observed {
         else {
             return false;
         };
+        let (kind, namespace) = (r["kind"].as_str(), r["namespace"].as_str());
         pick(
             controller,
-            Parent {
-                kind: r["kind"].as_str().unwrap_or("Gateway"),
-                namespace: r["namespace"].as_str().unwrap_or(&self.namespace),
-                name,
-            },
+            Parent::of(kind, namespace, name, &self.namespace),
         )
     }
 
@@ -479,6 +483,11 @@ mod tests {
         ]);
         let names: Vec<String> = route.reported("portail").map(|p| p.to_string()).collect();
         assert_eq!(names, ["Gateway default/gw", "ListenerSet team/web"]);
+
+        // The same defaults on the JSON a write reads: the first is the owner's.
+        let left = written(&route.observed(), vec![], "now").unwrap();
+        let left: Vec<_> = left.iter().map(|e| &e["parentRef"]["name"]).collect();
+        assert_eq!(left, ["web", "theirs"]);
 
         let policy: backend_tls::BackendTlsPolicy = serde_json::from_value(json!({
             "metadata": {"name": "p", "namespace": "apps"},

@@ -301,7 +301,7 @@ A ListenerSet adds listeners to a Gateway from another object, often another nam
 - A set listener's `certificateRefs` default to the set's namespace and refer as kind `ListenerSet` from it: a Secret in any other namespace, the Gateway's included, needs a ReferenceGrant from `ListenerSet`.
 - A set's status: `Accepted=False` with `NotAllowed` when its Gateway does not admit it, `ListenersNotValid` when none of its listeners is accepted with its references resolved; `Programmed` once its valid listeners are.
 - The Gateway counts its accepted sets in `status.attachedListenerSets`.
-- A set whose Gateway is deleted, or moves to another controller's class, goes back to the CRD's own status, `Waiting for controller`.
+- A set whose Gateway is deleted goes back to the CRD's own status, `Waiting for controller`.
 - Without the ListenerSet CRD installed, Gateways are served without sets.
 
 ## HTTPRoute Rules
