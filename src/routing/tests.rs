@@ -1081,7 +1081,7 @@ fn weighted(port: u16, weight: u32) -> Backend {
 fn mark_unhealthy(health: &crate::proxy::health::HealthRegistry, port: u16) {
     let addr = format!("127.0.0.1:{}", port).parse().unwrap();
     for _ in 0..crate::proxy::health::FAILURE_THRESHOLD {
-        health.record_failure(addr);
+        health.record_failure(addr, &"refused");
     }
 }
 

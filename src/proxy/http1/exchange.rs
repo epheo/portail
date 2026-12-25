@@ -841,7 +841,7 @@ async fn send_request_with_retry(
         }
         Err(e) => {
             warn_throttled!("Backend {} send failed: {}", backend_addr, e);
-            fail_send(state, backend_ref, client).await?;
+            fail_send(state, backend_ref, client, &e).await?;
             return Ok(None);
         }
     }
@@ -906,7 +906,7 @@ async fn resend_on_fresh(
                 backend_addr,
                 e2
             );
-            fail_connect(state, backend_ref, client, 502, again).await?;
+            fail_connect(state, backend_ref, client, 502, &e2, again).await?;
             return Ok(None);
         }
         Err(_) => {
@@ -914,7 +914,7 @@ async fn resend_on_fresh(
                 "Backend {} fresh-conn acquire timeout after pool retry",
                 backend_addr
             );
-            fail_connect(state, backend_ref, client, 504, again).await?;
+            fail_connect(state, backend_ref, client, 504, &"connect timeout", again).await?;
             return Ok(None);
         }
     };
@@ -925,7 +925,7 @@ async fn resend_on_fresh(
             backend_addr,
             e2
         );
-        fail_send(state, backend_ref, client).await?;
+        fail_send(state, backend_ref, client, &e2).await?;
         return Ok(None);
     }
     Ok(Some(backend))
@@ -1918,9 +1918,12 @@ mod tests {
             assert_eq!(send_errors, 1, "from_pool={from_pool}");
             // One failure was recorded: the rest of the threshold trips it.
             for _ in 2..crate::proxy::health::FAILURE_THRESHOLD {
-                assert!(!state.health.record_failure(addr));
+                assert!(!state.health.record_failure(addr, &"refused"));
             }
-            assert!(state.health.record_failure(addr), "from_pool={from_pool}");
+            assert!(
+                state.health.record_failure(addr, &"refused"),
+                "from_pool={from_pool}"
+            );
         }
         let scrape = crate::metrics::render(true);
         let series = format!("portail_upstream_send_errors_total{{backend=\"{addr}\"}} 2\n");
@@ -1994,10 +1997,17 @@ mod tests {
             assert!(out.starts_with("HTTP/1.1 502 "), "{out}");
         }
         let log = log.text();
-        for line in ["connect failed", "marked UNHEALTHY"] {
-            let lines = log.lines().filter(|l| l.contains(line)).count();
-            assert_eq!(lines, 1, "{log}");
-        }
+        let with = |part: &str| log.lines().filter(|l| l.contains(part)).collect::<Vec<_>>();
+        assert_eq!(
+            with(&format!("{refusing} connect failed")).len(),
+            1,
+            "{log}"
+        );
+        // Its own line may be another backend's: this one says why too.
+        let [ejected] = with("marked UNHEALTHY")[..] else {
+            panic!("{log}");
+        };
+        assert!(ejected.contains("refused"), "{ejected}");
         assert!(!log.contains("failure #"), "{log}");
     }
 

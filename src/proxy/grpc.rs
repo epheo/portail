@@ -445,7 +445,7 @@ async fn connect(
         }
         Err(ConnectError::Backend(e)) => {
             warn_throttled!("gRPC backend {} connect failed: {}", addr, e);
-            if ctx.health.record_failure(addr) {
+            if ctx.health.record_failure(addr, &e) {
                 HealthRegistry::spawn_probe(ctx.health.clone(), addr, backend.proto.clone(), true);
             }
             return Err("backend connect failed");

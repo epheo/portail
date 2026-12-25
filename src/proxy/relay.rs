@@ -177,7 +177,7 @@ fn fail_l4_backend(
             ctx, addr, what, e, suppressed
         );
     }
-    if health.record_failure(addr) {
+    if health.record_failure(addr, e) {
         HealthRegistry::spawn_probe(health, addr, BackendProto::Plain, false);
     }
 }
