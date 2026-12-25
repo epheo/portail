@@ -61,6 +61,14 @@ fn dials_as_compares_each_rules_addresses_whatever_their_order() {
     assert!(was.dials_as(&table(&[2, 1], &[3])));
     assert!(!was.dials_as(&table(&[1, 2, 4], &[3])));
     assert!(!was.dials_as(&table(&[1, 4], &[3])));
+    // The same addresses, shared out anew among the refs of a rule.
+    let shared = |weights: [u32; 3]| {
+        let mut t = RouteTable::new();
+        let backends = (1..).zip(weights).map(|(p, w)| weighted(p, w)).collect();
+        t.add_http_route("a", rule(PathMatchType::Prefix, "/", backends));
+        t
+    };
+    assert!(!shared([1, 1, 2]).dials_as(&shared([2, 1, 1])));
     // The same addresses overall, under other hosts.
     assert!(!was.dials_as(&table(&[3], &[1, 2])));
 }
@@ -882,6 +890,33 @@ fn a_heavy_weight_is_not_sent_in_a_burst() {
             assert_eq!(got, backend.weight as usize, "backend {i}");
         }
         assert!(picks.windows(2).all(|w| w[0] != w[1]), "{picks:?}");
+    }
+}
+
+/// With a pod down, the others still take turns: refs of 97, 89 and 83 pods
+/// at one weight sent 5000 requests in a row to one pod.
+#[test]
+fn an_unhealthy_backend_brings_no_burst() {
+    let pods = [13u16, 11, 9, 7];
+    let backends: Vec<Backend> = pods
+        .iter()
+        .flat_map(|&n| std::iter::repeat_n(9009 / u32::from(n), n.into()))
+        .zip(8000..)
+        .map(|(weight, port)| weighted(port, weight))
+        .collect();
+    let health = crate::proxy::health::HealthRegistry::new();
+    mark_unhealthy(&health, 8000);
+    let selector = BackendSelector::new();
+    let healthy: u32 = backends[1..].iter().map(|b| b.weight).sum();
+    let picks: Vec<u16> = (0..healthy)
+        .map(|_| selector.select_l4_backend(1, &backends, &health).unwrap())
+        .map(|b| b.socket_addr.port())
+        .collect();
+    assert!(picks.windows(2).all(|w| w[0] != w[1]));
+    for b in &backends[1..] {
+        let port = b.socket_addr.port();
+        let got = picks.iter().filter(|&&p| p == port).count();
+        assert_eq!(got, b.weight as usize, "{port}");
     }
 }
 

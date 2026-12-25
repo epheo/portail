@@ -2180,46 +2180,60 @@ mod tests {
             let got = share / shares[0];
             assert!((got / want - 1.0).abs() < 0.01, "{got} for {want}");
         }
-        assert!(split(&[(u32::MAX, 3), (1, 2)]).iter().all(|&w| w > 0));
+        const MAX: u32 = u32::MAX;
+        assert_eq!(
+            split(&[(MAX, 3), (1, 2)]),
+            [MAX / 3, MAX / 3, MAX / 3, 1, 1]
+        );
+        assert_eq!(split(&[(MAX, 1), (MAX, 2)]), [MAX, MAX / 2, MAX / 2]);
     }
 
     /// HTTP and TCP rules alike: a Service of three pods drew three times
-    /// the share of one of a single pod at the same weight.
+    /// the share of one of a single pod at the same weight. An invalid ref
+    /// and a Gateway one keep a share of their own.
     #[test]
-    fn two_equal_refs_draw_alike_whatever_their_pods() {
-        let refs = r#"[{"name":"three","port":80}, {"name":"one","port":80}]"#;
-        let json = format!(
-            r#"{{
-            "gateway": {{"name":"g","listeners":[
-                {{"name":"a","protocol":"HTTP","port":8080}},
-                {{"name":"t","protocol":"TCP","port":5432}}]}},
-            "httpRoutes": [{{"parentRefs":[{{"name":"g","sectionName":"a"}}],
-                "rules":[{{"backendRefs":{refs}}}]}}],
-            "tcpRoutes": [{{"parentRefs":[{{"name":"g","sectionName":"t"}}],
-                "rules":[{{"backendRefs":{refs}}}]}}]
-            }}"#
-        );
-        let config: PortailConfig = serde_json::from_str(&json).unwrap();
-        let mut lookup = |name: &str, port: u16| {
-            let ips: &[u8] = if name == "three" { &[1, 2, 3] } else { &[9] };
-            let at = |&ip: &u8| std::net::SocketAddr::from(([10, 0, 0, ip], port));
-            Ok(ips.iter().map(at).collect())
-        };
-        let table = config
-            .build_route_table(super::BuildPolicy::Lenient, &mut lookup)
-            .unwrap();
-        let weights = |backends: &[crate::routing::Backend]| -> Vec<u32> {
-            backends.iter().map(|b| b.weight).collect()
-        };
-        assert_eq!(
-            weights(table.find_tcp_backends(5432).unwrap()),
-            [1, 1, 1, 3]
-        );
-        let rule = table
-            .find_http_route("any.test", "GET", "/", &[], "", 8080)
-            .unwrap();
-        assert_eq!(weights(&rule.backends), [1, 1, 1, 3]);
-        assert_eq!(rule.total_weight, 6);
+    fn equal_refs_draw_alike_whatever_their_pods() {
+        let three = r#"{"name":"three","port":80}"#;
+        let edge = r#"{"name":"edge","port":80,
+            "group":"gateway.networking.k8s.io","kind":"Gateway"}"#;
+        for (other, addresses) in [
+            (r#"{"name":"one","port":80}"#, 1),
+            (r#"{"name":"bad","port":80,"invalid":true}"#, 1),
+            (edge, 2),
+        ] {
+            let json = format!(
+                r#"{{
+                "gateway": {{"name":"g","listeners":[
+                    {{"name":"a","protocol":"HTTP","port":8080}},
+                    {{"name":"t","protocol":"TCP","port":5432}}]}},
+                "httpRoutes": [{{"parentRefs":[{{"name":"g","sectionName":"a"}}],
+                    "rules":[{{"backendRefs":[{three}, {other}]}}]}}],
+                "tcpRoutes": [{{"parentRefs":[{{"name":"g","sectionName":"t"}}],
+                    "rules":[{{"backendRefs":[{three}, {other}]}}]}}]
+                }}"#
+            );
+            let mut config: PortailConfig = serde_json::from_str(&json).unwrap();
+            let edges = ["10.9.0.1", "10.9.0.2"].map(|ip| (ip.to_string(), 8080));
+            config
+                .endpoint_overrides
+                .insert(("edge".to_string(), 80), edges.into());
+            let mut lookup = |name: &str, port: u16| {
+                let ips: &[u8] = if name == "three" { &[1, 2, 3] } else { &[9] };
+                let at = |&ip: &u8| std::net::SocketAddr::from(([10, 0, 0, ip], port));
+                Ok(ips.iter().map(at).collect())
+            };
+            let table = config
+                .build_route_table(super::BuildPolicy::Lenient, &mut lookup)
+                .unwrap();
+            let rule = table
+                .find_http_route("any.test", "GET", "/", &[], "", 8080)
+                .unwrap();
+            for backends in [&rule.backends[..], table.find_tcp_backends(5432).unwrap()] {
+                assert_eq!(backends.len(), 3 + addresses, "{other}");
+                let share = |b: &[crate::routing::Backend]| b.iter().map(|b| b.weight).sum::<u32>();
+                assert_eq!(share(&backends[..3]), share(&backends[3..]), "{other}");
+            }
+        }
     }
 
     /// A Gateway backend dials only the endpoints the controller resolved,

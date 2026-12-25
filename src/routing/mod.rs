@@ -1144,9 +1144,10 @@ impl BackendSelector {
 
 /// How far apart consecutive picks take their weighted slots. A backend's
 /// slots are neighbours, so picking them in turn sends it its whole weight in
-/// a row: tens of requests, once weights are split over addresses. Coprime
-/// with `total_weight`, every slot still comes once a cycle; near its golden
-/// section, neighbours come far apart.
+/// a row: hundreds of requests, once weights are split over addresses.
+/// Coprime with `total_weight`, every slot still comes once a cycle; near its
+/// golden section, neighbours come far apart, unless the total is as small as
+/// 6 and has no such stride.
 fn slot_stride(backends: &[Backend], total_weight: u64) -> u64 {
     if backends.iter().all(|b| b.weight <= 1) {
         return 1;
@@ -1210,7 +1211,9 @@ fn select_degraded(
     // take in between. Without Reject entries this is `counter`.
     let forward_pick =
         counter / total_weight * (total_weight - rejected) + (slot - rejected_below_slot);
-    nth_healthy_weighted(backends, health, forward_pick % healthy).or(Some(owner))
+    let stride = slot_stride(backends, healthy);
+    let slot = forward_pick.wrapping_mul(stride) % healthy;
+    nth_healthy_weighted(backends, health, slot).or(Some(owner))
 }
 
 /// Walk to the healthy positive-weight forwarding backend owning weighted

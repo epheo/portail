@@ -539,8 +539,8 @@ pub(super) async fn proxy_http_request(
         // Stream response body (UNSAFE: headers on wire). Expiry, errors, and
         // truncation reset the client: no synthetic terminator or 504 may make a
         // cut-short body look complete.
-        // An early answer came while the client was still sending: its budget
-        // may have gone to that.
+        // The backend answered and closed before the upload ended: what it
+        // sent is all here, whatever of its budget the upload took.
         let own_budget = rule
             .backend_request_timeout
             .filter(|_| !answered_early)
@@ -1622,44 +1622,78 @@ mod tests {
 
     /// `backendRequest` runs to the answer's last byte (HTTPRouteTimeouts):
     /// it stopped at the first. Unset, a first byte has 30 s and the body its
-    /// own time; `0s` bounds neither, and meant the 30 s.
-    #[tokio::test(start_paused = true)]
-    async fn a_backend_request_timeout_covers_the_whole_answer() {
+    /// own time; `0s` bounds neither, and meant the 30 s. `request` still
+    /// bounds the whole.
+    #[test]
+    fn a_backend_request_timeout_covers_the_whole_answer() {
         let s = Duration::from_secs;
         let (whole, cut, late) = ("200 OK", "cut", "504");
-        for (budget, wait, rest, want) in [
-            (Some(s(5)), s(1), s(1), whole),
-            (Some(s(5)), s(1), s(9), cut),
-            (Some(s(5)), s(9), s(0), late),
-            (None, s(20), s(20), whole),
-            (None, s(40), s(0), late),
-            (Some(s(0)), s(40), s(20), whole),
+        for (budget, request, wait, rest, want) in [
+            (Some(s(5)), None, s(1), s(1), whole),
+            (Some(s(5)), None, s(1), s(9), cut),
+            (Some(s(5)), None, s(3), s(4), cut),
+            (Some(s(5)), None, s(9), s(0), late),
+            (Some(s(5)), Some(s(2)), s(1), s(3), cut),
+            (None, Some(s(5)), s(1), s(9), cut),
+            (None, None, s(20), s(20), whole),
+            (None, None, s(40), s(0), late),
+            (Some(s(0)), None, s(40), s(20), whole),
+            (Some(s(0)), Some(s(5)), s(1), s(9), cut),
         ] {
-            let addr = slow_backend(wait, rest).await;
-            let mut rule = HttpRouteRule::new(
-                PathMatchType::Prefix,
-                "/".into(),
-                vec![],
-                vec![],
-                vec![],
-                vec![Backend::new(addr.ip().to_string(), addr.port()).unwrap()],
-            );
-            rule.backend_request_timeout = budget;
-            let mut rt = RouteTable::new();
-            rt.add_http_route("a.test", rule);
-            let mut state = conn_state(rt, false);
-            state.idle_body_timeout = Some(s(300));
-            let (mut client, _task) = serve_state(state);
-            client.write_all(GET_A).await.unwrap();
-            let out = read_out(&mut client).await;
+            // Its own clock: deadlines are set by the real one, which the
+            // paused one runs ahead of as cases go by.
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            let out = runtime.block_on(async {
+                let addr = slow_backend(wait, rest).await;
+                let mut rule = HttpRouteRule::new(
+                    PathMatchType::Prefix,
+                    "/".into(),
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![Backend::new(addr.ip().to_string(), addr.port()).unwrap()],
+                );
+                rule.backend_request_timeout = budget;
+                rule.request_timeout = request;
+                let mut rt = RouteTable::new();
+                rt.add_http_route("a.test", rule);
+                let mut state = conn_state(rt, false);
+                state.idle_body_timeout = Some(s(300));
+                let (mut client, _task) = serve_state(state);
+                client.write_all(GET_A).await.unwrap();
+                read_out(&mut client).await
+            });
             let got = match &out {
                 out if out.starts_with("HTTP/1.1 504 ") => late,
                 out if out.starts_with("HTTP/1.1 200 ") && out.ends_with("\r\n\r\nbody") => whole,
                 out if out.starts_with("HTTP/1.1 200 ") => cut,
                 other => other.as_str(),
             };
-            assert_eq!(got, want, "{budget:?}, head {wait:?}, body {rest:?}");
+            let case = (budget, request, wait, rest);
+            assert_eq!(got, want, "budget, request, head, body: {case:?}");
         }
+    }
+
+    /// In real time, as the budget's start is read off the real clock: the
+    /// body has what the head left of it, not a budget of its own.
+    #[tokio::test]
+    async fn an_answers_body_has_what_its_head_left_of_the_budget() {
+        let ms = Duration::from_millis;
+        let addr = slow_backend(ms(500), ms(800)).await;
+        let rt = retrying(serde_json::json!({
+            "timeouts": {"backendRequest": "1s"}, "backendRefs": [to(addr)]
+        }));
+        let (mut client, _task) = serve(rt);
+        client.write_all(GET_A).await.unwrap();
+        let out = read_out(&mut client).await;
+        assert!(
+            out.starts_with("HTTP/1.1 200 ") && out.ends_with("bo"),
+            "{out}"
+        );
     }
 
     /// Node's https server closes an idle keep-alive conn after 5s with

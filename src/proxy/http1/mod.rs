@@ -553,7 +553,7 @@ async fn serve_http(
                     rule.requests.fetch_add(1, Ordering::Relaxed);
                     state.listener_stats.http_requests.inc();
                     // proxy_http_request owns all timing for the request lifecycle —
-                    // backend_request_timeout (connect + TTFB) and request_timeout
+                    // backend_request_timeout (one attempt) and request_timeout
                     // (total deadline) are applied phase-aware inside.
                     let timer = budget_timer.as_mut();
                     let (keep, leftover, backend_addr) = proxy_http_request(

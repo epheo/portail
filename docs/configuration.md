@@ -285,7 +285,8 @@ Kubernetes mode:
 - An invalid backendRef (`RefNotPermitted`, `BackendNotFound`, `InvalidKind`) keeps its weight. Its share of HTTP requests gets `500`; its share of TCP and TLS passthrough connections is closed, of UDP datagrams dropped.
 - A backendRef's `weight` is its share of the traffic, whatever its number of addresses: they split it evenly.
 - `timeouts.backendRequest` runs from an attempt's start to its answer's last byte. Past it the client gets a 504, or a reset once the answer has begun.
-- Without it, a backend has 30 s to begin its answer and no limit to end it. At `0s` it has neither.
+- It counts the time a slow client takes to read: portail reads the answer no faster than the client.
+- Without it, a backend has 30 s to begin its answer. At `0s` it has as long as it needs. `backendTimeout`, `idleBodyTimeout` and `timeouts.request` hold in both cases.
 
 Standalone mode:
 
@@ -411,6 +412,7 @@ rules:
 - Only a request that is whole in portail's hands is tried again: its body arrived with its head, in the connection's read buffer. A request whose body is still arriving, and an upgrade, are never tried again: the first answer is the client's. Nothing is buffered for the sake of a retry.
 - Each attempt chooses its backend again among the rule's healthy ones.
 - `timeouts.request` bounds all the attempts together, `timeouts.backendRequest` each of them.
+- An answer cut after its head has reached the client is never tried again.
 - Without `backoff` an attempt follows the failed one at once. With it portail waits before each: the base doubled from one attempt to the next, at most ten times the base, and between half and all of that. A wait the request timeout has no room for is not started: the client gets a 504 at once.
 - The client gets the last attempt's answer, whatever it is. A request mirror is copied once, whatever the attempts.
 - `portail_http_retries_total` counts the attempts made again.
