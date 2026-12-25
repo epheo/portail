@@ -18,7 +18,7 @@ use tokio::net::TcpStream;
 use super::{ConnectionState, CLIENT_BUF};
 use crate::logging::warn;
 use crate::proxy::chunked::ChunkedStream;
-use crate::proxy::deadline::idle_guarded;
+use crate::proxy::deadline::{progress, step_within};
 use crate::proxy::http_filters::MIRROR_BODY_MAX;
 use crate::proxy::tls::Connection;
 use crate::proxy::upstream::response::{read_response_head, HeadRead, ResponseFraming};
@@ -155,6 +155,7 @@ pub(super) async fn relay_request_body(
     chunked: Option<ChunkedStream>,
     has_mirrors: bool,
     idle: Option<Duration>,
+    mut timer: Pin<&mut tokio::time::Sleep>,
     answer: &mut Vec<u8>,
 ) -> Result<RequestBody> {
     let mut early = EarlyAnswer {
@@ -179,13 +180,14 @@ pub(super) async fn relay_request_body(
     if let Some(cl) = content_length {
         let mut remaining = cl.saturating_sub(body_in_initial);
         while remaining > 0 {
-            let n = match idle_guarded(idle, early.read(client, backend, buf)).await? {
-                Ok(0) => return Ok(RequestBody::Truncated),
-                Ok(n) => n,
-                Err(end) => return Ok(end),
-            };
+            let n =
+                match step_within(timer.as_mut(), idle, early.read(client, backend, buf)).await? {
+                    Ok(0) => return Ok(RequestBody::Truncated),
+                    Ok(n) => n,
+                    Err(end) => return Ok(end),
+                };
             let to_send = n.min(remaining);
-            match idle_guarded(idle, early.write(backend, &buf[..to_send])).await {
+            match step_within(timer.as_mut(), idle, early.write(backend, &buf[..to_send])).await {
                 Ok(Ok(())) => {}
                 Ok(Err(end)) => return Ok(end),
                 Err(_) => return Ok(RequestBody::BackendGone),
@@ -199,18 +201,19 @@ pub(super) async fn relay_request_body(
         }
     } else if let Some(mut stream) = chunked {
         while !stream.is_terminated() && !stream.is_broken() {
-            let n = match idle_guarded(idle, early.read(client, backend, buf)).await? {
-                Ok(0) => return Ok(RequestBody::Truncated),
-                Ok(n) => n,
-                Err(end) => return Ok(end),
-            };
+            let n =
+                match step_within(timer.as_mut(), idle, early.read(client, backend, buf)).await? {
+                    Ok(0) => return Ok(RequestBody::Truncated),
+                    Ok(n) => n,
+                    Err(end) => return Ok(end),
+                };
             let consumed = stream.observe(&buf[..n]);
             // The exchange is abandoned: even the valid prefix would only
             // feed a backend conn about to be dropped.
             if stream.is_broken() {
                 break;
             }
-            match idle_guarded(idle, early.write(backend, &buf[..consumed])).await {
+            match step_within(timer.as_mut(), idle, early.write(backend, &buf[..consumed])).await {
                 Ok(Ok(())) => {}
                 Ok(Err(end)) => return Ok(end),
                 Err(_) => return Ok(RequestBody::BackendGone),
@@ -272,10 +275,38 @@ pub(super) fn request_sent(mut backend: Connection, idle: Option<Duration>) -> O
         Some(flushed) => flushed.is_ok().then_some(backend),
         None => {
             tokio::spawn(async move {
-                let _ = idle_guarded(idle, backend.shutdown()).await;
+                let _ = progress("request end", idle, backend.shutdown()).await;
             });
             None
         }
+    }
+}
+
+/// Whether all of the request's body came with its head. Asked before the
+/// relay is built: most requests have none, and its future is not free.
+pub(super) fn request_all_in(
+    in_initial: usize,
+    content_length: Option<usize>,
+    chunked: Option<&ChunkedStream>,
+) -> bool {
+    match (content_length, chunked) {
+        (Some(length), _) => length <= in_initial,
+        (None, Some(stream)) => stream.is_terminated(),
+        (None, None) => true,
+    }
+}
+
+/// How the response's body ended if it did with the bytes that came with its
+/// head, `None` with more to read: for [`forward_response_body`], then.
+pub(super) fn ended_with_head(framing: &ResponseFraming) -> Option<BodyEnd> {
+    if framing.no_body {
+        return Some(BodyEnd::Complete);
+    }
+    match (framing.content_length, &framing.chunked) {
+        (_, Some(stream)) if stream.is_broken() => Some(BodyEnd::Broken),
+        (_, Some(stream)) if stream.is_terminated() => Some(BodyEnd::Complete),
+        (Some(cl), _) if framing.body_bytes_already_forwarded >= cl => Some(BodyEnd::Complete),
+        _ => None,
     }
 }
 
@@ -287,25 +318,8 @@ pub(super) async fn forward_response_body(
     buf: &mut Vec<u8>,
     framing: &mut ResponseFraming,
     idle: Option<Duration>,
+    mut timer: Pin<&mut tokio::time::Sleep>,
 ) -> Result<BodyEnd> {
-    if framing.no_body {
-        return Ok(BodyEnd::Complete);
-    }
-    if let Some(cl) = framing.content_length {
-        if framing.body_bytes_already_forwarded >= cl {
-            return Ok(BodyEnd::Complete);
-        }
-    }
-    if let Some(stream) = &framing.chunked {
-        if stream.is_terminated() {
-            return Ok(BodyEnd::Complete);
-        }
-        // Broken by the bytes that arrived with the headers.
-        if stream.is_broken() {
-            return Ok(BodyEnd::Broken);
-        }
-    }
-
     let mut body_bytes_forwarded = framing.body_bytes_already_forwarded;
     loop {
         buf.clear();
@@ -317,7 +331,7 @@ pub(super) async fn forward_response_body(
             let _ = Pin::new(&mut *client).poll_flush(cx);
             std::pin::pin!(backend.read_answer(&mut room)).poll(cx)
         });
-        let n = idle_guarded(idle, read).await?;
+        let n = step_within(timer.as_mut(), idle, read).await?;
         if n == 0 {
             return Ok(if framing.close_delimited() {
                 BodyEnd::Closed
@@ -336,14 +350,14 @@ pub(super) async fn forward_response_body(
             if stream.is_broken() {
                 return Ok(BodyEnd::Broken);
             }
-            idle_guarded(idle, client.write_all(&buf[..consumed])).await?;
+            step_within(timer.as_mut(), idle, client.write_all(&buf[..consumed])).await?;
             if stream.is_terminated() {
                 framing.overshoot |= consumed < n;
                 return Ok(BodyEnd::Complete);
             }
         } else if let Some(cl) = framing.content_length {
             let to_write = n.min(cl - body_bytes_forwarded);
-            idle_guarded(idle, client.write_all(&buf[..to_write])).await?;
+            step_within(timer.as_mut(), idle, client.write_all(&buf[..to_write])).await?;
             body_bytes_forwarded += to_write;
             if body_bytes_forwarded >= cl {
                 framing.overshoot |= to_write < n;
@@ -351,7 +365,7 @@ pub(super) async fn forward_response_body(
             }
         } else {
             // EOF-framed: everything until close is body.
-            idle_guarded(idle, client.write_all(&buf[..n])).await?;
+            step_within(timer.as_mut(), idle, client.write_all(&buf[..n])).await?;
         }
     }
 }
@@ -483,6 +497,7 @@ mod tests {
             chunked,
             false,
             None,
+            std::pin::pin!(tokio::time::sleep(Duration::ZERO)),
             &mut Vec::new(),
         )
         .await
@@ -541,6 +556,23 @@ mod tests {
         read.await.expect("the request's end never left").unwrap();
         assert_eq!(answer, b"ok");
         backend.await.unwrap();
+    }
+
+    /// An event stream's pause held back the end of what came before it.
+    #[tokio::test]
+    async fn a_pause_in_a_stream_leaves_nothing_held_for_a_tls_client() {
+        let (mut client, mut reader, sent) = holding_tls().await;
+        let (mut backend, _paused) = mem_pair();
+        let (mut buf, mut framing) = (Vec::new(), framing(None, false));
+        let timer = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
+        let (from, to) = (&mut backend, &mut client);
+        let stream = forward_response_body(from, to, &mut buf, &mut framing, None, timer);
+        let mut before = vec![0; sent];
+        let read = tokio::time::timeout(Duration::from_secs(4), reader.read_exact(&mut before));
+        tokio::select! {
+            _ = stream => panic!("the stream has only paused"),
+            read = read => { read.expect("held back").unwrap(); }
+        }
     }
 
     /// A backend may answer whole, then read the request: the connection was
@@ -628,9 +660,17 @@ mod tests {
         backend_peer.write_all(wire).await.unwrap();
         drop(backend_peer);
         let mut buf = Vec::new();
-        let end = forward_response_body(&mut backend, &mut client, &mut buf, &mut framing, None)
-            .await
-            .unwrap();
+        let timer = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
+        let end = forward_response_body(
+            &mut backend,
+            &mut client,
+            &mut buf,
+            &mut framing,
+            None,
+            timer,
+        )
+        .await
+        .unwrap();
         drop(client);
         let mut got = Vec::new();
         client_peer.read_to_end(&mut got).await.unwrap();

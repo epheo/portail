@@ -11,7 +11,8 @@ use tokio::io::AsyncWriteExt;
 
 use super::backend::{connect_to_backend, fail_connect, fail_send, refuse_locally};
 use super::body::{
-    forward_response_body, relay_request_body, request_sent, reset_on_drop, BodyEnd, RequestBody,
+    ended_with_head, forward_response_body, relay_request_body, request_all_in, request_sent,
+    reset_on_drop, BodyEnd, RequestBody,
 };
 use super::reply::send_error_response;
 use super::{keep_open, ConnectionState, DrainWatch};
@@ -372,22 +373,32 @@ pub(super) async fn proxy_http_request(
         // Any bytes read past the body end (pipelined next request) come back as
         // leftover; mutually exclusive with the initial-read leftover above.
         state.header_buf.clear();
-        let relay_fut = relay_request_body(
-            client,
-            &mut backend,
-            buf,
-            req_header_end,
-            request_end,
-            meta.content_length,
-            req_chunked,
-            has_mirrors,
-            state.idle_body_timeout,
-            &mut state.header_buf,
-        );
+        let in_initial = request_end.saturating_sub(req_header_end);
+        let all_in =
+            !has_mirrors && request_all_in(in_initial, meta.content_length, req_chunked.as_ref());
+        let relay_fut = || {
+            relay_request_body(
+                client,
+                &mut backend,
+                buf,
+                req_header_end,
+                request_end,
+                meta.content_length,
+                req_chunked,
+                has_mirrors,
+                state.idle_body_timeout,
+                timer.as_mut(),
+                &mut state.header_buf,
+            )
+        };
         let relay = match total_deadline {
+            _ if all_in => RequestBody::Complete {
+                mirror: None,
+                leftover: None,
+            },
             Some(deadline) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                match tokio::time::timeout(remaining, relay_fut).await {
+                match tokio::time::timeout(remaining, relay_fut()).await {
                     Ok(r) => r?,
                     Err(_) => {
                         warn!(
@@ -400,7 +411,7 @@ pub(super) async fn proxy_http_request(
                     }
                 }
             }
-            None => relay_fut.await?,
+            None => relay_fut().await?,
         };
         // An incomplete body drops `backend` on return, never pooling it. No
         // final response has gone out yet (at most the interim 100), so a 400
@@ -550,8 +561,9 @@ pub(super) async fn proxy_http_request(
             .backend_request_timeout
             .map_or(Duration::MAX, unbounded_if_zero);
         let body_deadline = deadline_after(answer_from, own_budget, total_deadline);
-        let body_result = match body_deadline {
-            Some(deadline) => {
+        let body_result = match (ended_with_head(&framing), body_deadline) {
+            (Some(end), _) => Ok(end),
+            (None, Some(deadline)) => {
                 match tokio::time::timeout_at(
                     deadline,
                     forward_response_body(
@@ -560,6 +572,7 @@ pub(super) async fn proxy_http_request(
                         buf,
                         &mut framing,
                         state.idle_body_timeout,
+                        timer.as_mut(),
                     ),
                 )
                 .await
@@ -575,13 +588,14 @@ pub(super) async fn proxy_http_request(
                     }
                 }
             }
-            None => {
+            (None, None) => {
                 forward_response_body(
                     &mut backend,
                     client,
                     buf,
                     &mut framing,
                     state.idle_body_timeout,
+                    timer.as_mut(),
                 )
                 .await
             }
