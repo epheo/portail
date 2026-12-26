@@ -19,6 +19,8 @@
 - Where two entries of a `set` name one header, in any case, the first counts. HTTP/1 sent both, gRPC the last. Two of `Host` were refused, and still are by an older data plane: upgrade it before writing them.
 - A rule's `timeouts.backendRequest` runs to the answer's last byte. It stopped at the first: a download or a stream that outlasts it is now cut. Raise it there, or unset it.
 - `backendRequest: 0s` is no limit. It meant the default, 30 s to the first byte.
+- A Managed Gateway's `spec.infrastructure` labels and annotations go on its Service and PodDisruptionBudget, not on what makes its pods ([deployment](deployment.md#labels-and-annotations)). They were ignored: check what yours ask for, a load balancer's settings above all.
+- Apply this release's GatewayParameters CRD before setting `infrastructureMetadataOnPods`: the older one drops the field.
 - A Gateway with no `replicas` in its GatewayParameters may be scaled by an autoscaler: the controller set it back to 1. It also no longer undoes a scale to 0.
 - A request mirror's backend now does its work: its connection closed as soon as the copy was sent, and many servers cancel a request then. Expect more load on it, and its answers' bytes, dropped, on the data plane's network.
 - An HTTP/1.0 client asking for keep-alive gets `Connection: close` and the close: a connection per request. It was left open without being told.

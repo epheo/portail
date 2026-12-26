@@ -1024,6 +1024,8 @@ mod tests {
             external_name_backends: crate::kubernetes::crds::ExternalNameBackends::Refused,
             service_endpoints_on_attached_networks:
                 crate::kubernetes::crds::AttachedNetworkEndpoints::Refused,
+            infrastructure_metadata_on_pods:
+                crate::kubernetes::crds::InfrastructureMetadataOnPods::Refused,
             proxy_sources: vec![],
             trusted_gateways: vec![],
             access_log: crate::kubernetes::crds::AccessLog::Disabled,

@@ -150,6 +150,7 @@ spec:
     trustedSources:
     - cidr: 10.250.0.0/16
     - gateway: {namespace: portail-edge, name: edge}
+  infrastructureMetadataOnPods: Refused  # Managed; Refused | Allowed; the GatewayClass's only
   accessLog: Disabled        # Managed; Disabled | Stdout
   http2: Disabled            # Managed; Disabled | Enabled
 ```
@@ -185,6 +186,31 @@ Rules:
 - Invalid parameters change nothing that runs: the last configuration and the provisioned objects stay, so a typo never takes a Gateway down.
 
 Multus: the pods get `k8s.v1.cni.cncf.io/networks` with `networks`, then each Network address not already listed.
+
+### Labels and annotations
+
+A Managed Gateway's `spec.infrastructure.labels` and `annotations` go on its Service and PodDisruptionBudget:
+
+```yaml
+spec:
+  infrastructure:
+    annotations:
+      metallb.io/address-pool: public
+```
+
+- The controller's own labels win over them, and keys under `portail.epheo.eu/` are left out.
+- Leave out a key another controller writes back, such as `cloud.google.com/neg-status`: the two would undo each other without end.
+- A value the apiserver refuses gives `Programmed=False`, with its message. On the Service, a new listener's port waits until it is corrected.
+
+The pods, and the Deployment and ServiceAccount behind them, have none of it by default:
+
+- Such metadata may change a pod's image, inject a sidecar, attach a network, or make the pod an endpoint of another Service.
+- `infrastructureMetadataOnPods: Allowed` in the GatewayClass's parameters puts it there too.
+- A Gateway's own parameters cannot set it: it would be `Accepted=False`, reason `InvalidParameters`.
+- Any Gateway of the cluster may name that class. Allow it where whoever edits a Gateway may create pods in its namespace, or restrict the class by admission.
+- Allowed, any change to the metadata rolls the pods, a load balancer's annotation included.
+- Multus annotations never go on the pods from there: networks come from `networks` and the Gateway's Network addresses.
+- The Gateway API feature `GatewayInfrastructurePropagation` asks for the metadata on the pods, so portail does not claim it.
 
 ### externalIPs
 

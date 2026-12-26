@@ -16,8 +16,8 @@ use crate::dataplane::addresses::in_cidr;
 use crate::kubernetes::addresses::NETWORK_ADDRESS_TYPE;
 use crate::kubernetes::crds::{
     AccessLog, AttachedNetworkEndpoints, ControllerTransport, ExternalNameBackends,
-    GatewayParameters, GatewayParametersSpec, Http2, NetworkSelection, Provisioning,
-    ServiceParameters, ServiceType,
+    GatewayParameters, GatewayParametersSpec, Http2, InfrastructureMetadataOnPods,
+    NetworkSelection, Provisioning, ServiceParameters, ServiceType,
 };
 use crate::proxy::proxy_protocol::Cidr;
 use crate::sync::GatewayKey;
@@ -46,6 +46,7 @@ pub(crate) struct Params {
     pub controller_transport: ControllerTransport,
     pub external_name_backends: ExternalNameBackends,
     pub service_endpoints_on_attached_networks: AttachedNetworkEndpoints,
+    pub infrastructure_metadata_on_pods: InfrastructureMetadataOnPods,
     /// CIDRs whose connections open with a PROXY v2 header.
     pub proxy_sources: Vec<String>,
     /// Gateways whose data planes' addresses join `proxy_sources` once
@@ -118,6 +119,15 @@ pub(crate) fn resolve(ctx: &ControllerCtx, gateway: &Gateway) -> Result<Params, 
     {
         return Err(
             "service.externalIPs: only the GatewayClass's parameters may set it".to_string(),
+        );
+    }
+    if own
+        .as_ref()
+        .is_some_and(|s| s.infrastructure_metadata_on_pods.is_some())
+    {
+        return Err(
+            "infrastructureMetadataOnPods: only the GatewayClass's parameters may set it"
+                .to_string(),
         );
     }
     let external_ip_cidrs = external_ip_cidrs(class.as_ref())?;
@@ -306,6 +316,7 @@ fn builtin(image: &str) -> GatewayParametersSpec {
         controller_transport: Some(ControllerTransport::Direct),
         external_name_backends: Some(ExternalNameBackends::Refused),
         service_endpoints_on_attached_networks: Some(AttachedNetworkEndpoints::Refused),
+        infrastructure_metadata_on_pods: Some(InfrastructureMetadataOnPods::Refused),
         proxy_protocol: None,
         access_log: Some(AccessLog::Disabled),
         http2: Some(Http2::Disabled),
@@ -345,6 +356,7 @@ fn merge(
             controller_transport,
             external_name_backends,
             service_endpoints_on_attached_networks,
+            infrastructure_metadata_on_pods,
             proxy_protocol,
             access_log,
             http2,
@@ -354,6 +366,8 @@ fn merge(
         base.external_name_backends = external_name_backends.or(base.external_name_backends);
         base.service_endpoints_on_attached_networks =
             service_endpoints_on_attached_networks.or(base.service_endpoints_on_attached_networks);
+        base.infrastructure_metadata_on_pods =
+            infrastructure_metadata_on_pods.or(base.infrastructure_metadata_on_pods);
         base.replicas = replicas.or(base.replicas);
         base.image = image.or(base.image);
         base.resources = resources.or(base.resources);
@@ -452,6 +466,9 @@ fn concrete(spec: GatewayParametersSpec, network_address: bool) -> Result<Params
         service_endpoints_on_attached_networks: spec
             .service_endpoints_on_attached_networks
             .unwrap_or(AttachedNetworkEndpoints::Refused),
+        infrastructure_metadata_on_pods: spec
+            .infrastructure_metadata_on_pods
+            .unwrap_or(InfrastructureMetadataOnPods::Refused),
         proxy_sources,
         trusted_gateways,
         access_log: spec.access_log.unwrap_or(AccessLog::Disabled),
@@ -599,6 +616,7 @@ mod tests {
                 controller_transport: ControllerTransport::Direct,
                 external_name_backends: ExternalNameBackends::Refused,
                 service_endpoints_on_attached_networks: AttachedNetworkEndpoints::Refused,
+                infrastructure_metadata_on_pods: InfrastructureMetadataOnPods::Refused,
                 proxy_sources: vec![],
                 trusted_gateways: vec![],
                 access_log: AccessLog::Disabled,
@@ -1222,6 +1240,40 @@ networks: [{name: br-ex-network, ips: [172.16.87.21/24]}]
         let err = check_class(&ctx, &class).unwrap_err();
         assert!(err.contains("allowedCIDRs[1]"), "{err}");
         assert!(resolve_in(&cluster, &testkit::gateway("gw", 1)).is_err());
+    }
+
+    /// Whoever edits a Gateway may write its parameters too: what they put
+    /// on the pods is for the class to allow.
+    #[tokio::test]
+    async fn metadata_on_pods_is_the_classs_to_allow() {
+        let mut cluster = cluster(Some(class_ref(Some("portail-system"), "defaults")));
+        let allowed = "infrastructureMetadataOnPods: Allowed";
+        apply(
+            &mut cluster.parameters,
+            parameters("portail-system", "defaults", "replicas: 1"),
+        );
+        let params = resolve_in(&cluster, &testkit::gateway("gw", 1)).unwrap();
+        assert_eq!(
+            params.infrastructure_metadata_on_pods,
+            InfrastructureMetadataOnPods::Refused
+        );
+
+        apply(
+            &mut cluster.parameters,
+            parameters("default", "mine", allowed),
+        );
+        let err = resolve_in(&cluster, &gateway_with_ref("mine")).unwrap_err();
+        assert!(err.contains("only the GatewayClass's parameters"), "{err}");
+
+        apply(
+            &mut cluster.parameters,
+            parameters("portail-system", "defaults", allowed),
+        );
+        let params = resolve_in(&cluster, &testkit::gateway("gw", 1)).unwrap();
+        assert_eq!(
+            params.infrastructure_metadata_on_pods,
+            InfrastructureMetadataOnPods::Allowed
+        );
     }
 
     #[tokio::test]
