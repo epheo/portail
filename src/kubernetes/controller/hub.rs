@@ -12,6 +12,7 @@ use tokio::time::Instant;
 use crate::sync::{GatewayKey, Snapshot};
 
 /// A Gateway's published snapshots.
+#[derive(Default)]
 struct Slot {
     current: watch::Sender<Option<Arc<Snapshot>>>,
     /// What `current` replaced: data planes that have not applied the
@@ -22,17 +23,6 @@ struct Slot {
     /// When this controller first published the Gateway: its leadership
     /// began, or the Gateway became its.
     first_published: Option<Instant>,
-}
-
-impl Slot {
-    fn new() -> Self {
-        Self {
-            current: watch::Sender::new(None),
-            previous: None,
-            published: None,
-            first_published: None,
-        }
-    }
 }
 
 #[derive(Default)]
@@ -49,9 +39,7 @@ impl Hub {
     /// an unchanged translation wakes no poll and keeps the current `Arc`.
     pub(crate) fn publish(&self, snapshot: Snapshot) -> bool {
         let mut slots = self.slots();
-        let slot = slots
-            .entry(snapshot.gateway.key())
-            .or_insert_with(Slot::new);
+        let slot = slots.entry(snapshot.gateway.key()).or_default();
         if slot
             .current
             .borrow()
@@ -84,7 +72,7 @@ impl Hub {
     pub(crate) fn subscribe(&self, key: &GatewayKey) -> watch::Receiver<Option<Arc<Snapshot>>> {
         self.slots()
             .entry(key.clone())
-            .or_insert_with(Slot::new)
+            .or_default()
             .current
             .subscribe()
     }

@@ -183,7 +183,7 @@ pub(super) fn without_transition_times(value: &Value) -> Value {
 
 /// One Gateway status condition, as computed by the reconciler.
 /// Bundles the previously-loose `(bool, reason, message)` triple.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct GatewayCondition {
     pub ok: bool,
     pub reason: String,
@@ -199,12 +199,16 @@ impl GatewayCondition {
         }
     }
 
-    pub fn invalid(message: impl Into<String>) -> Self {
+    pub fn failed(reason: &str, message: impl Into<String>) -> Self {
         Self {
             ok: false,
-            reason: "Invalid".into(),
+            reason: reason.into(),
             message: message.into(),
         }
+    }
+
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self::failed("Invalid", message)
     }
 }
 

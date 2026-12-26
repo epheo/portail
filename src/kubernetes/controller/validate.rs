@@ -53,6 +53,7 @@ impl CertRefError {
 /// Outcome of resolving every certificateRef on a Gateway: PEM bytes for the
 /// refs to serve, the first error for each ref that did not validate. A ref
 /// can be in both: a bad rotation serves its last good pair, unresolved.
+#[derive(Default)]
 pub(super) struct ResolvedCerts {
     pub valid: CertData,
     /// What is wrong with a Secret itself, whoever refers to it.
@@ -244,11 +245,7 @@ pub(super) fn resolve_gateway_certs(
     store_secrets: &Store<Secret>,
     last_good: &LastGoodCerts,
 ) -> ResolvedCerts {
-    let mut resolved = ResolvedCerts {
-        valid: CertData::new(),
-        errors: HashMap::new(),
-        denied: HashMap::new(),
-    };
+    let mut resolved = ResolvedCerts::default();
     for listener in &gateway.spec.listeners {
         let Some(tls) = &listener.tls else { continue };
         let Some(cert_refs) = &tls.certificate_refs else {
@@ -523,14 +520,10 @@ pub(super) fn validate_gateway(
                 "IPAddress" | "Hostname" => {}
                 t if t == NETWORK_ADDRESS_TYPE => {}
                 _ => {
-                    cond = status::GatewayCondition {
-                        ok: false,
-                        reason: "UnsupportedAddress".to_string(),
-                        message: format!(
-                            "Unsupported address type '{}' in spec.addresses",
-                            addr_type
-                        ),
-                    };
+                    cond = status::GatewayCondition::failed(
+                        "UnsupportedAddress",
+                        format!("Unsupported address type '{addr_type}' in spec.addresses"),
+                    );
                     break;
                 }
             }
@@ -545,11 +538,10 @@ pub(super) fn validate_gateway(
         .peekable();
     let has_own = own_statuses.peek().is_some();
     if cond.ok && has_own && own_statuses.all(|(_, ls)| !ls.accepted) {
-        cond = status::GatewayCondition {
-            ok: false,
-            reason: "ListenersNotValid".to_string(),
-            message: "All listeners are rejected due to conflicts or errors".to_string(),
-        };
+        cond = status::GatewayCondition::failed(
+            "ListenersNotValid",
+            "All listeners are rejected due to conflicts or errors",
+        );
     } else if cond.ok {
         // Gateway API, Listener: a Gateway with Conflicted listeners MUST
         // carry ListenersNotValid, accepted or not.
@@ -685,11 +677,7 @@ mod tests {
     #[test]
     fn validate_gateway_propagates_cert_error_into_resolved_refs() {
         let gw = https_gateway("bad-cert");
-        let mut certs = ResolvedCerts {
-            valid: CertData::new(),
-            errors: HashMap::new(),
-            denied: HashMap::new(),
-        };
+        let mut certs = ResolvedCerts::default();
         certs.errors.insert(
             ("bad-cert".into(), "default".into()),
             CertRefError::Invalid(
@@ -710,11 +698,7 @@ mod tests {
     #[test]
     fn validate_gateway_valid_cert_resolves() {
         let gw = https_gateway("good");
-        let mut certs = ResolvedCerts {
-            valid: CertData::new(),
-            errors: HashMap::new(),
-            denied: HashMap::new(),
-        };
+        let mut certs = ResolvedCerts::default();
         certs
             .valid
             .insert(("good".into(), "default".into()), (vec![1], vec![2]));
@@ -727,11 +711,7 @@ mod tests {
     fn validate_gateway_https_without_tls_config() {
         let mut gw = https_gateway("unused");
         gw.spec.listeners[0].tls = None;
-        let certs = ResolvedCerts {
-            valid: CertData::new(),
-            errors: HashMap::new(),
-            denied: HashMap::new(),
-        };
+        let certs = ResolvedCerts::default();
         let (listeners, _) = validate_gateway(&gw, "default", &certs);
         let ls = &listeners["https"];
         assert!(!ls.resolved_refs);
@@ -761,11 +741,7 @@ mod tests {
             ]),
             namespaces: None,
         });
-        let certs = ResolvedCerts {
-            valid: CertData::new(),
-            errors: HashMap::new(),
-            denied: HashMap::new(),
-        };
+        let certs = ResolvedCerts::default();
         let (listeners, _) = validate_gateway(&gw, "default", &certs);
         let ls = &listeners["https"];
         assert!(ls.resolved_refs, "{}", ls.resolved_refs_message);
@@ -803,11 +779,7 @@ mod tests {
             }),
             ..listener("tls-passthrough", 443, "TLS", None)
         }];
-        let certs = ResolvedCerts {
-            valid: CertData::new(),
-            errors: HashMap::new(),
-            denied: HashMap::new(),
-        };
+        let certs = ResolvedCerts::default();
         let (listeners, _) = validate_gateway(&gw, "default", &certs);
         let ls = &listeners["tls-passthrough"];
         assert!(ls.accepted);
@@ -829,19 +801,8 @@ mod tests {
         let mut gw = https_gateway("unused");
         gw.spec.listeners[0].tls = None;
         gw.spec.listeners[0].protocol = "HTTP".into();
-        gw.spec.listeners.push(GatewayListeners {
-            name: "grpc".into(),
-            port: 9090,
-            protocol: "GRPC".into(),
-            hostname: None,
-            tls: None,
-            allowed_routes: None,
-        });
-        let certs = ResolvedCerts {
-            valid: CertData::new(),
-            errors: HashMap::new(),
-            denied: HashMap::new(),
-        };
+        gw.spec.listeners.push(listener("grpc", 9090, "GRPC", None));
+        let certs = ResolvedCerts::default();
         let (listeners, gw_cond) = validate_gateway(&gw, "default", &certs);
         let bad = &listeners["grpc"];
         assert!(!bad.accepted && !bad.programmed);
@@ -860,19 +821,8 @@ mod tests {
         let mut gw = https_gateway("unused");
         gw.spec.listeners[0].tls = None;
         gw.spec.listeners[0].protocol = "HTTP".into();
-        gw.spec.listeners.push(GatewayListeners {
-            name: "tcp".into(),
-            port: 443,
-            protocol: "TCP".into(),
-            hostname: None,
-            tls: None,
-            allowed_routes: None,
-        });
-        let certs = ResolvedCerts {
-            valid: CertData::new(),
-            errors: HashMap::new(),
-            denied: HashMap::new(),
-        };
+        gw.spec.listeners.push(listener("tcp", 443, "TCP", None));
+        let certs = ResolvedCerts::default();
         let (listeners, gw_cond) = validate_gateway(&gw, "default", &certs);
         assert!(listeners.values().all(|ls| ls.conflicted && !ls.accepted));
         assert!(
@@ -907,11 +857,7 @@ mod tests {
             listener("web-dup", 80, "HTTP", Some("a.example.com")),
             listener("web-other", 80, "HTTP", Some("b.example.com")),
         ];
-        let certs = ResolvedCerts {
-            valid: CertData::new(),
-            errors: HashMap::new(),
-            denied: HashMap::new(),
-        };
+        let certs = ResolvedCerts::default();
         let (listeners, gw_cond) = validate_gateway(&gw, "default", &certs);
         for name in ["tcp-a", "tcp-b", "dns-a", "dns-b", "web", "web-dup"] {
             let ls = &listeners[name];
@@ -939,11 +885,7 @@ mod tests {
             listener("web", 8080, "HTTP", None),
             listener("quic", 8080, "UDP", None),
         ];
-        let certs = ResolvedCerts {
-            valid: CertData::new(),
-            errors: HashMap::new(),
-            denied: HashMap::new(),
-        };
+        let certs = ResolvedCerts::default();
         let (listeners, gw_cond) = validate_gateway(&gw, "default", &certs);
         for name in ["dns-tcp", "dns-udp", "web", "quic"] {
             let ls = &listeners[name];
@@ -984,11 +926,7 @@ mod tests {
         gw.spec.listeners[0].name = "web".into();
         gw.spec.listeners[0].hostname = Some("web.example.com".into());
         gw.spec.listeners.push(passthrough);
-        let certs = ResolvedCerts {
-            valid: CertData::new(),
-            errors: HashMap::new(),
-            denied: HashMap::new(),
-        };
+        let certs = ResolvedCerts::default();
         let (listeners, gw_cond) = validate_gateway(&gw, "default", &certs);
         for name in ["web", "db"] {
             let ls = &listeners[name];
@@ -1019,11 +957,7 @@ mod tests {
         };
         let mut gw = https_gateway("unused");
         gw.spec.listeners = vec![terminate.clone()];
-        let certs = ResolvedCerts {
-            valid: CertData::new(),
-            errors: HashMap::new(),
-            denied: HashMap::new(),
-        };
+        let certs = ResolvedCerts::default();
         let (listeners, _) = validate_gateway(&gw, "default", &certs);
         let entry = status::listener_entry(&terminate, &listeners["db"], 0, Some(1));
         assert_eq!(entry["supportedKinds"], serde_json::json!([]));
@@ -1051,11 +985,7 @@ mod tests {
             ..listener("db", 443, "TLS", Some("web.example.com"))
         };
         gw.spec.listeners.push(terminate);
-        let certs = ResolvedCerts {
-            valid: CertData::new(),
-            errors: HashMap::new(),
-            denied: HashMap::new(),
-        };
+        let certs = ResolvedCerts::default();
         let (listeners, gw_cond) = validate_gateway(&gw, "default", &certs);
         let db = &listeners["db"];
         assert!(!db.accepted && !db.programmed && !db.conflicted);
@@ -1093,11 +1023,7 @@ mod tests {
             });
             let tls = serde_json::json!({ "frontend": frontend });
             gw.spec.tls = Some(serde_json::from_value(tls).unwrap());
-            let certs = ResolvedCerts {
-                valid: CertData::new(),
-                errors: HashMap::new(),
-                denied: HashMap::new(),
-            };
+            let certs = ResolvedCerts::default();
             let (statuses, gw_cond) = validate_gateway(&gw, "default", &certs);
             assert!(gw_cond.ok);
             let served = served_gateway(&gw, &certs);
@@ -1674,12 +1600,7 @@ mod tests {
                 );
                 let patch = p.api.status_patch("gateways", "gw").unwrap();
                 for listener in patch["status"]["listeners"].as_array().unwrap() {
-                    let programmed = listener["conditions"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .find(|c| c["type"] == "Programmed")
-                        .unwrap();
+                    let programmed = testkit::condition(listener, "Programmed");
                     assert_eq!(programmed["status"], "True", "{listener}");
                 }
             });

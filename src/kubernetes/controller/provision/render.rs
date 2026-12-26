@@ -628,9 +628,6 @@ mod tests {
     use super::super::super::params;
     use super::super::super::testkit::{self, apply, MockApi, TestCluster, CONTROLLER};
     use super::*;
-    use crate::kubernetes::crds::GatewayParameters;
-    use gateway_api::gatewayclasses::GatewayClassParametersRef;
-    use gateway_api::gateways::{GatewayInfrastructure, GatewayInfrastructureParametersRef};
 
     /// A Gateway `name` in `edge` with these listeners and addresses.
     fn gateway(name: &str, listeners: serde_json::Value, addresses: serde_json::Value) -> Gateway {
@@ -661,30 +658,16 @@ mod tests {
         let mut gc = testkit::gateway_class("portail", CONTROLLER);
         let mut gw = gw.clone();
         let mut add = |namespace: &str, name: &str, yaml: &str| {
-            let mut p = GatewayParameters::new(name, serde_yaml::from_str(yaml).unwrap());
-            p.metadata.namespace = Some(namespace.into());
-            apply(&mut cluster.parameters, p);
+            let params = testkit::parameters(namespace, name, yaml);
+            apply(&mut cluster.parameters, params);
         };
         if let Some(yaml) = class {
             add("portail-system", "class", yaml);
-            gc.spec.parameters_ref = Some(GatewayClassParametersRef {
-                group: "portail.epheo.eu".into(),
-                kind: "GatewayParameters".into(),
-                name: "class".into(),
-                namespace: Some("portail-system".into()),
-            });
+            gc.spec.parameters_ref = Some(testkit::class_ref(Some("portail-system"), "class"));
         }
         if let Some(yaml) = own {
             add("edge", "own", yaml);
-            let infrastructure = GatewayInfrastructure::default();
-            gw.spec
-                .infrastructure
-                .get_or_insert(infrastructure)
-                .parameters_ref = Some(GatewayInfrastructureParametersRef {
-                group: "portail.epheo.eu".into(),
-                kind: "GatewayParameters".into(),
-                name: "own".into(),
-            });
+            gw = testkit::with_parameters(gw, "own");
         }
         apply(&mut cluster.gateway_classes, gc);
         let ctx = cluster.ctx(MockApi::default().client());

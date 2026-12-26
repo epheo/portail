@@ -760,7 +760,7 @@ pub(super) mod testing {
 #[cfg(test)]
 mod tests {
     use super::super::issuer::testing::{self as keys, pod_claims, Signer};
-    use super::super::testkit::MockApi;
+    use super::super::testkit::{settle, MockApi};
     use super::testing::*;
     use super::*;
     use serde_json::json;
@@ -1124,12 +1124,6 @@ mod tests {
             }
         });
         Client::new(service, "default")
-    }
-
-    async fn settle() {
-        for _ in 0..100 {
-            tokio::task::yield_now().await;
-        }
     }
 
     /// Forged well-formed tokens hold every review permit for unknown

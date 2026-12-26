@@ -22,6 +22,7 @@ use kube::ResourceExt;
 use super::params::{self, Params};
 use super::provision;
 use super::reconcile::{class_owner, ClassOwner};
+use super::wakes::Wakes;
 use super::ControllerCtx;
 use crate::kubernetes::crds::{Provisioning, ServiceType};
 use crate::sync::GatewayKey;
@@ -174,21 +175,10 @@ pub(crate) fn assign(
 }
 
 /// What each Gateway's last pass asked for and was allowed.
+#[derive(Default)]
 pub(crate) struct Claims {
     asked: Mutex<HashMap<GatewayKey, BTreeSet<IpAddr>>>,
-    wakes: mpsc::UnboundedSender<GatewayKey>,
-    receiver: Mutex<Option<mpsc::UnboundedReceiver<GatewayKey>>>,
-}
-
-impl Default for Claims {
-    fn default() -> Self {
-        let (wakes, receiver) = mpsc::unbounded();
-        Self {
-            asked: Mutex::default(),
-            wakes,
-            receiver: Mutex::new(Some(receiver)),
-        }
-    }
+    wakes: Wakes<GatewayKey>,
 }
 
 impl Claims {
@@ -236,17 +226,14 @@ impl Claims {
         }
         for (other, ips) in asked {
             if other != gateway && !ips.is_disjoint(moved) {
-                let _ = self.wakes.unbounded_send(other.clone());
+                self.wakes.send(other.clone());
             }
         }
     }
 
     /// Every Gateway to reconcile again for its addresses. Taken once.
     pub(crate) fn wakes(&self) -> Option<mpsc::UnboundedReceiver<GatewayKey>> {
-        self.receiver
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
+        self.wakes.take()
     }
 }
 
@@ -254,29 +241,19 @@ impl Claims {
 mod tests {
     use super::super::testkit::{self, apply, MockApi, TestCluster, CONTROLLER};
     use super::*;
-    use crate::kubernetes::crds::GatewayParameters;
-    use gateway_api::gatewayclasses::GatewayClassParametersRef;
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 
     /// A Managed class whose Gateways may ask for 192.0.2.0/28.
     fn cluster() -> TestCluster {
         let mut cluster = TestCluster::default();
-        let mut params = GatewayParameters::new(
+        let params = testkit::parameters(
+            "portail-system",
             "defaults",
-            serde_yaml::from_str(
-                "service: {type: ClusterIP, externalIPs: {allowedCIDRs: [192.0.2.0/28]}}",
-            )
-            .unwrap(),
+            "service: {type: ClusterIP, externalIPs: {allowedCIDRs: [192.0.2.0/28]}}",
         );
-        params.metadata.namespace = Some("portail-system".into());
         apply(&mut cluster.parameters, params);
         let mut class = testkit::gateway_class("portail", CONTROLLER);
-        class.spec.parameters_ref = Some(GatewayClassParametersRef {
-            group: "portail.epheo.eu".into(),
-            kind: "GatewayParameters".into(),
-            name: "defaults".into(),
-            namespace: Some("portail-system".into()),
-        });
+        class.spec.parameters_ref = Some(testkit::class_ref(Some("portail-system"), "defaults"));
         apply(&mut cluster.gateway_classes, class);
         cluster
     }

@@ -9,6 +9,7 @@ use futures::channel::mpsc;
 
 use super::hub::Hub;
 use super::reports::ReportStore;
+use super::wakes::Wakes;
 use crate::config::{parse_gateway_backend_name, BackendRef, PortailConfig};
 use crate::logging::debug;
 use crate::proxy::proxy_protocol::Cidr;
@@ -32,10 +33,10 @@ const MAX_ENDPOINTS: usize = 64;
 /// another is reconciled when that one's exposure changes, never on its
 /// other report churn: a busy target would rerun its edges on every
 /// report.
+#[derive(Default)]
 pub(crate) struct GatewayBackends {
     state: Mutex<State>,
-    wakes: mpsc::UnboundedSender<GatewayKey>,
-    receiver: Mutex<Option<mpsc::UnboundedReceiver<GatewayKey>>>,
+    wakes: Wakes<GatewayKey>,
 }
 
 #[derive(Default)]
@@ -56,17 +57,6 @@ impl State {
             .filter(|(_, targets)| targets.contains(target))
             .map(|(referrer, _)| referrer.clone())
             .collect()
-    }
-}
-
-impl Default for GatewayBackends {
-    fn default() -> Self {
-        let (wakes, receiver) = mpsc::unbounded();
-        Self {
-            state: Mutex::default(),
-            wakes,
-            receiver: Mutex::new(Some(receiver)),
-        }
     }
 }
 
@@ -104,7 +94,7 @@ impl GatewayBackends {
             state.exposed.insert(target.clone(), now);
         }
         for referrer in state.dependents(target) {
-            let _ = self.wakes.unbounded_send(referrer);
+            self.wakes.send(referrer);
         }
     }
 
@@ -118,7 +108,7 @@ impl GatewayBackends {
         for target in gone {
             state.exposed.remove(&target);
             for referrer in state.dependents(&target) {
-                let _ = self.wakes.unbounded_send(referrer);
+                self.wakes.send(referrer);
             }
         }
     }
@@ -149,10 +139,7 @@ impl GatewayBackends {
     /// Gateways to reconcile because a Gateway they name moved. Taken
     /// once, by the controller.
     pub(crate) fn wakes(&self) -> Option<mpsc::UnboundedReceiver<GatewayKey>> {
-        self.receiver
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
+        self.wakes.take()
     }
 
     #[cfg(test)]
@@ -1014,13 +1001,7 @@ mod tests {
         let mut wakes = backends.wakes().unwrap();
         let edge = GatewayKey::new("edge", "public");
         backends.record(edge.clone(), [target()].into());
-        let mut woken = || {
-            let mut out = vec![];
-            while let Ok(key) = wakes.try_recv() {
-                out.push(key);
-            }
-            out
-        };
+        let mut woken = move || std::iter::from_fn(|| wakes.try_recv().ok()).collect::<Vec<_>>();
         let refresh = || backends.refresh(&target(), &hub, &reports);
 
         let mut instance = report(Some("10.250.0.7"), None, &[]);

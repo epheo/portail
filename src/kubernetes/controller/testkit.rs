@@ -23,16 +23,16 @@ use gateway_api::experimental::tcproutes::v1::TcpRoute;
 use gateway_api::experimental::tlsroutes::v1::TlsRoute;
 use gateway_api::experimental::udproutes::v1::UdpRoute;
 use gateway_api::gatewayclasses::{GatewayClass, GatewayClassParametersRef, GatewayClassSpec};
-use gateway_api::gateways::{Gateway, GatewayListeners, GatewaySpec};
+use gateway_api::gateways::{
+    Gateway, GatewayInfrastructureParametersRef, GatewayListeners, GatewaySpec,
+};
 use gateway_api::referencegrants::v1beta1::ReferenceGrant;
 
 use super::reconcile::{finish, forget_deleted_gateways, publish, Step};
 use super::reports::InstanceId;
 use super::{ControllerCtx, ReconcileError, ResourceCache};
 use crate::dataplane::Applier;
-use crate::kubernetes::crds::{
-    GatewayParameters, GatewayParametersSpec, Provisioning, RateLimitPolicy,
-};
+use crate::kubernetes::crds::{GatewayParameters, RateLimitPolicy};
 use crate::sync::{GatewayKey, Snapshot};
 
 pub(super) const CONTROLLER: &str = "epheo.eu/portail";
@@ -311,6 +311,62 @@ pub(super) fn gateway_class(name: &str, controller: &str) -> GatewayClass {
     }
 }
 
+/// GatewayParameters of the spec `yaml`.
+pub(super) fn parameters(namespace: &str, name: &str, yaml: &str) -> GatewayParameters {
+    let mut p = GatewayParameters::new(name, serde_yaml::from_str(yaml).unwrap());
+    p.metadata.namespace = Some(namespace.into());
+    p
+}
+
+pub(super) fn class_ref(namespace: Option<&str>, name: &str) -> GatewayClassParametersRef {
+    GatewayClassParametersRef {
+        group: "portail.epheo.eu".into(),
+        kind: "GatewayParameters".into(),
+        name: name.into(),
+        namespace: namespace.map(Into::into),
+    }
+}
+
+/// `gw` naming GatewayParameters `name` as its own.
+pub(super) fn with_parameters(mut gw: Gateway, name: &str) -> Gateway {
+    let infrastructure = gw.spec.infrastructure.get_or_insert_default();
+    infrastructure.parameters_ref = Some(GatewayInfrastructureParametersRef {
+        group: "portail.epheo.eu".into(),
+        kind: "GatewayParameters".into(),
+        name: name.into(),
+    });
+    gw
+}
+
+/// The condition `kind` of a written status or one of its entries.
+pub(super) fn condition(status: &Value, kind: &str) -> Value {
+    let mut conditions = status["conditions"].as_array().unwrap().iter();
+    conditions.find(|c| c["type"] == kind).unwrap().clone()
+}
+
+/// Every observedGeneration in a written status.
+pub(super) fn observed_generations(v: &Value) -> Vec<i64> {
+    match v {
+        Value::Object(map) => map
+            .iter()
+            .flat_map(|(k, v)| match (k.as_str(), v.as_i64()) {
+                ("observedGeneration", Some(g)) => vec![g],
+                _ => observed_generations(v),
+            })
+            .collect(),
+        Value::Array(items) => items.iter().flat_map(observed_generations).collect(),
+        _ => vec![],
+    }
+}
+
+/// Lets in-process requests and the tasks they wake run to completion
+/// without moving the paused clock.
+pub(super) async fn settle() {
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+}
+
 /// The regression anchor of the controller split: a reconcile with one
 /// data plane in the loop, in-process. Each pass translates and publishes,
 /// applies the hub's snapshot (or clears on a 404), records the report and
@@ -336,22 +392,10 @@ impl Pipeline {
     pub fn led_by(leader: super::leader::Leader) -> Self {
         let api = MockApi::default();
         let mut cluster = TestCluster::default();
-        let mut unmanaged = GatewayParameters::new(
-            "unmanaged",
-            GatewayParametersSpec {
-                provisioning: Some(Provisioning::Unmanaged),
-                ..Default::default()
-            },
-        );
-        unmanaged.metadata.namespace = Some("default".into());
+        let unmanaged = parameters("default", "unmanaged", "provisioning: Unmanaged");
         apply(&mut cluster.parameters, unmanaged);
         let mut class = gateway_class("portail", CONTROLLER);
-        class.spec.parameters_ref = Some(GatewayClassParametersRef {
-            group: "portail.epheo.eu".into(),
-            kind: "GatewayParameters".into(),
-            name: "unmanaged".into(),
-            namespace: Some("default".into()),
-        });
+        class.spec.parameters_ref = Some(class_ref(Some("default"), "unmanaged"));
         apply(&mut cluster.gateway_classes, class);
         let ctx = cluster.ctx_led(api.client(), leader);
         let perf = crate::config::PerformanceConfig::default();

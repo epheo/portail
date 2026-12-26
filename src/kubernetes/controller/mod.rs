@@ -28,6 +28,7 @@ mod server;
 mod testkit;
 mod translate;
 mod validate;
+mod wakes;
 mod watch;
 
 use crate::kubernetes::reads::{Kind as ReadKind, ReadIndex, Recorded};
@@ -213,70 +214,36 @@ pub async fn run(args: ControllerArgs, shutdown: CancellationToken) -> anyhow::R
     // A route in any namespace, of any kind, may parentRef a Gateway and must
     // get a status (attached, or rejected with NotAllowedByListeners /
     // NoMatchingParent), which requires observing it.
-    let (store_http_routes, http_route_stream) =
-        create_reflector(Api::<HttpRoute>::all(client.clone()), &listings);
+    let (store_http_routes, http_route_stream) = create_reflector::<HttpRoute>(&client, &listings);
     // RateLimitPolicy and GatewayParameters ride the optional-CRD path like
     // the experimental routes: a plain Gateway API install lacks the routes,
     // a missing GatewayParameters CRD must not hold every Gateway either.
     let pending_watches = Arc::new(PendingWatches::default());
-    let (store_tcp_routes, tcp_route_stream) = create_optional_reflector(
-        Api::<TcpRoute>::all(client.clone()),
-        &client,
-        &pending_watches,
-        &listings,
-    );
+    let (store_tcp_routes, tcp_route_stream) =
+        create_optional_reflector::<TcpRoute>(&client, &pending_watches, &listings);
     // In the standard channel since v1.1, but a cluster on older CRDs has
     // none: a missing kind must not hold every Gateway.
-    let (store_grpc_routes, grpc_route_stream) = create_optional_reflector(
-        Api::<GrpcRoute>::all(client.clone()),
-        &client,
-        &pending_watches,
-        &listings,
-    );
-    let (store_tls_routes, tls_route_stream) = create_optional_reflector(
-        Api::<TlsRoute>::all(client.clone()),
-        &client,
-        &pending_watches,
-        &listings,
-    );
-    let (store_udp_routes, udp_route_stream) = create_optional_reflector(
-        Api::<UdpRoute>::all(client.clone()),
-        &client,
-        &pending_watches,
-        &listings,
-    );
-    let (store_rate_limit_policies, policy_stream) = create_optional_reflector(
-        Api::<RateLimitPolicy>::all(client.clone()),
-        &client,
-        &pending_watches,
-        &listings,
-    );
-    let (store_gateway_parameters, params_stream) = create_optional_reflector(
-        Api::<GatewayParameters>::all(client.clone()),
-        &client,
-        &pending_watches,
-        &listings,
-    );
-    let (store_listener_sets, listener_set_stream) = create_optional_reflector(
-        Api::<ListenerSet>::all(client.clone()),
-        &client,
-        &pending_watches,
-        &listings,
-    );
-    let (store_backend_tls_policies, backend_tls_stream) = create_optional_reflector(
-        Api::<BackendTlsPolicy>::all(client.clone()),
-        &client,
-        &pending_watches,
-        &listings,
-    );
+    let (store_grpc_routes, grpc_route_stream) =
+        create_optional_reflector::<GrpcRoute>(&client, &pending_watches, &listings);
+    let (store_tls_routes, tls_route_stream) =
+        create_optional_reflector::<TlsRoute>(&client, &pending_watches, &listings);
+    let (store_udp_routes, udp_route_stream) =
+        create_optional_reflector::<UdpRoute>(&client, &pending_watches, &listings);
+    let (store_rate_limit_policies, policy_stream) =
+        create_optional_reflector::<RateLimitPolicy>(&client, &pending_watches, &listings);
+    let (store_gateway_parameters, params_stream) =
+        create_optional_reflector::<GatewayParameters>(&client, &pending_watches, &listings);
+    let (store_listener_sets, listener_set_stream) =
+        create_optional_reflector::<ListenerSet>(&client, &pending_watches, &listings);
+    let (store_backend_tls_policies, backend_tls_stream) =
+        create_optional_reflector::<BackendTlsPolicy>(&client, &pending_watches, &listings);
     tokio::spawn(pending_watches.recheck_every(
         client.clone(),
         Duration::from_secs(RESYNC_SECS),
         shutdown.clone(),
     ));
 
-    let (store_namespaces, namespace_stream) =
-        create_reflector(Api::<Namespace>::all(client.clone()), &listings);
+    let (store_namespaces, namespace_stream) = create_reflector::<Namespace>(&client, &listings);
     // A BackendTLSPolicy's caCertificateRefs name ConfigMaps of its
     // namespace, any namespace: by metadata, see `ca_bundles`.
     let (store_configmaps, configmap_stream) = create_reflector_with_config(
@@ -284,14 +251,13 @@ pub async fn run(args: ControllerArgs, shutdown: CancellationToken) -> anyhow::R
         watcher::Config::default(),
         &listings,
     );
-    let (store_services, service_stream) =
-        create_reflector(Api::<Service>::all(client.clone()), &listings);
+    let (store_services, service_stream) = create_reflector::<Service>(&client, &listings);
     let (store_reference_grants, reference_grant_stream) =
-        create_reflector(Api::<ReferenceGrant>::all(client.clone()), &listings);
+        create_reflector::<ReferenceGrant>(&client, &listings);
     // Every Gateway is watched, other controllers' too: the class tells
     // which are ours.
     let (store_gateway_classes, gateway_class_stream) =
-        create_reflector(Api::<GatewayClass>::all(client.clone()), &listings);
+        create_reflector::<GatewayClass>(&client, &listings);
     let (class_events, class_changes) = gatewayclass::class_events();
     let issuer = Arc::new(issuer::IssuerKeys::new(client.clone()));
     tokio::spawn(issuer.clone().run(shutdown.clone()));
@@ -436,6 +402,7 @@ pub async fn run(args: ControllerArgs, shutdown: CancellationToken) -> anyhow::R
         signer,
         lapses,
         shutdown.clone(),
+        server::MAX_CONNECTIONS,
         args.sync_peer_connections,
         args.sync_gateway_polls,
     );
@@ -960,11 +927,7 @@ mod tests {
             |_| (),
         )
         .await;
-        let params = |name: &str| {
-            let mut params = GatewayParameters::new(name, Default::default());
-            params.metadata.namespace = Some("default".into());
-            params
-        };
+        let params = |name: &str| testkit::parameters("default", name, "{}");
         assert_eq!(
             woken(&p, ReadKind::GatewayParameters, &params("unmanaged")),
             gw_ref()
