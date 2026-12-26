@@ -101,12 +101,6 @@ impl TestBackend {
             handle: Some(handle),
         }
     }
-
-    /// Spawn a backend that sends a fixed-size binary payload (for large response tests).
-    pub fn spawn_large(size: usize) -> Self {
-        let body = "x".repeat(size);
-        Self::spawn(&body)
-    }
 }
 
 fn handle_backend_connection(mut stream: TcpStream, body: &str, shutdown: &AtomicBool) {
@@ -501,69 +495,16 @@ impl PortailProcess {
         proxy_port: u16,
         tcp_routes: &[(&str, u16, SocketAddr)],
     ) -> Self {
-        let config = build_test_config_with_tcp(routes, proxy_port, tcp_routes);
-        let config_file = tempfile::Builder::new()
-            .suffix(".json")
-            .tempfile()
-            .expect("create temp config");
-        std::fs::write(config_file.path(), config).expect("write temp config");
-
-        let binary = cargo_bin_path();
-        let mut child = unsafe {
-            Command::new(&binary)
-                .arg("--config")
-                .arg(config_file.path())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .pre_exec(|| {
-                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-                    Ok(())
-                })
-                .spawn()
-                .unwrap_or_else(|e| panic!("Failed to spawn {:?}: {}", binary, e))
-        };
-        let (output, readers) = drain_child_pipes(&mut child);
-
-        let proxy_addr: SocketAddr = format!("127.0.0.1:{}", proxy_port).parse().unwrap();
-
-        // Collect all ports to wait on (HTTP + TCP)
-        let mut wait_addrs = vec![proxy_addr];
-        for (_, tcp_port, _) in tcp_routes {
-            let addr: SocketAddr = format!("127.0.0.1:{}", tcp_port).parse().unwrap();
-            wait_addrs.push(addr);
+        let config = build_test_config_l4(routes, proxy_port, tcp_routes, &[]);
+        let proxy = Self::spawn_config(config, proxy_port);
+        for (name, tcp_port, _) in tcp_routes {
+            let addr = SocketAddr::from(([127, 0, 0, 1], *tcp_port));
+            assert!(
+                wait_for_listener(addr, Duration::from_secs(5)),
+                "TCP listener {name} not up on {addr} within 5s"
+            );
         }
-
-        // Wait for proxy to start accepting connections on all ports (up to 5s)
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        for wait_addr in &wait_addrs {
-            loop {
-                if std::time::Instant::now() > deadline {
-                    if let Ok(Some(status)) = child.try_wait() {
-                        panic!(
-                            "Portail exited with {} before accepting connections.",
-                            status
-                        );
-                    }
-                    panic!(
-                        "Portail did not start accepting connections on {} within 5s",
-                        wait_addr
-                    );
-                }
-                if TcpStream::connect_timeout(wait_addr, Duration::from_millis(100)).is_ok() {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
-        }
-
-        Self {
-            child,
-            _config_file: config_file,
-            _cert_dir: None,
-            proxy_addr,
-            output,
-            readers,
-        }
+        proxy
     }
 
     /// Build a test config with HTTP and UDP routes, then spawn Portail.
@@ -585,50 +526,8 @@ impl PortailProcess {
 
     /// Spawn with filtered routes (hostname, path, backend, filters_json).
     pub fn spawn_with_filters(routes: &[(&str, &str, SocketAddr, &str)], proxy_port: u16) -> Self {
-        let config = build_test_config_with_filters(routes, proxy_port);
-        let config_file = tempfile::Builder::new()
-            .suffix(".json")
-            .tempfile()
-            .expect("create temp config");
-        std::fs::write(config_file.path(), config).expect("write temp config");
-
-        let binary = cargo_bin_path();
-        let mut child = unsafe {
-            Command::new(&binary)
-                .arg("--config")
-                .arg(config_file.path())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .pre_exec(|| {
-                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-                    Ok(())
-                })
-                .spawn()
-                .unwrap_or_else(|e| panic!("Failed to spawn {:?}: {}", binary, e))
-        };
-        let (output, readers) = drain_child_pipes(&mut child);
-
-        let proxy_addr: SocketAddr = format!("127.0.0.1:{}", proxy_port).parse().unwrap();
-
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            if std::time::Instant::now() > deadline {
-                panic!("Portail did not start accepting connections within 5s");
-            }
-            if TcpStream::connect_timeout(&proxy_addr, Duration::from_millis(100)).is_ok() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-
-        Self {
-            child,
-            _config_file: config_file,
-            _cert_dir: None,
-            proxy_addr,
-            output,
-            readers,
-        }
+        let config = build_test_config(routes, proxy_port, &[], &[]);
+        Self::spawn_config(config, proxy_port)
     }
 
     /// Spawn with a custom `performance` JSON object (e.g. tight timeouts).
@@ -637,7 +536,7 @@ impl PortailProcess {
         proxy_port: u16,
         performance_json: &str,
     ) -> Self {
-        let config = build_test_config_with_tcp(routes, proxy_port, &[]).replace(
+        let config = build_test_config_l4(routes, proxy_port, &[], &[]).replace(
             r#""performance": {}"#,
             &format!(r#""performance": {}"#, performance_json),
         );
@@ -652,22 +551,17 @@ impl PortailProcess {
         proxy_port: u16,
         metrics_port: u16,
     ) -> Self {
-        let config = build_test_config_with_tcp(routes, proxy_port, &[]);
+        let config = build_test_config_l4(routes, proxy_port, &[], &[]);
         let proc = Self::spawn_config_args(
             config,
             proxy_port,
             &["--metrics-port", &metrics_port.to_string()],
         );
         let metrics_addr: SocketAddr = format!("127.0.0.1:{}", metrics_port).parse().unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while TcpStream::connect_timeout(&metrics_addr, Duration::from_millis(100)).is_err() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "admin endpoint on {} not up within 5s",
-                metrics_addr
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
+        assert!(
+            wait_for_listener(metrics_addr, Duration::from_secs(5)),
+            "admin endpoint on {metrics_addr} not up within 5s"
+        );
         proc
     }
 
@@ -677,7 +571,7 @@ impl PortailProcess {
         proxy_port: u16,
         log_path: &std::path::Path,
     ) -> Self {
-        let config = build_test_config_with_tcp(routes, proxy_port, &[]);
+        let config = build_test_config_l4(routes, proxy_port, &[], &[]);
         Self::spawn_config_args(
             config,
             proxy_port,
@@ -686,7 +580,7 @@ impl PortailProcess {
     }
 
     /// Spawn from a ready config string and wait for the proxy port.
-    fn spawn_config(config: String, proxy_port: u16) -> Self {
+    pub fn spawn_config(config: String, proxy_port: u16) -> Self {
         Self::spawn_config_args(config, proxy_port, &[])
     }
 
@@ -696,7 +590,7 @@ impl PortailProcess {
         proxy_port: u16,
         extra_args: &[&str],
     ) -> Self {
-        let config = build_test_config_with_tcp(routes, proxy_port, &[]);
+        let config = build_test_config_l4(routes, proxy_port, &[], &[]);
         Self::spawn_config_args(config, proxy_port, extra_args)
     }
 
@@ -708,7 +602,7 @@ impl PortailProcess {
         limit: u64,
         extra_args: &[&str],
     ) -> Self {
-        let config = build_test_config_with_tcp(routes, proxy_port, &[]);
+        let config = build_test_config_l4(routes, proxy_port, &[], &[]);
         Self::spawn_config_limited(config, proxy_port, extra_args, Some(limit))
     }
 
@@ -772,21 +666,11 @@ impl PortailProcess {
         let (output, readers) = drain_child_pipes(&mut child);
 
         let proxy_addr: SocketAddr = format!("127.0.0.1:{}", proxy_port).parse().unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            if std::time::Instant::now() > deadline {
-                if let Ok(Some(status)) = child.try_wait() {
-                    panic!(
-                        "Portail exited with {} before accepting connections.",
-                        status
-                    );
-                }
-                panic!("Portail did not start accepting connections within 5s");
+        if !wait_for_listener(proxy_addr, Duration::from_secs(5)) {
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!("Portail exited with {status} before accepting connections.");
             }
-            if TcpStream::connect_timeout(&proxy_addr, Duration::from_millis(100)).is_ok() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
+            panic!("Portail did not start accepting connections within 5s");
         }
 
         Self {
@@ -890,58 +774,11 @@ impl PortailProcess {
                 .expect("write key");
         }
 
-        let config_file = tempfile::Builder::new()
-            .suffix(".json")
-            .tempfile()
-            .expect("create temp config");
-        std::fs::write(config_file.path(), config).expect("write temp config");
-
-        let binary = cargo_bin_path();
-        let mut child = unsafe {
-            Command::new(&binary)
-                .arg("--config")
-                .arg(config_file.path())
-                .arg("--cert-dir")
-                .arg(cert_dir.path())
-                .args(extra_args)
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .pre_exec(|| {
-                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-                    Ok(())
-                })
-                .spawn()
-                .unwrap_or_else(|e| panic!("Failed to spawn {:?}: {}", binary, e))
-        };
-        let (output, readers) = drain_child_pipes(&mut child);
-
-        let proxy_addr: SocketAddr = format!("127.0.0.1:{}", proxy_port).parse().unwrap();
-
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            if std::time::Instant::now() > deadline {
-                if let Ok(Some(status)) = child.try_wait() {
-                    panic!(
-                        "Portail exited with {} before accepting connections.",
-                        status
-                    );
-                }
-                panic!("Portail did not start accepting TLS connections within 5s");
-            }
-            if TcpStream::connect_timeout(&proxy_addr, Duration::from_millis(100)).is_ok() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-
-        Self {
-            child,
-            _config_file: config_file,
-            _cert_dir: Some(cert_dir),
-            proxy_addr,
-            output,
-            readers,
-        }
+        let mut args = vec!["--cert-dir", cert_dir.path().to_str().unwrap()];
+        args.extend(extra_args);
+        let mut proxy = Self::spawn_config_args(config, proxy_port, &args);
+        proxy._cert_dir = Some(cert_dir);
+        proxy
     }
 }
 
@@ -1049,38 +886,13 @@ pub fn http_request_keepalive(
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
 
-    let mut responses = Vec::new();
-
-    for request in requests {
-        stream.write_all(request)?;
-
-        let mut response = Vec::with_capacity(4096);
-        let mut buf = [0u8; 4096];
-        loop {
-            match stream.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    response.extend_from_slice(&buf[..n]);
-                    if response_is_complete(&response) {
-                        break;
-                    }
-                }
-                Err(ref e)
-                    if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut =>
-                {
-                    if response_is_complete(&response) {
-                        break;
-                    }
-                    return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        responses.push(response);
-    }
-
-    Ok(responses)
+    requests
+        .iter()
+        .map(|request| {
+            stream.write_all(request)?;
+            read_one_response(&mut stream)
+        })
+        .collect()
 }
 
 /// Read one response (head plus Content-Length body) off a connection
@@ -1140,16 +952,19 @@ pub fn extract_status(response: &[u8]) -> Option<u16> {
     status_str.split_whitespace().nth(1)?.parse().ok()
 }
 
-fn build_test_config_with_tcp(
+fn build_test_config_l4(
     routes: &[(&str, &str, SocketAddr)],
     proxy_port: u16,
     tcp_routes: &[(&str, u16, SocketAddr)],
+    udp_routes: &[(&str, u16, SocketAddr)],
 ) -> String {
-    build_test_config_l4(routes, proxy_port, tcp_routes, &[])
+    let routes: Vec<_> = routes.iter().map(|&(h, p, a)| (h, p, a, "")).collect();
+    build_test_config(&routes, proxy_port, tcp_routes, udp_routes)
 }
 
-fn build_test_config_l4(
-    routes: &[(&str, &str, SocketAddr)],
+/// `routes` maps (hostname, path_prefix) to (backend, filters_json).
+fn build_test_config(
+    routes: &[(&str, &str, SocketAddr, &str)],
     proxy_port: u16,
     tcp_routes: &[(&str, u16, SocketAddr)],
     udp_routes: &[(&str, u16, SocketAddr)],
@@ -1157,16 +972,18 @@ fn build_test_config_l4(
     let mut backend_refs = Vec::new();
     let mut hostnames: Vec<String> = Vec::new();
 
-    for (hostname, path, backend_addr) in routes {
+    for (hostname, path, backend_addr, filters_json) in routes {
         if !hostnames.contains(&hostname.to_string()) {
             hostnames.push(hostname.to_string());
         }
         backend_refs.push(format!(
             r#"{{
                 "matches": [{{"path": {{"type": "PathPrefix", "value": "{}"}}}}],
+                "filters": [{}],
                 "backendRefs": [{{"name": "{}", "port": {}}}]
             }}"#,
             path,
+            filters_json,
             backend_addr.ip(),
             backend_addr.port()
         ));
@@ -1174,51 +991,31 @@ fn build_test_config_l4(
 
     let hostnames_json: Vec<String> = hostnames.iter().map(|h| format!("\"{}\"", h)).collect();
 
-    // Build TCP listener entries and route entries
-    let mut tcp_listener_entries = Vec::new();
-    let mut tcp_route_entries = Vec::new();
-    for (name, port, backend_addr) in tcp_routes {
-        tcp_listener_entries.push(format!(
-            r#"{{"name": "{}", "protocol": "TCP", "port": {}}}"#,
-            name, port
-        ));
-        tcp_route_entries.push(format!(
-            r#"{{
-      "parentRefs": [{{"name": "test-gateway", "sectionName": "{}"}}],
-      "rules": [{{"backendRefs": [{{"name": "{}", "port": {}}}]}}]
-    }}"#,
-            name,
-            backend_addr.ip(),
-            backend_addr.port()
-        ));
-    }
-
-    let mut udp_listener_entries = Vec::new();
-    let mut udp_route_entries = Vec::new();
-    for (name, port, backend_addr) in udp_routes {
-        udp_listener_entries.push(format!(
-            r#"{{"name": "{}", "protocol": "UDP", "port": {}}}"#,
-            name, port
-        ));
-        udp_route_entries.push(format!(
-            r#"{{
-      "parentRefs": [{{"name": "test-gateway", "sectionName": "{}"}}],
-      "rules": [{{"backendRefs": [{{"name": "{}", "port": {}}}]}}]
-    }}"#,
-            name,
-            backend_addr.ip(),
-            backend_addr.port()
-        ));
-    }
-
     let mut listeners = format!(
         r#"{{"name": "http", "protocol": "HTTP", "port": {}}}"#,
         proxy_port
     );
-    for entry in tcp_listener_entries.iter().chain(&udp_listener_entries) {
-        listeners.push_str(", ");
-        listeners.push_str(entry);
-    }
+    let mut l4_routes = |protocol: &str, routes: &[(&str, u16, SocketAddr)]| {
+        let mut entries = Vec::new();
+        for (name, port, backend_addr) in routes {
+            listeners.push_str(&format!(
+                r#", {{"name": "{}", "protocol": "{}", "port": {}}}"#,
+                name, protocol, port
+            ));
+            entries.push(format!(
+                r#"{{
+      "parentRefs": [{{"name": "test-gateway", "sectionName": "{}"}}],
+      "rules": [{{"backendRefs": [{{"name": "{}", "port": {}}}]}}]
+    }}"#,
+                name,
+                backend_addr.ip(),
+                backend_addr.port()
+            ));
+        }
+        entries.join(", ")
+    };
+    let tcp_route_entries = l4_routes("TCP", tcp_routes);
+    let udp_route_entries = l4_routes("UDP", udp_routes);
 
     let http_routes_section = if routes.is_empty() {
         "[]".to_string()
@@ -1248,10 +1045,7 @@ fn build_test_config_l4(
   }},
   "performance": {{}}
 }}"#,
-        listeners,
-        http_routes_section,
-        tcp_route_entries.join(", "),
-        udp_route_entries.join(", ")
+        listeners, http_routes_section, tcp_route_entries, udp_route_entries
     )
 }
 
@@ -1390,60 +1184,6 @@ impl Drop for InspectingBackend {
     }
 }
 
-/// Build a test config with filters support on HTTP routes.
-pub fn build_test_config_with_filters(
-    routes: &[(&str, &str, SocketAddr, &str)], // (hostname, path, backend, filters_json)
-    proxy_port: u16,
-) -> String {
-    let mut backend_refs = Vec::new();
-    let mut hostnames: Vec<String> = Vec::new();
-
-    for (hostname, path, backend_addr, filters_json) in routes {
-        if !hostnames.contains(&hostname.to_string()) {
-            hostnames.push(hostname.to_string());
-        }
-        let filters_part = if filters_json.is_empty() {
-            String::new()
-        } else {
-            format!(r#""filters": [{}],"#, filters_json)
-        };
-        backend_refs.push(format!(
-            r#"{{
-                "matches": [{{"path": {{"type": "PathPrefix", "value": "{}"}}}}],
-                {}
-                "backendRefs": [{{"name": "{}", "port": {}}}]
-            }}"#,
-            path,
-            filters_part,
-            backend_addr.ip(),
-            backend_addr.port()
-        ));
-    }
-
-    let hostnames_json: Vec<String> = hostnames.iter().map(|h| format!("\"{}\"", h)).collect();
-
-    format!(
-        r#"{{
-  "gateway": {{
-    "name": "test-gateway",
-    "listeners": [{{"name": "http", "protocol": "HTTP", "port": {}}}]
-  }},
-  "httpRoutes": [{{
-    "parentRefs": [{{"name": "test-gateway", "sectionName": "http"}}],
-    "hostnames": [{}],
-    "rules": [{}]
-  }}],
-  "observability": {{
-    "logging": {{"level": "debug", "format": "pretty", "output": "stderr"}}
-  }},
-  "performance": {{}}
-}}"#,
-        proxy_port,
-        hostnames_json.join(", "),
-        backend_refs.join(", ")
-    )
-}
-
 fn cargo_bin_path() -> PathBuf {
     // Probing target/{release,debug} ran a stale release build under a debug
     // `cargo test` and ignored CARGO_TARGET_DIR; cargo builds this exact binary.
@@ -1485,12 +1225,8 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAny {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        vec![
-            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-            rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
-            rustls::SignatureScheme::ED25519,
-            rustls::SignatureScheme::RSA_PSS_SHA256,
-            rustls::SignatureScheme::RSA_PKCS1_SHA256,
-        ]
+        rustls::crypto::aws_lc_rs::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
