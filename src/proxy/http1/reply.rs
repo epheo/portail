@@ -102,55 +102,38 @@ impl FixedReply {
 /// `build_local_reply`, byte for byte.
 macro_rules! fixed_reply {
     ($status:literal, $reason:literal, $len:literal $(, $extra:literal)?) => {
-        FixedReply {
-            keep: concat!(
-                "HTTP/1.1 ", $status, " ", $reason, "\r\n", $($extra,)?
-                "Content-Length: ", $len, "\r\n\r\n", $status, " ", $reason
-            )
-            .as_bytes(),
-            close: concat!(
-                "HTTP/1.1 ", $status, " ", $reason, "\r\n", $($extra,)?
-                "Content-Length: ", $len, "\r\nConnection: close\r\n\r\n", $status, " ", $reason
-            )
-            .as_bytes(),
-            body_len: $len,
+        const {
+            &FixedReply {
+                keep: concat!(
+                    "HTTP/1.1 ", $status, " ", $reason, "\r\n", $($extra,)?
+                    "Content-Length: ", $len, "\r\n\r\n", $status, " ", $reason
+                )
+                .as_bytes(),
+                close: concat!(
+                    "HTTP/1.1 ", $status, " ", $reason, "\r\n", $($extra,)?
+                    "Content-Length: ", $len, "\r\nConnection: close\r\n\r\n", $status, " ", $reason
+                )
+                .as_bytes(),
+                body_len: $len,
+            }
         }
     };
 }
-
-static BAD_REQUEST: FixedReply = fixed_reply!(400, "Bad Request", 15);
-
-static NOT_FOUND: FixedReply = fixed_reply!(404, "Not Found", 13);
-
-static REQUEST_TIMEOUT: FixedReply = fixed_reply!(408, "Request Timeout", 19);
-
-static TOO_MANY_REQUESTS: FixedReply =
-    fixed_reply!(429, "Too Many Requests", 21, "Retry-After: 1\r\n");
-
-static HEADERS_TOO_LARGE: FixedReply = fixed_reply!(431, "Request Header Fields Too Large", 35);
-
-static INTERNAL_SERVER_ERROR: FixedReply = fixed_reply!(500, "Internal Server Error", 25);
-
-static BAD_GATEWAY: FixedReply = fixed_reply!(502, "Bad Gateway", 15);
-
-static SERVICE_UNAVAILABLE: FixedReply = fixed_reply!(503, "Service Unavailable", 23);
-
-static GATEWAY_TIMEOUT: FixedReply = fixed_reply!(504, "Gateway Timeout", 19);
 
 /// The static for a reply without Location; `None` for a redirect status,
 /// which the builder keeps. Other statuses answer 500, as the builder does.
 fn static_reply(status: u16) -> Option<&'static FixedReply> {
     Some(match status {
         301 | 302 | 303 | 307 | 308 => return None,
-        400 => &BAD_REQUEST,
-        404 => &NOT_FOUND,
-        408 => &REQUEST_TIMEOUT,
-        429 => &TOO_MANY_REQUESTS,
-        431 => &HEADERS_TOO_LARGE,
-        502 => &BAD_GATEWAY,
-        503 => &SERVICE_UNAVAILABLE,
-        504 => &GATEWAY_TIMEOUT,
-        _ => &INTERNAL_SERVER_ERROR,
+        400 => fixed_reply!(400, "Bad Request", 15),
+        404 => fixed_reply!(404, "Not Found", 13),
+        408 => fixed_reply!(408, "Request Timeout", 19),
+        429 => fixed_reply!(429, "Too Many Requests", 21, "Retry-After: 1\r\n"),
+        431 => fixed_reply!(431, "Request Header Fields Too Large", 35),
+        502 => fixed_reply!(502, "Bad Gateway", 15),
+        503 => fixed_reply!(503, "Service Unavailable", 23),
+        504 => fixed_reply!(504, "Gateway Timeout", 19),
+        _ => fixed_reply!(500, "Internal Server Error", 25),
     })
 }
 

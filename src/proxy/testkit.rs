@@ -159,13 +159,12 @@ pub(crate) fn serve_state(
     state: ConnectionState,
 ) -> (DuplexStream, tokio::task::JoinHandle<Result<()>>) {
     let (client, engine) = tokio::io::duplex(64 * 1024);
-    let peer = "127.0.0.1:40000".parse().unwrap();
     let task = tokio::spawn(async move {
         let conn = Connection::Mem {
             inner: engine,
             aborted: Default::default(),
         };
-        http1::serve(conn, peer, state).await.map(drop)
+        http1::serve(conn, state).await.map(drop)
     });
     (client, task)
 }
@@ -393,13 +392,13 @@ pub(crate) async fn tls_client(
     let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let front_addr = front.local_addr().unwrap();
     let engine = tokio::spawn(async move {
-        let (tcp, peer) = front.accept().await.unwrap();
+        let (tcp, _) = front.accept().await.unwrap();
         let tls = acceptor.accept(tcp).await.unwrap();
         let state = conn_state(rt, true);
         let tls = Connection::Tls {
             inner: Box::new(tls),
         };
-        http1::serve(tls, peer, state).await.map(drop)
+        http1::serve(tls, state).await.map(drop)
     });
 
     let client_cfg = rustls::ClientConfig::builder()
@@ -434,8 +433,8 @@ pub(crate) async fn tcp_client(
     let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let front_addr = front.local_addr().unwrap();
     let engine = tokio::spawn(async move {
-        let (tcp, peer) = front.accept().await.unwrap();
-        http1::serve(Connection::Plain { inner: tcp }, peer, state)
+        let (tcp, _) = front.accept().await.unwrap();
+        http1::serve(Connection::Plain { inner: tcp }, state)
             .await
             .map(drop)
     });

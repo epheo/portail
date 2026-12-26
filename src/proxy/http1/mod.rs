@@ -391,7 +391,6 @@ impl H2c {
 /// server.
 pub(crate) async fn serve(
     mut client: Connection,
-    _peer: SocketAddr,
     mut state: ConnectionState,
 ) -> Result<Option<H2c>> {
     let tcp_route = state.tcp_route;

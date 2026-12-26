@@ -33,7 +33,7 @@ use crate::proxy::deadline::{idle_opt, progress};
 use crate::proxy::health::HealthRegistry;
 use crate::proxy::http1;
 use crate::proxy::http_filters::{
-    header_lines, is_hop_by_hop_request_header, is_hop_by_hop_response_header,
+    header_lines, is_hop_by_hop_request_header, is_hop_by_hop_response_header, put_header,
 };
 use crate::proxy::http_parser::{find_header_end, trim_ows};
 use crate::proxy::listener::ServeConfig;
@@ -454,7 +454,7 @@ async fn serve_stream(
         inner: engine_io,
         aborted: aborted.clone(),
     };
-    let engine = http1::serve(engine_conn, ctx.peer, state);
+    let engine = http1::serve(engine_conn, state);
 
     // The bridge owns its duplex half and drops it on completion, so an
     // engine still reading the duplex sees EOF instead of parking on it.
@@ -570,10 +570,7 @@ fn synth_request_head(parts: &http::request::Parts, no_body: bool) -> Option<(Ve
         if skip_request_header(name, no_body) {
             continue;
         }
-        head.extend_from_slice(name.as_str().as_bytes());
-        head.extend_from_slice(b": ");
-        head.extend_from_slice(value.as_bytes());
-        head.extend_from_slice(b"\r\n");
+        put_header(name.as_str(), value.as_bytes(), &mut head);
     }
     if !cookies.is_empty() {
         head.extend_from_slice(b"cookie: ");

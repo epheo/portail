@@ -5,9 +5,12 @@
 //! right with and without credentials, and one code path. So every
 //! response of a rule with this filter varies by `Origin`.
 
-use std::fmt::Write;
+use std::fmt::Write as _;
+use std::io::Write as _;
 
 use crate::config::CorsConfig;
+use crate::proxy::http_filters::put_header;
+use crate::proxy::http_parser::{is_tchar, is_token};
 use crate::routing::find_header_value;
 
 /// A rule's CORS policy, checked and rendered as far as no request is
@@ -112,9 +115,7 @@ impl Cors {
                 None => Answer::Forward,
             };
         };
-        lines.extend_from_slice(b"Access-Control-Allow-Origin: ");
-        lines.extend_from_slice(origin.as_bytes());
-        lines.extend_from_slice(b"\r\n");
+        put_header("Access-Control-Allow-Origin", origin.as_bytes(), lines);
         lines.extend_from_slice(self.shared.as_bytes());
         let Some(asked) = preflight else {
             return Answer::Forward;
@@ -124,11 +125,7 @@ impl Cors {
             .line("Access-Control-Allow-Methods", Some(asked), lines);
         self.headers
             .line("Access-Control-Allow-Headers", asked_headers, lines);
-        let _ = write!(
-            LineWriter(lines),
-            "Access-Control-Max-Age: {}\r\n",
-            self.max_age
-        );
+        let _ = write!(lines, "Access-Control-Max-Age: {}\r\n", self.max_age);
         Answer::Preflight(true)
     }
 
@@ -163,19 +160,7 @@ impl Listed {
                 None => return,
             },
         };
-        lines.extend_from_slice(name.as_bytes());
-        lines.extend_from_slice(b": ");
-        lines.extend_from_slice(value.as_bytes());
-        lines.extend_from_slice(b"\r\n");
-    }
-}
-
-struct LineWriter<'a>(&'a mut Vec<u8>);
-
-impl Write for LineWriter<'_> {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        self.0.extend_from_slice(s.as_bytes());
-        Ok(())
+        put_header(name, value.as_bytes(), lines);
     }
 }
 
@@ -207,19 +192,9 @@ pub(crate) fn set_on(head: &mut Vec<u8>, lines: &[u8]) {
     head.splice(blank..blank, lines.iter().copied());
 }
 
-fn is_token_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
-}
-
-fn is_token(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(is_token_byte)
-}
-
 /// Names separated by commas, with the blanks browsers put around them.
 fn is_name_list(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| is_token_byte(b) || b == b',' || b == b' ')
+    !s.is_empty() && s.bytes().all(|b| is_tchar(b) || b == b',' || b == b' ')
 }
 
 fn listed(field: &str, names: &[String]) -> Result<Listed, String> {
@@ -229,7 +204,7 @@ fn listed(field: &str, names: &[String]) -> Result<Listed, String> {
     if names.iter().any(|name| name == "*") {
         return Ok(Listed::Any);
     }
-    match names.iter().find(|name| !is_token(name)) {
+    match names.iter().find(|name| !is_token(name.as_bytes())) {
         Some(bad) => Err(format!("CORS {field}: {bad:?} is no name")),
         None => Ok(Listed::These(names.join(", ").into())),
     }
