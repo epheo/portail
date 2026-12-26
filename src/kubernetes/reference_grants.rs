@@ -66,49 +66,14 @@ pub(crate) fn is_route_allowed_by_listener(
                 return false;
             };
             let labels = namespace.metadata.labels.clone().unwrap_or_default();
-            let selector = match &namespaces.selector {
-                Some(s) => s,
-                None => return true,
-            };
-            // matchLabels: every key=value must be present
-            if let Some(match_labels) = &selector.match_labels {
-                for (k, v) in match_labels {
-                    if labels.get(k) != Some(v) {
-                        return false;
-                    }
-                }
-            }
-            // matchExpressions: each expression must match
-            if let Some(exprs) = &selector.match_expressions {
-                for expr in exprs {
-                    let has = labels.get(&expr.key);
-                    let vals = expr.values.as_deref().unwrap_or_default();
-                    match expr.operator.as_str() {
-                        "In" => {
-                            if !has.is_some_and(|v| vals.contains(v)) {
-                                return false;
-                            }
-                        }
-                        "NotIn" => {
-                            if has.is_some_and(|v| vals.contains(v)) {
-                                return false;
-                            }
-                        }
-                        "Exists" => {
-                            if has.is_none() {
-                                return false;
-                            }
-                        }
-                        "DoesNotExist" => {
-                            if has.is_some() {
-                                return false;
-                            }
-                        }
-                        _ => return false,
-                    }
-                }
-            }
-            true
+            namespaces.selector.as_ref().is_none_or(|s| {
+                let expressions = s
+                    .match_expressions
+                    .iter()
+                    .flatten()
+                    .map(|e| (e.key.as_str(), e.operator.as_str(), e.values.as_deref()));
+                super::listener_sets::selects(&labels, s.match_labels.as_ref(), expressions)
+            })
         }
     }
 }

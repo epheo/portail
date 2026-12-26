@@ -116,7 +116,7 @@ pub(crate) fn attached(
 
 /// A label selector over `labels`: every matchLabels pair present, every
 /// expression holding. An unknown operator selects nothing.
-fn selects<'a>(
+pub(super) fn selects<'a>(
     labels: &std::collections::BTreeMap<String, String>,
     match_labels: Option<&std::collections::BTreeMap<String, String>>,
     expressions: impl IntoIterator<Item = (&'a str, &'a str, Option<&'a [String]>)>,

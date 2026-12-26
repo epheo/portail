@@ -54,10 +54,10 @@ impl_parent_ref_access!(TlsRouteParentRefs);
 impl_parent_ref_access!(UdpRouteParentRefs);
 
 // ---------------------------------------------------------------------------
-// L4BackendRefAccess — abstracts over TCP/TLS/UDP backend ref types
+// BackendRefAccess — abstracts over the backend ref types of every route kind
 // ---------------------------------------------------------------------------
 
-pub(crate) trait L4BackendRefAccess {
+pub(crate) trait BackendRefAccess {
     fn br_name(&self) -> &str;
     fn br_namespace(&self) -> Option<&str>;
     fn br_port(&self) -> Option<i32>;
@@ -66,9 +66,9 @@ pub(crate) trait L4BackendRefAccess {
     fn br_kind(&self) -> Option<&str>;
 }
 
-macro_rules! impl_l4_backend_ref_access {
+macro_rules! impl_backend_ref_access {
     ($ty:ty) => {
-        impl L4BackendRefAccess for $ty {
+        impl BackendRefAccess for $ty {
             fn br_name(&self) -> &str {
                 &self.name
             }
@@ -91,9 +91,11 @@ macro_rules! impl_l4_backend_ref_access {
     };
 }
 
-impl_l4_backend_ref_access!(TcpRouteRulesBackendRefs);
-impl_l4_backend_ref_access!(TlsRouteRulesBackendRefs);
-impl_l4_backend_ref_access!(UdpRouteRulesBackendRefs);
+impl_backend_ref_access!(HttpRouteRulesBackendRefs);
+impl_backend_ref_access!(GrpcRouteRulesBackendRefs);
+impl_backend_ref_access!(TcpRouteRulesBackendRefs);
+impl_backend_ref_access!(TlsRouteRulesBackendRefs);
+impl_backend_ref_access!(UdpRouteRulesBackendRefs);
 
 // ---------------------------------------------------------------------------
 // Utility functions operating on ParentRefAccess

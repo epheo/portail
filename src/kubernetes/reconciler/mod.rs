@@ -103,30 +103,18 @@ pub(crate) trait GatewayRoute: Sized {
     /// the route was accepted on, never re-derived from the spec's refs.
     fn attach(config: &mut Self::Config, parent_refs: Vec<ParentRef>);
     fn backend_refs_mut(config: &mut Self::Config) -> Vec<&mut BackendRef>;
-    /// Mirror-filter backend refs (HTTPRoute only). Validated like forward
-    /// refs, but an invalid mirror drops the filter instead of the backends:
-    /// a mirror the route may not reference must not break primary traffic.
-    fn mirror_backend_refs(_config: &Self::Config) -> Vec<(&str, u16, &str, &str)> {
+    /// Each rule's filters. A mirror's backendRef is validated like a forward
+    /// one, but an invalid one drops the filter instead of the backends: a
+    /// mirror the route may not reference must not break primary traffic.
+    fn filters_mut(_config: &mut Self::Config) -> Vec<&mut Vec<HttpRouteFilter>> {
         vec![]
     }
-    fn remove_invalid_mirrors(_config: &mut Self::Config, _invalid: &HashSet<(String, u16)>) {}
 }
 
-/// Implement GatewayRoute for a concrete route type. Only the two type-specific
-/// expressions (parent_refs field path, convert function) differ; the remaining
-/// methods are identical across HTTP/TCP/TLS/UDP. `extras` splices type-specific
+/// Implement GatewayRoute for a concrete route type. `extras` splices type-specific
 /// overrides of the defaulted trait methods (hostnames, mirrors) into the impl.
 macro_rules! impl_gateway_route {
     ($ty:ty, $parent:ty, $config:ty, $kind:literal,
-     parent_refs: self.spec.$pr:ident,
-     convert: $cv:path) => {
-        impl_gateway_route!($ty, $parent, $config, $kind,
-            parent_refs: self.spec.$pr,
-            convert: $cv,
-            extras: {});
-    };
-    ($ty:ty, $parent:ty, $config:ty, $kind:literal,
-     parent_refs: self.spec.$pr:ident,
      convert: $cv:path,
      extras: { $($extra:item)* }) => {
         impl GatewayRoute for $ty {
@@ -135,7 +123,7 @@ macro_rules! impl_gateway_route {
             const KIND: &'static str = $kind;
 
             fn parent_refs(&self) -> &Option<Vec<Self::ParentRef>> {
-                &self.spec.$pr
+                &self.spec.parent_refs
             }
             fn route_namespace(&self) -> &str {
                 route_namespace(&self.metadata)
@@ -174,7 +162,6 @@ macro_rules! impl_gateway_route {
 }
 
 impl_gateway_route!(HttpRoute, HttpRouteParentRefs, HttpRouteConfig, "HTTPRoute",
-parent_refs: self.spec.parent_refs,
 convert:     convert_http_route,
 extras: {
     fn hostnames(&self) -> &[String] {
@@ -193,37 +180,12 @@ extras: {
             retry: None,
         };
     }
-    fn mirror_backend_refs(config: &HttpRouteConfig) -> Vec<(&str, u16, &str, &str)> {
-        config
-            .rules
-            .iter()
-            .flat_map(|r| {
-                r.filters.iter().filter_map(|f| match f {
-                    HttpRouteFilter::RequestMirror { config: mc } => Some((
-                        mc.backend_ref.name.as_str(),
-                        mc.backend_ref.port,
-                        mc.backend_ref.group.as_str(),
-                        mc.backend_ref.kind.as_str(),
-                    )),
-                    _ => None,
-                })
-            })
-            .collect()
-    }
-    fn remove_invalid_mirrors(config: &mut HttpRouteConfig, invalid: &HashSet<(String, u16)>) {
-        for rule in &mut config.rules {
-            rule.filters.retain(|f| match f {
-                HttpRouteFilter::RequestMirror { config: mc } => {
-                    !invalid.contains(&(mc.backend_ref.name.clone(), mc.backend_ref.port))
-                }
-                _ => true,
-            });
-        }
+    fn filters_mut(config: &mut HttpRouteConfig) -> Vec<&mut Vec<HttpRouteFilter>> {
+        config.rules.iter_mut().map(|r| &mut r.filters).collect()
     }
 });
 
 impl_gateway_route!(GrpcRoute, GrpcRouteParentRefs, GrpcRouteConfig, "GRPCRoute",
-parent_refs: self.spec.parent_refs,
 convert:     convert_grpc_route,
 extras: {
     fn hostnames(&self) -> &[String] {
@@ -237,44 +199,18 @@ extras: {
         rule.filters.clear();
         rule.backend_refs.clear();
     }
-    fn mirror_backend_refs(config: &GrpcRouteConfig) -> Vec<(&str, u16, &str, &str)> {
-        config
-            .rules
-            .iter()
-            .flat_map(|r| {
-                r.filters.iter().filter_map(|f| match f {
-                    HttpRouteFilter::RequestMirror { config: mc } => Some((
-                        mc.backend_ref.name.as_str(),
-                        mc.backend_ref.port,
-                        mc.backend_ref.group.as_str(),
-                        mc.backend_ref.kind.as_str(),
-                    )),
-                    _ => None,
-                })
-            })
-            .collect()
-    }
-    fn remove_invalid_mirrors(config: &mut GrpcRouteConfig, invalid: &HashSet<(String, u16)>) {
-        for rule in &mut config.rules {
-            rule.filters.retain(|f| match f {
-                HttpRouteFilter::RequestMirror { config: mc } => {
-                    !invalid.contains(&(mc.backend_ref.name.clone(), mc.backend_ref.port))
-                }
-                _ => true,
-            });
-        }
+    fn filters_mut(config: &mut GrpcRouteConfig) -> Vec<&mut Vec<HttpRouteFilter>> {
+        config.rules.iter_mut().map(|r| &mut r.filters).collect()
     }
 });
 
 impl_gateway_route!(TcpRoute, TcpRouteParentRefs, TcpRouteConfig, "TCPRoute",
-parent_refs: self.spec.parent_refs,
 convert:     convert_tcp_route,
 extras: {
     const ONE_ROUTE_PER_LISTENER: bool = true;
 });
 
 impl_gateway_route!(TlsRoute, TlsRouteParentRefs, TlsRouteConfig, "TLSRoute",
-parent_refs: self.spec.parent_refs,
 convert:     convert_tls_route,
 extras: {
     fn hostnames(&self) -> &[String] {
@@ -283,7 +219,6 @@ extras: {
 });
 
 impl_gateway_route!(UdpRoute, UdpRouteParentRefs, UdpRouteConfig, "UDPRoute",
-parent_refs: self.spec.parent_refs,
 convert:     convert_udp_route,
 extras: {
     const ONE_ROUTE_PER_LISTENER: bool = true;
@@ -1008,10 +943,7 @@ fn collect_routes<R: GatewayRoute>(
             })
             .unwrap_or_default();
 
-        let rejection = |parent: &crate::kubernetes::parent_ref::Named,
-                         section_name: &Option<String>,
-                         port,
-                         reason: &'static str| {
+        let rejection = |p: &ParentOutcome, reason: &'static str| {
             let message = match reason {
                 "NoMatchingListenerHostname" => {
                     "Route hostnames do not intersect with any listener hostname"
@@ -1020,7 +952,7 @@ fn collect_routes<R: GatewayRoute>(
                 _ => "Route not allowed by any listener policy (namespace/hostname/kind)",
             };
             RouteAcceptance {
-                parent: parent.clone(),
+                parent: p.parent.clone(),
                 name: name.to_string(),
                 namespace: route_ns.to_string(),
                 kind,
@@ -1032,25 +964,18 @@ fn collect_routes<R: GatewayRoute>(
                 refs_reason: "ResolvedRefs",
                 refs_message: "All references resolved".to_string(),
                 generation,
-                section_name: section_name.clone(),
-                port,
-                listener_names: vec![],
+                section_name: p.section_name.clone(),
+                port: p.port,
+                listener_names: p.attached.clone(),
             }
         };
 
         if per_parent.iter().all(|p| p.served.is_err()) {
-            for p in &per_parent {
-                let reason = p
-                    .served
-                    .as_ref()
-                    .err()
-                    .copied()
-                    .unwrap_or("NoMatchingParent");
-                route_status.push(RouteAcceptance {
-                    listener_names: p.attached.clone(),
-                    ..rejection(&p.parent, &p.section_name, p.port, reason)
-                });
-            }
+            route_status.extend(
+                per_parent
+                    .iter()
+                    .filter_map(|p| Some(rejection(p, p.served.as_ref().err()?))),
+            );
             continue;
         }
 
@@ -1072,7 +997,6 @@ fn collect_routes<R: GatewayRoute>(
         let mut refs_messages = Vec::new();
         let mut as_http1: BTreeSet<String> = BTreeSet::new();
         let mut refs_reason = "ResolvedRefs";
-        let mut invalid_mirrors: HashSet<(String, u16)> = HashSet::new();
 
         // Group/kind (core Service only), cross-namespace ReferenceGrant,
         // service existence and ExternalName refusal: one checker for
@@ -1182,19 +1106,23 @@ fn collect_routes<R: GatewayRoute>(
                 note_h2c(&backend.name, backend.port);
             }
         }
-        for (backend_name, port, group, ref_kind) in R::mirror_backend_refs(&config) {
-            if let Some((reason, message)) = check_any(backend_name, port, group, ref_kind, false) {
-                refs_resolved = false;
-                refs_reason = reason;
-                refs_messages.push(message);
-                invalid_mirrors.insert((backend_name.to_string(), port));
-            } else {
-                note_h2c(backend_name, port);
-            }
-        }
-
-        if !invalid_mirrors.is_empty() {
-            R::remove_invalid_mirrors(&mut config, &invalid_mirrors);
+        for filters in R::filters_mut(&mut config) {
+            filters.retain(|filter| {
+                let HttpRouteFilter::RequestMirror { config: mirror } = filter else {
+                    return true;
+                };
+                let to = &mirror.backend_ref;
+                let refusal = check_any(&to.name, to.port, &to.group, &to.kind, false);
+                let valid = refusal.is_none();
+                if let Some((reason, message)) = refusal {
+                    refs_resolved = false;
+                    refs_reason = reason;
+                    refs_messages.push(message);
+                } else {
+                    note_h2c(&to.name, to.port);
+                }
+                valid
+            });
         }
 
         if refs_resolved {
@@ -1252,10 +1180,7 @@ fn collect_routes<R: GatewayRoute>(
                     port: p.port,
                     listener_names: p.attached.clone(),
                 }),
-                Err(reason) => route_status.push(RouteAcceptance {
-                    listener_names: p.attached.clone(),
-                    ..rejection(&p.parent, &p.section_name, p.port, reason)
-                }),
+                Err(reason) => route_status.push(rejection(p, reason)),
             }
         }
         if refused.is_some() {

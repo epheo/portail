@@ -15,9 +15,6 @@ mod tests;
 /// Routes are only matched within the scope whose listener hostname matches the request.
 #[derive(Debug, Clone)]
 pub struct ListenerScope {
-    /// Port this listener is bound to (redundant with the HashMap key; kept for Debug).
-    #[allow(dead_code)]
-    pub port: u16,
     /// Optional hostname constraint (None = catch-all for this port)
     pub listener_hostname: Option<String>,
     /// HTTP routes within this listener's scope
@@ -244,11 +241,7 @@ impl RouteTable {
     pub fn rule_scopes(&self) -> impl Iterator<Item = &ListenerScope> {
         self.http.scopes().chain(self.grpc.scopes())
     }
-    ///
-    /// 1. Find all listener scopes matching the server port
-    /// 2. Among those, find scopes matching the Host header (exact > wildcard > catch-all)
-    /// 3. Within the best-matching scope, look up the route rule
-    ///
+
     pub fn has_tcp_route(&self, server_port: u16) -> bool {
         self.tcp_routes.contains_key(&server_port)
     }
@@ -777,10 +770,7 @@ impl Fraction {
         if denominator == 0 || numerator > denominator {
             return None;
         }
-        let (mut gcd, mut rest) = (numerator, denominator);
-        while rest != 0 {
-            (gcd, rest) = (rest, gcd % rest);
-        }
+        let gcd = gcd(numerator.into(), denominator.into()) as u32;
         Some(Self {
             numerator: numerator / gcd,
             denominator: denominator / gcd,
