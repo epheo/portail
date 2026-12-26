@@ -1,5 +1,5 @@
 use clap::{ArgAction, CommandFactory, FromArgMatches, Parser, Subcommand};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -76,9 +76,9 @@ pub struct Args {
 
     /// Bind address of the admin endpoint (/livez, /readyz, /metrics)
     ///
-    /// Default 0.0.0.0, every interface.
-    #[arg(long, value_name = "IP", default_value_t = IpAddr::V4(Ipv4Addr::UNSPECIFIED))]
-    pub admin_address: IpAddr,
+    /// Default: every interface, IPv4 and IPv6.
+    #[arg(long, value_name = "IP")]
+    pub admin_address: Option<IpAddr>,
 
     /// Write a JSON access log line per HTTP response to PATH ("-" = stdout)
     ///
@@ -118,11 +118,11 @@ pub struct AdminArgs {
 
     /// Bind address of the admin endpoint
     ///
-    /// Default 0.0.0.0, every interface: kubelet probes reach the pod IP,
+    /// Default: every interface, IPv4 and IPv6. Kubelet probes reach the pod IP,
     /// so a loopback bind would fail readiness. The pod IP (downward API
     /// status.podIP) keeps /metrics off public VIP and Multus interfaces.
-    #[arg(long, value_name = "IP", default_value_t = IpAddr::V4(Ipv4Addr::UNSPECIFIED))]
-    pub admin_address: IpAddr,
+    #[arg(long, value_name = "IP")]
+    pub admin_address: Option<IpAddr>,
 }
 
 #[derive(clap::Args, Debug, Clone)]
@@ -414,11 +414,10 @@ mod tests {
 
     #[test]
     fn test_admin_address_defaults_to_every_interface() {
-        let any: IpAddr = "0.0.0.0".parse().unwrap();
-        assert_eq!(parse(&["portail"]).admin_address, any);
+        assert_eq!(parse(&["portail"]).admin_address, None);
         let pod_ip: IpAddr = "10.128.0.7".parse().unwrap();
         let args = parse(&["portail", "--admin-address", "10.128.0.7"]);
-        assert_eq!(args.admin_address, pod_ip);
+        assert_eq!(args.admin_address, Some(pod_ip));
         assert!(Args::try_parse_args(["portail", "--admin-address", "pod-ip"]).is_err());
     }
 

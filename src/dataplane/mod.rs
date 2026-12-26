@@ -13,7 +13,6 @@ pub mod remote;
 
 pub use apply::Applier;
 
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -70,7 +69,8 @@ pub async fn run(args: DataplaneArgs, stop: CancellationToken) -> anyhow::Result
     let ready = Arc::new(AtomicBool::new(false));
     let admin_stop = CancellationToken::new();
     tokio::spawn(crate::admin::serve(
-        SocketAddr::new(args.admin.admin_address, args.admin.readiness_port),
+        args.admin.admin_address,
+        args.admin.readiness_port,
         ready.clone(),
         admin_stop.clone(),
     ));

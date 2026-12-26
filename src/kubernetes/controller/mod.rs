@@ -43,7 +43,6 @@ use kube::runtime::reflector::{ObjectRef, Store};
 use kube::runtime::watcher;
 use kube::runtime::{reflector, Controller, WatchStreamExt};
 use kube::{Client, ResourceExt};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -156,7 +155,8 @@ pub async fn run(args: ControllerArgs, shutdown: CancellationToken) -> anyhow::R
     // synced. A standby is ready: it answers 503 and the client dials again.
     let ready = Arc::new(AtomicBool::new(false));
     tokio::spawn(crate::admin::serve(
-        SocketAddr::new(args.admin.admin_address, args.admin.readiness_port),
+        args.admin.admin_address,
+        args.admin.readiness_port,
         ready.clone(),
         shutdown.clone(),
     ));
@@ -406,11 +406,7 @@ pub async fn run(args: ControllerArgs, shutdown: CancellationToken) -> anyhow::R
         args.sync_peer_connections,
         args.sync_gateway_polls,
     );
-    let listener = tokio::net::TcpListener::bind(SocketAddr::new(
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        args.sync_port,
-    ))
-    .await?;
+    let listener = crate::proxy::data_plane::listen(None, args.sync_port, None, None)?;
     let sync = tokio::spawn(server::serve(sync_server, tls, listener));
 
     let report_ctx = ctx.clone();

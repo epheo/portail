@@ -20,7 +20,7 @@ One binary, three modes:
 | `--output <FILE>` | Output file for generated configuration (requires `--generate-config`) |
 | `--cert-dir <DIR>` | Directory for TLS certificate files (default: `certs`, relative to the working directory) |
 | `--metrics-port <PORT>` | Serve the `/livez` + `/readyz` + `/metrics` admin endpoint (off by default) |
-| `--admin-address <IP>` | Bind address of the admin endpoint (default: `0.0.0.0`, every interface) |
+| `--admin-address <IP>` | Bind address of the admin endpoint (default: every interface, IPv4 and IPv6) |
 | `--access-log <PATH>` | Write one JSON line per completed HTTP response to PATH, `-` = stdout (off by default) |
 | `--http2` | Enable HTTP/2 on TLS-terminate listeners (off by default; see HTTP/2 section) |
 | `--supported-features` | Print supported Gateway API features and exit |
@@ -42,7 +42,7 @@ These flags take no subcommand: `portail --http2 dataplane ...` is refused.
 | `--leader-election-id <NAME>` | Name of the leader election Lease (default: `portail-controller`); the Role of `deploy/install` grants this name only |
 | `--dataplane-image <IMAGE>` | Data-plane image of Managed Gateways without a GatewayParameters `image` (default: the image this binary was published as) |
 | `--readiness-port <PORT>` | Port of the admin endpoint (default: `19099`) |
-| `--admin-address <IP>` | Bind address of the admin endpoint (default: `0.0.0.0`) |
+| `--admin-address <IP>` | Bind address of the admin endpoint (default: every interface, IPv4 and IPv6) |
 
 ### `portail dataplane`
 
@@ -58,7 +58,7 @@ These flags take no subcommand: `portail --http2 dataplane ...` is refused.
 | `--apiserver-ca-file <FILE>` | With `apiserver-proxy`: the CA the apiserver's certificate chains to, the only one trusted (default: `/var/run/secrets/portail.epheo.eu/apiserver/ca.crt`) |
 | `--shutdown-delay <DURATION>` | On SIGTERM, keep serving this long before draining (default: `5s`) |
 | `--readiness-port <PORT>` | Port of the admin endpoint (default: `19099`) |
-| `--admin-address <IP>` | Bind address of the admin endpoint (default: `0.0.0.0`). Kubelet probes reach the pod IP, so loopback would fail readiness; the pod IP keeps `/metrics` off public VIP and Multus interfaces |
+| `--admin-address <IP>` | Bind address of the admin endpoint (default: every interface, IPv4 and IPv6). Kubelet probes reach the pod IP, so loopback would fail readiness; the pod IP keeps `/metrics` off public VIP and Multus interfaces |
 | `--access-log <PATH>` | As in standalone mode |
 | `--http2` | As in standalone mode |
 

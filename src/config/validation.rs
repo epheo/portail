@@ -140,7 +140,7 @@ impl PortailConfig {
                     "Port conflict: {} port {} on {} is already bound by another listener",
                     proto_family,
                     bound_port,
-                    listener.address.as_deref().unwrap_or("0.0.0.0"),
+                    listener.address.as_deref().unwrap_or("every interface"),
                 ));
             }
         }

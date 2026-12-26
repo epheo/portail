@@ -8,7 +8,10 @@
 
 use anyhow::Result;
 use arc_swap::{ArcSwap, ArcSwapOption};
+use socket2::{Domain, SockAddr, Socket, TcpKeepalive};
 use std::collections::{HashMap, HashSet};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -48,15 +51,18 @@ impl Endpoint {
         }
     }
 
-    /// The wildcard whose socket takes this address's traffic. None for
-    /// IPv6: the wildcard binds 0.0.0.0.
+    /// The wildcard whose socket takes this address's traffic.
     fn wildcard(&self) -> Option<Self> {
-        let address = self.address.as_ref()?;
-        address.parse::<std::net::Ipv4Addr>().ok()?;
+        self.address.as_ref()?;
         Some(Self {
             address: None,
             ..self.clone()
         })
+    }
+
+    fn ip(&self) -> io::Result<Option<IpAddr>> {
+        let ip = self.address.as_deref().map(str::parse).transpose();
+        ip.map_err(|e| io::Error::other(format!("Invalid bind address: {e}")))
     }
 }
 
@@ -669,14 +675,14 @@ impl DataPlane {
         endpoint: &Endpoint,
         routes: &Arc<ArcSwap<RouteTable>>,
     ) -> Result<(), String> {
-        let std_socket = create_udp_socket(
-            endpoint.port,
-            endpoint.address.as_deref(),
-            listener_cfg.interface.as_deref(),
-        )
-        .map_err(|e| format!("UDP bind: {}", e))?;
-        let socket =
-            Arc::new(UdpSocket::from_std(std_socket).map_err(|e| format!("UDP from_std: {}", e))?);
+        let interface = listener_cfg.interface.as_deref();
+        let socket = endpoint
+            .ip()
+            .and_then(|ip| open_socket(socket2::Type::DGRAM, ip, endpoint.port, interface))
+            .and_then(|(socket, addr)| socket.bind(&addr).map(|()| socket))
+            .and_then(|socket| UdpSocket::from_std(socket.into()))
+            .map_err(|e| format!("UDP bind: {}", e))?;
+        let socket = Arc::new(socket);
         let routes = routes.clone();
         let health = self.health.clone();
         let limits = self.udp_sessions.clone();
@@ -697,15 +703,12 @@ impl DataPlane {
         routes: &Arc<ArcSwap<RouteTable>>,
         performance_config: &crate::config::PerformanceConfig,
     ) -> Result<(), String> {
-        let std_listener = create_tcp_listener(
-            endpoint.port,
-            endpoint.address.as_deref(),
-            listener_cfg.interface.as_deref(),
-            &listener::tcp_keepalive(performance_config.tcp_keepalive_time),
-        )
-        .map_err(|e| format!("TCP bind: {}", e))?;
-        let tokio_listener =
-            TcpListener::from_std(std_listener).map_err(|e| format!("TCP from_std: {}", e))?;
+        let interface = listener_cfg.interface.as_deref();
+        let keepalive = listener::tcp_keepalive(performance_config.tcp_keepalive_time);
+        let tokio_listener = endpoint
+            .ip()
+            .and_then(|ip| listen(ip, endpoint.port, interface, Some(&keepalive)))
+            .map_err(|e| format!("TCP bind: {}", e))?;
         let ctx = listener::ListenerCtx {
             server_port: listener_cfg.port,
             routes: routes.clone(),
@@ -741,7 +744,7 @@ impl DataPlane {
         required.iter().all(|ep| {
             self.endpoint_alive(ep)
                 // A wildcard socket on the port already accepts traffic for
-                // any IPv4 address; routing is keyed on the port. It is
+                // any address; routing is keyed on the port. It is
                 // still open only while the spec wants it (close_unwanted).
                 // The reverse does NOT hold: a required wildcard bind is not
                 // satisfied by an address-specific one.
@@ -786,24 +789,45 @@ impl DataPlane {
 pub const NO_CERTIFICATE: &str =
     "no certificateRef left (grant revoked or Secret gone): its TLS handshakes are refused";
 
-pub(crate) fn create_tcp_listener(
+/// An unbound socket for `address`, or, with none, for every interface in
+/// IPv4 and IPv6, and what to bind it to.
+fn open_socket(
+    kind: socket2::Type,
+    address: Option<IpAddr>,
     port: u16,
-    bind_addr: Option<&str>,
     interface: Option<&str>,
-    client_keepalive: &socket2::TcpKeepalive,
-) -> Result<std::net::TcpListener> {
-    use socket2::{Domain, Protocol, Socket, Type};
-
-    let ip: std::net::IpAddr = bind_addr.unwrap_or("0.0.0.0").parse().map_err(|e| {
-        anyhow::anyhow!("Invalid bind address '{}': {}", bind_addr.unwrap_or(""), e)
-    })?;
-    let domain = if ip.is_ipv6() {
-        Domain::IPV6
-    } else {
-        Domain::IPV4
+) -> io::Result<(Socket, SockAddr)> {
+    let open = |ip: IpAddr| -> io::Result<_> {
+        let addr = SocketAddr::new(ip, port);
+        let socket = Socket::new(Domain::for_address(addr), kind, None)?;
+        if address.is_none() && ip.is_ipv6() {
+            socket.set_only_v6(false)?;
+        }
+        Ok((socket, addr.into()))
     };
-    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    let (socket, addr) = match address {
+        Some(ip) => open(ip),
+        None => open(Ipv6Addr::UNSPECIFIED.into()).or_else(|e| match e.raw_os_error() {
+            // A kernel without IPv6.
+            Some(libc::EAFNOSUPPORT) => open(Ipv4Addr::UNSPECIFIED.into()),
+            _ => Err(e),
+        }),
+    }?;
     socket.set_nonblocking(true)?;
+    if let Some(iface) = interface {
+        socket.bind_device(Some(iface.as_bytes()))?;
+    }
+    Ok((socket, addr))
+}
+
+/// Listen on `address`, or on every interface in IPv4 and IPv6.
+pub(crate) fn listen(
+    address: Option<IpAddr>,
+    port: u16,
+    interface: Option<&str>,
+    client_keepalive: Option<&TcpKeepalive>,
+) -> io::Result<TcpListener> {
+    let (socket, addr) = open_socket(socket2::Type::STREAM, address, port, interface)?;
     // SO_REUSEADDR lets a restart re-bind a port still held in TIME-WAIT by an
     // older connection. Standard for any long-running proxy / server; unrelated
     // to SO_REUSEPORT (per-core fan-out, removed in c010a19). Without this, a
@@ -814,7 +838,7 @@ pub(crate) fn create_tcp_listener(
     // here. Set before listen(), so connections queued before the accept
     // loop starts get them too; the loop sets them per socket on a listener
     // without them.
-    if let Err(e) = socket.set_tcp_keepalive(client_keepalive) {
+    if let Some(Err(e)) = client_keepalive.map(|k| socket.set_tcp_keepalive(k)) {
         warn!("TCP keepalive setup failed for listener :{}: {}", port, e);
     }
     // A reply leaves as several small writes: a head then a body, or h2
@@ -823,44 +847,9 @@ pub(crate) fn create_tcp_listener(
     if let Err(e) = socket.set_tcp_nodelay(true) {
         warn!("TCP_NODELAY setup failed for listener :{}: {}", port, e);
     }
-
-    if let Some(iface) = interface {
-        socket.bind_device(Some(iface.as_bytes()))?;
-    }
-
-    let addr = std::net::SocketAddr::new(ip, port);
-    socket.bind(&addr.into())?;
+    socket.bind(&addr)?;
     socket.listen(1024)?;
-
-    Ok(socket.into())
-}
-
-fn create_udp_socket(
-    port: u16,
-    bind_addr: Option<&str>,
-    interface: Option<&str>,
-) -> Result<std::net::UdpSocket> {
-    use socket2::{Domain, Protocol, Socket, Type};
-
-    let ip: std::net::IpAddr = bind_addr.unwrap_or("0.0.0.0").parse().map_err(|e| {
-        anyhow::anyhow!("Invalid bind address '{}': {}", bind_addr.unwrap_or(""), e)
-    })?;
-    let domain = if ip.is_ipv6() {
-        Domain::IPV6
-    } else {
-        Domain::IPV4
-    };
-    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-    socket.set_nonblocking(true)?;
-
-    if let Some(iface) = interface {
-        socket.bind_device(Some(iface.as_bytes()))?;
-    }
-
-    let addr = std::net::SocketAddr::new(ip, port);
-    socket.bind(&addr.into())?;
-
-    Ok(socket.into())
+    TcpListener::from_std(socket.into())
 }
 
 #[cfg(test)]
@@ -872,7 +861,7 @@ pub(crate) mod test_ports {
     /// one took a wildcard port between its probe and its bind.
     pub(crate) fn wildcard() -> u16 {
         candidates()
-            .find(|&port| std::net::TcpListener::bind(("0.0.0.0", port)).is_ok())
+            .find(|&port| std::net::TcpListener::bind(("::", port)).is_ok())
             .expect("a free port below the ephemeral range")
     }
 
@@ -2108,22 +2097,20 @@ mod tests {
         assert!(accepts("127.0.0.2", port));
     }
 
-    /// 0.0.0.0 takes no IPv6 traffic, nor one interface another's: the
-    /// listener left out would serve nothing.
+    /// One interface takes none of another's traffic: the listener left out
+    /// would serve nothing.
     #[test]
     fn a_wildcard_stands_only_for_what_its_socket_takes() {
         let on = |interface: Option<&str>, address| ListenerConfig {
             interface: interface.map(str::to_string),
             ..http_listener(80, address)
         };
-        let v4 = Some("127.0.0.1");
-        for (wildcard, other, bound) in [
-            (on(None, None), on(None, v4), 1),
-            (on(None, None), on(None, Some("::1")), 2),
-            (on(Some("eth0"), None), on(Some("lo"), v4), 2),
-        ] {
-            let desired = DataPlane::desired_endpoints(&[wildcard, other]);
-            assert_eq!(desired.len(), bound, "{desired:?}");
+        for (interface, other, bound) in [(None, None, 1), (Some("eth0"), Some("lo"), 2)] {
+            for ip in ["127.0.0.1", "::1"] {
+                let desired =
+                    DataPlane::desired_endpoints(&[on(interface, None), on(other, Some(ip))]);
+                assert_eq!(desired.len(), bound, "{desired:?}");
+            }
         }
     }
 

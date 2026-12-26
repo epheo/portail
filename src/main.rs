@@ -6,7 +6,6 @@ use arc_swap::ArcSwap;
 use cli::Args;
 use config::PortailConfig;
 use proxy::data_plane::DataPlane;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -220,8 +219,8 @@ async fn async_main(args: Args, portail_config: PortailConfig) -> Result<()> {
     // scrape. Listeners are already up at this point, so ready = true.
     if let Some(metrics_port) = args.metrics_port {
         let ready = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let addr = SocketAddr::new(args.admin_address, metrics_port);
-        tokio::spawn(admin::serve(addr, ready, shutdown_token.clone()));
+        let stop = shutdown_token.clone();
+        tokio::spawn(admin::serve(args.admin_address, metrics_port, ready, stop));
     }
 
     // Watch the config file for SIGHUP-triggered reloads

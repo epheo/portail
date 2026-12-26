@@ -18,17 +18,16 @@
 //! `Programmed` condition (derived from readiness) stays meaningful.
 
 use std::borrow::Cow;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 use crate::logging::{info, warn};
-use crate::proxy::listener::AcceptBackoff;
+use crate::proxy::{data_plane, listener::AcceptBackoff};
 
 const READY_200: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nready";
 const NOT_READY_503: &[u8] =
@@ -74,10 +73,16 @@ fn metrics_response(ready: bool) -> Vec<u8> {
     resp
 }
 
-/// Run the management HTTP server on `addr` until shutdown: `/metrics`
-/// scrapes, any other path is the readiness probe.
-pub async fn serve(addr: SocketAddr, ready: Arc<AtomicBool>, shutdown: CancellationToken) {
-    let listener = match TcpListener::bind(addr).await {
+/// Run the management HTTP server on `address`, or every interface, until
+/// shutdown: `/metrics` scrapes, any other path is the readiness probe.
+pub async fn serve(
+    address: Option<IpAddr>,
+    port: u16,
+    ready: Arc<AtomicBool>,
+    shutdown: CancellationToken,
+) {
+    let addr = SocketAddr::new(address.unwrap_or(Ipv6Addr::UNSPECIFIED.into()), port);
+    let listener = match data_plane::listen(address, port, None, None) {
         Ok(l) => l,
         Err(e) => {
             warn!("Admin endpoint failed to bind {}: {}", addr, e);
