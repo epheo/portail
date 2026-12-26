@@ -655,7 +655,7 @@ pub(super) fn drop_unread_metadata<K: kube::Resource>(obj: &mut K) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::testkit::{self, apply, MockApi, CONTROLLER};
+    use super::super::testkit::{self, apply, settle, MockApi, CONTROLLER};
     use super::*;
     use gateway_api::experimental::tcproutes::v1::TcpRoute;
 
@@ -854,14 +854,6 @@ mod tests {
     }
 
     const RECHECK: Duration = Duration::from_secs(super::super::RESYNC_SECS);
-
-    /// Lets in-process requests and the tasks they wake run to completion
-    /// without moving the paused clock.
-    async fn settle() {
-        for _ in 0..100 {
-            tokio::task::yield_now().await;
-        }
-    }
 
     fn status(code: u16, reason: &str) -> serde_json::Value {
         serde_json::json!({

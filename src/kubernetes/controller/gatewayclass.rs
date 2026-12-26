@@ -451,9 +451,7 @@ mod tests {
     }
 
     fn parameters(name: &str) -> GatewayParameters {
-        let mut params = GatewayParameters::new(name, Default::default());
-        params.metadata.namespace = Some("portail-system".into());
-        params
+        testkit::parameters("portail-system", name, "{}")
     }
 
     fn with_ref(group: &str, kind: &str, namespace: Option<&str>) -> GatewayClass {

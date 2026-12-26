@@ -957,21 +957,6 @@ mod tests {
         ("IPAddress".into(), value.into())
     }
 
-    /// Every observedGeneration in `v`.
-    fn generations(v: &Value) -> Vec<i64> {
-        match v {
-            Value::Object(map) => map
-                .iter()
-                .flat_map(|(k, v)| match (k.as_str(), v.as_i64()) {
-                    ("observedGeneration", Some(g)) => vec![g],
-                    _ => generations(v),
-                })
-                .collect(),
-            Value::Array(items) => items.iter().flat_map(generations).collect(),
-            _ => vec![],
-        }
-    }
-
     /// `gw` as the store holds it after `desired` was written.
     fn written(gw: &Gateway, desired: &Value) -> Gateway {
         let mut stored = gw.clone();
@@ -1016,7 +1001,7 @@ mod tests {
         assert_eq!(programmed_of(&out.desired)["status"], "True");
         assert_eq!(listener_programmed(&out.desired)["status"], "True");
         assert_eq!(addresses(&out.desired), [ip("10.0.0.5")]);
-        let g = generations(&out.desired);
+        let g = testkit::observed_generations(&out.desired);
         assert!(!g.is_empty() && g.iter().all(|g| *g == 3), "{g:?}");
     }
 

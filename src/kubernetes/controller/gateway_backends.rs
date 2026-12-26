@@ -1001,13 +1001,7 @@ mod tests {
         let mut wakes = backends.wakes().unwrap();
         let edge = GatewayKey::new("edge", "public");
         backends.record(edge.clone(), [target()].into());
-        let mut woken = || {
-            let mut out = vec![];
-            while let Ok(key) = wakes.try_recv() {
-                out.push(key);
-            }
-            out
-        };
+        let mut woken = move || std::iter::from_fn(|| wakes.try_recv().ok()).collect::<Vec<_>>();
         let refresh = || backends.refresh(&target(), &hub, &reports);
 
         let mut instance = report(Some("10.250.0.7"), None, &[]);

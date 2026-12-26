@@ -927,11 +927,7 @@ mod tests {
             |_| (),
         )
         .await;
-        let params = |name: &str| {
-            let mut params = GatewayParameters::new(name, Default::default());
-            params.metadata.namespace = Some("default".into());
-            params
-        };
+        let params = |name: &str| testkit::parameters("default", name, "{}");
         assert_eq!(
             woken(&p, ReadKind::GatewayParameters, &params("unmanaged")),
             gw_ref()

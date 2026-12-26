@@ -777,34 +777,18 @@ pub(super) async fn reconcile(
 
 #[cfg(test)]
 mod tests {
+    use super::super::reports::{InstanceId, Trigger};
     use super::super::testkit::{self, apply, Pipeline};
     use super::*;
     use crate::kubernetes::addresses::NETWORK_ADDRESS_TYPE;
+    use crate::sync::{EndpointReport, InstanceReport, ListenerReport, Transport};
     use gateway_api::experimental::httproutes::v1::HttpRoute;
     use gateway_api::experimental::tcproutes::v1::TcpRoute;
-
-    /// Every observedGeneration in a written status.
-    fn observed_generations(v: &serde_json::Value) -> Vec<i64> {
-        match v {
-            serde_json::Value::Object(map) => map
-                .iter()
-                .flat_map(|(k, v)| match (k.as_str(), v.as_i64()) {
-                    ("observedGeneration", Some(g)) => vec![g],
-                    _ => observed_generations(v),
-                })
-                .collect(),
-            serde_json::Value::Array(items) => {
-                items.iter().flat_map(observed_generations).collect()
-            }
-            _ => vec![],
-        }
-    }
 
     /// The parameters' trusted sources ride the config the data plane
     /// applies; none set, none sent.
     #[tokio::test]
     async fn trusted_proxy_sources_reach_the_data_plane() {
-        use crate::kubernetes::crds::{GatewayParameters, ProxyProtocolParameters, TrustedSource};
         let mut p = Pipeline::new();
         let gw = testkit::gateway("gw", 1);
         apply(&mut p.cluster.gateways, gw.clone());
@@ -812,21 +796,7 @@ mod tests {
         let served = p.served(&gw).unwrap();
         assert_eq!(served.config.gateway.proxy_protocol, None);
 
-        let mut params = GatewayParameters::new(
-            "unmanaged",
-            crate::kubernetes::crds::GatewayParametersSpec {
-                provisioning: Some(crate::kubernetes::crds::Provisioning::Unmanaged),
-                proxy_protocol: Some(ProxyProtocolParameters {
-                    trusted_sources: Some(vec![TrustedSource {
-                        cidr: Some("10.250.0.0/16".into()),
-                        gateway: None,
-                    }]),
-                }),
-                ..Default::default()
-            },
-        );
-        params.metadata.namespace = Some("default".into());
-        apply(&mut p.cluster.parameters, params);
+        trust(&mut p, "{cidr: 10.250.0.0/16}");
         p.pass(&gw).await.unwrap();
         let served = p.served(&gw).unwrap();
         assert_eq!(
@@ -841,7 +811,6 @@ mod tests {
     /// instances reported is forgotten as the new one publishes.
     #[tokio::test]
     async fn a_recreated_gateway_forgets_the_previous_ones_reports() {
-        use super::super::reports::InstanceId;
         let mut p = Pipeline::new();
         let gw = testkit::gateway("target", 1);
         apply(&mut p.cluster.gateways, gw.clone());
@@ -895,7 +864,7 @@ mod tests {
             .api
             .status_patch("gateways", "gw")
             .expect("observedGeneration must follow the spec");
-        let generations = observed_generations(&rewritten["status"]);
+        let generations = testkit::observed_generations(&rewritten["status"]);
         assert!(
             !generations.is_empty() && generations.iter().all(|g| *g == 2),
             "{generations:?}"
@@ -987,7 +956,7 @@ mod tests {
             .status_patch("httproutes", "r")
             .expect("a spec bump rewrites the route status");
         assert_eq!(patch["metadata"]["resourceVersion"], "2");
-        assert!(observed_generations(&patch["status"])
+        assert!(testkit::observed_generations(&patch["status"])
             .iter()
             .all(|g| *g == 2));
     }
@@ -1074,13 +1043,7 @@ mod tests {
             .api
             .status_patch("grpcroutes", "g")
             .expect("the route's status");
-        let accepted = patch["status"]["parents"][0]["conditions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["type"] == "Accepted")
-            .unwrap()
-            .clone();
+        let accepted = testkit::condition(&patch["status"]["parents"][0], "Accepted");
         assert_eq!(accepted["status"], "True", "{accepted}");
         let served = p.served(&gw).unwrap();
         let routes = &served.config.grpc_routes;
@@ -1253,13 +1216,8 @@ mod tests {
                 .api
                 .status_patch("backendtlspolicies", "p")
                 .expect("a status write");
-            patch["status"]["ancestors"][0]["conditions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|c| c["type"] == "Accepted")
-                .map(|c| (c["status"].clone(), c["reason"].clone()))
-                .unwrap()
+            let c = testkit::condition(&patch["status"]["ancestors"][0], "Accepted");
+            (c["status"].clone(), c["reason"].clone())
         };
 
         apply(&mut p.cluster.configmaps, meta("1"));
@@ -1571,13 +1529,8 @@ mod tests {
             patch["status"]["parents"][0].clone()
         };
         let accepted = |entry: &serde_json::Value| {
-            entry["conditions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|c| c["type"] == "Accepted")
-                .map(|c| (c["status"].clone(), c["reason"].clone()))
-                .unwrap()
+            let c = testkit::condition(entry, "Accepted");
+            (c["status"].clone(), c["reason"].clone())
         };
         let on_set = parent("on-set");
         assert_eq!(on_set["parentRef"]["kind"], "ListenerSet");
@@ -1956,22 +1909,74 @@ mod tests {
         assert_eq!(gateway_programmed(&p, "gw")["status"], "False");
     }
 
+    /// The class's parameters trust `sources` from now on.
+    fn trust(p: &mut Pipeline, sources: &str) {
+        let trusted = format!("proxyProtocol: {{trustedSources: [{sources}]}}");
+        let yaml = format!("provisioning: Unmanaged\n{trusted}");
+        let params = testkit::parameters("default", "unmanaged", &yaml);
+        apply(&mut p.cluster.parameters, params);
+    }
+
+    /// The sources `gw`'s snapshot trusts.
+    fn trusted(p: &Pipeline, gw: &Gateway) -> Option<Vec<String>> {
+        let config = &p.served(gw).unwrap().config;
+        let trusting = config.gateway.proxy_protocol.clone();
+        trusting.map(|c| c.trusted_sources)
+    }
+
+    /// An instance at `ip` on udn-a, its listener bound on 8000.
+    fn on_udn_a(ip: &str) -> InstanceReport {
+        InstanceReport {
+            listeners: vec![ListenerReport {
+                name: "http".into(),
+                endpoints: vec![EndpointReport {
+                    address: None,
+                    port: 8000,
+                    transport: Transport::Tcp,
+                    bound: true,
+                    error: None,
+                }],
+            }],
+            interface_ips: vec![ip.into()],
+            networks: [("udn-a".to_string(), ip.to_string())].into(),
+            ..Default::default()
+        }
+    }
+
+    /// `pod` of `gw` reports `r`, and the trigger that follows is handled.
+    fn reported(p: &Pipeline, gw: &Gateway, pod: &str, mut r: InstanceReport) {
+        r.gateway_uid = gw.uid().unwrap();
+        let gateway = testkit::key(gw);
+        p.ctx.reports.record(&gateway, InstanceId(pod.into()), r);
+        super::super::report_trigger(
+            &p.ctx,
+            Trigger {
+                gateway,
+                dns_moved: false,
+            },
+        );
+    }
+
+    /// A route of Gateway `edge` to port 80 of Gateway `target`.
+    fn route_to_gateway(target: &str) -> HttpRoute {
+        let mut route = testkit::http_route("r", &["edge"], 1);
+        route.spec.rules = Some(vec![serde_json::from_value(serde_json::json!({
+            "backendRefs": [{"group": "gateway.networking.k8s.io", "kind": "Gateway",
+                             "name": target, "port": 80}],
+        }))
+        .unwrap()]);
+        route
+    }
+
     /// An edge on udn-a naming Gateway `target` serves where `target`'s
     /// instances bound on udn-a. It wakes when that moves (an address, the
     /// target's spec, the target gone), never on the target's other report
     /// churn.
     #[tokio::test]
     async fn an_edge_follows_where_its_gateway_backend_bound() {
-        use crate::sync::{EndpointReport, InstanceReport, ListenerReport, Transport};
         let mut p = Pipeline::new();
         let mut wakes = p.ctx.backends.wakes().unwrap();
-        let mut woken = move || {
-            let mut out = vec![];
-            while let Ok(key) = wakes.try_recv() {
-                out.push(key);
-            }
-            out
-        };
+        let mut woken = move || std::iter::from_fn(|| wakes.try_recv().ok()).collect::<Vec<_>>();
         p.api.reply_to(NAD_UDN_A, 200, nad_udn_a("10.250.0.0/16"));
         let network = [(NETWORK_ADDRESS_TYPE, "udn-a")];
         let on_port = |port: i32, generation: i64| {
@@ -1984,48 +1989,14 @@ mod tests {
         p.pass(&target).await.unwrap();
         let report = |applied: &str, ip: &str| InstanceReport {
             applied: applied.into(),
-            listeners: vec![ListenerReport {
-                name: "http".into(),
-                endpoints: vec![EndpointReport {
-                    address: None,
-                    port: 8000,
-                    transport: Transport::Tcp,
-                    bound: true,
-                    error: None,
-                }],
-            }],
             interface_ips: vec![ip.into(), "10.250.9.9".into()],
-            networks: [("udn-a".to_string(), ip.to_string())].into(),
-            ..Default::default()
+            ..on_udn_a(ip)
         };
-        let reported = |p: &Pipeline, r: InstanceReport| {
-            p.ctx.reports.record(
-                &testkit::key(&target),
-                super::super::reports::InstanceId("pod-a".into()),
-                InstanceReport {
-                    gateway_uid: target.uid().unwrap(),
-                    ..r
-                },
-            );
-            super::super::report_trigger(
-                &p.ctx,
-                super::super::reports::Trigger {
-                    gateway: testkit::key(&target),
-                    dns_moved: false,
-                },
-            );
-        };
-        reported(&p, report("v1", "10.250.0.7"));
+        reported(&p, &target, "pod-a", report("v1", "10.250.0.7"));
 
         let edge = with_addresses(testkit::gateway("edge", 1), 1, &network);
         apply(&mut p.cluster.gateways, edge.clone());
-        let mut route = testkit::http_route("r", &["edge"], 1);
-        route.spec.rules = Some(vec![serde_json::from_value(serde_json::json!({
-            "backendRefs": [{"group": "gateway.networking.k8s.io", "kind": "Gateway",
-                             "name": "target", "port": 80}],
-        }))
-        .unwrap()]);
-        apply(&mut p.cluster.http_routes, route);
+        apply(&mut p.cluster.http_routes, route_to_gateway("target"));
         p.pass(&edge).await.unwrap();
         let served = p.served(&edge).unwrap();
         assert_eq!(
@@ -2044,10 +2015,10 @@ mod tests {
         let edge_key = testkit::key(&edge);
         woken();
 
-        reported(&p, report("v2", "10.250.0.7"));
+        reported(&p, &target, "pod-a", report("v2", "10.250.0.7"));
         assert!(woken().is_empty(), "a new version alone");
 
-        reported(&p, report("v2", "10.250.0.8"));
+        reported(&p, &target, "pod-a", report("v2", "10.250.0.8"));
         assert_eq!(woken(), std::slice::from_ref(&edge_key), "an address moved");
 
         let target = on_port(81, 2);
@@ -2070,37 +2041,12 @@ mod tests {
     /// nothing is pending, and a takeover opens a new one.
     #[tokio::test]
     async fn after_taking_the_lead_an_unheard_trusted_gateway_is_pending() {
-        use super::super::reports::{InstanceId, Trigger};
-        use crate::kubernetes::crds::{
-            GatewayParameters, GatewayParametersSpec, Provisioning, ProxyProtocolParameters,
-            TrustedGateway, TrustedSource,
-        };
-        use crate::sync::{InstanceReport, TrustedFrom};
-
+        use crate::sync::TrustedFrom;
         let mut p = Pipeline::new();
         p.api.reply_to(NAD_UDN_A, 200, nad_udn_a("10.250.0.0/16"));
         let network = [(NETWORK_ADDRESS_TYPE, "udn-a")];
-        let parameters = |trusting: bool| {
-            let mut params = GatewayParameters::new(
-                "unmanaged",
-                GatewayParametersSpec {
-                    provisioning: Some(Provisioning::Unmanaged),
-                    proxy_protocol: trusting.then(|| ProxyProtocolParameters {
-                        trusted_sources: Some(vec![TrustedSource {
-                            cidr: None,
-                            gateway: Some(TrustedGateway {
-                                namespace: "default".into(),
-                                name: "edge".into(),
-                            }),
-                        }]),
-                    }),
-                    ..Default::default()
-                },
-            );
-            params.metadata.namespace = Some("default".into());
-            params
-        };
-        apply(&mut p.cluster.parameters, parameters(true));
+        let trust_edge = "{gateway: {namespace: default, name: edge}}";
+        trust(&mut p, trust_edge);
         let edge = with_addresses(testkit::gateway("edge", 1), 1, &network);
         apply(&mut p.cluster.gateways, edge.clone());
         let project = with_addresses(testkit::gateway("project", 1), 1, &network);
@@ -2136,23 +2082,11 @@ mod tests {
             "served, but not heard from"
         );
 
-        p.ctx.reports.record(
-            &testkit::key(&edge),
-            InstanceId("edge-pod".into()),
-            InstanceReport {
-                gateway_uid: edge.uid().unwrap(),
-                interface_ips: vec!["10.250.0.9".into()],
-                networks: [("udn-a".to_string(), "10.250.0.9".to_string())].into(),
-                ..Default::default()
-            },
-        );
-        super::super::report_trigger(
-            &p.ctx,
-            Trigger {
-                gateway: testkit::key(&edge),
-                dns_moved: false,
-            },
-        );
+        let heard = InstanceReport {
+            listeners: vec![],
+            ..on_udn_a("10.250.0.9")
+        };
+        reported(&p, &edge, "edge-pod", heard);
         p.pass(&project).await.unwrap();
         let served = p.served(&project).unwrap();
         assert!(served.pending.is_empty(), "heard from");
@@ -2175,7 +2109,8 @@ mod tests {
         assert_eq!(pending(&p), edge_as("edge-uid-2"));
         assert!(p.served(&project).unwrap().trusted_from.is_empty());
 
-        apply(&mut p.cluster.parameters, parameters(false));
+        let trusting_none = testkit::parameters("default", "unmanaged", "provisioning: Unmanaged");
+        apply(&mut p.cluster.parameters, trusting_none);
         p.pass(&project).await.unwrap();
         let served = p.served(&project).unwrap();
         assert!(
@@ -2184,7 +2119,7 @@ mod tests {
         );
         assert_eq!(served.config.gateway.proxy_protocol, None);
 
-        apply(&mut p.cluster.parameters, parameters(true));
+        trust(&mut p, trust_edge);
         p.ctx.reports.retain(|k| *k != testkit::key(&edge));
         p.pass(&project).await.unwrap();
         assert_eq!(pending(&p), edge_as("edge-uid-2"), "unheard, window open");
@@ -2275,25 +2210,11 @@ mod tests {
         assert_eq!(pending(&p), unheard);
         p.cluster
             .reference_grants
-            .apply_watcher_event(&kube::runtime::watcher::Event::Delete(grant));
+            .apply_watcher_event(&kube::runtime::watcher::Event::Delete(grant.clone()));
         p.pass(&edge).await.unwrap();
         assert!(pending(&p).is_empty(), "a revoked grant drops at once");
 
-        apply(&mut p.cluster.reference_grants, {
-            let g: gateway_api::referencegrants::v1beta1::ReferenceGrant =
-                serde_json::from_value(serde_json::json!({
-                    "apiVersion": "gateway.networking.k8s.io/v1beta1",
-                    "kind": "ReferenceGrant",
-                    "metadata": {"name": "edge", "namespace": "projects"},
-                    "spec": {
-                        "from": [{"group": "gateway.networking.k8s.io", "kind": "HTTPRoute",
-                                  "namespace": "default"}],
-                        "to": [{"group": "gateway.networking.k8s.io", "kind": "Gateway"}],
-                    },
-                }))
-                .unwrap();
-            g
-        });
+        apply(&mut p.cluster.reference_grants, grant);
         p.pass(&edge).await.unwrap();
         assert_eq!(pending(&p), unheard);
 
@@ -2324,22 +2245,9 @@ mod tests {
     /// controller is trusted for nothing.
     #[tokio::test]
     async fn a_project_gateway_trusts_its_edge_once_the_edge_reports() {
-        use super::super::reports::{InstanceId, Trigger};
-        use crate::kubernetes::crds::{
-            GatewayParameters, GatewayParametersSpec, Provisioning, ProxyProtocolParameters,
-            TrustedGateway, TrustedSource,
-        };
-        use crate::sync::{EndpointReport, InstanceReport, ListenerReport, Transport};
-
         let mut p = Pipeline::new();
         let mut wakes = p.ctx.backends.wakes().unwrap();
-        let mut woken = move || {
-            let mut out = vec![];
-            while let Ok(key) = wakes.try_recv() {
-                out.push(key);
-            }
-            out
-        };
+        let mut woken = move || std::iter::from_fn(|| wakes.try_recv().ok()).collect::<Vec<_>>();
         p.api.reply_to(NAD_UDN_A, 200, nad_udn_a("10.250.0.0/16"));
         let network = [(NETWORK_ADDRESS_TYPE, "udn-a")];
         apply(
@@ -2350,25 +2258,11 @@ mod tests {
         foreign.spec.gateway_class_name = "other".into();
         apply(&mut p.cluster.gateways, foreign.clone());
 
-        let trusting = |name: &str| TrustedSource {
-            cidr: None,
-            gateway: Some(TrustedGateway {
-                namespace: "default".into(),
-                name: name.into(),
-            }),
-        };
-        let mut params = GatewayParameters::new(
-            "unmanaged",
-            GatewayParametersSpec {
-                provisioning: Some(Provisioning::Unmanaged),
-                proxy_protocol: Some(ProxyProtocolParameters {
-                    trusted_sources: Some(vec![trusting("edge"), trusting("foreign")]),
-                }),
-                ..Default::default()
-            },
+        trust(
+            &mut p,
+            "{gateway: {namespace: default, name: edge}}, \
+             {gateway: {namespace: default, name: foreign}}",
         );
-        params.metadata.namespace = Some("default".into());
-        apply(&mut p.cluster.parameters, params);
 
         let edge = with_addresses(testkit::gateway("edge", 1), 1, &network);
         apply(&mut p.cluster.gateways, edge.clone());
@@ -2388,61 +2282,33 @@ mod tests {
         );
 
         let at = |ip: &str| InstanceReport {
-            listeners: vec![ListenerReport {
-                name: "http".into(),
-                endpoints: vec![EndpointReport {
-                    address: None,
-                    port: 8000,
-                    transport: Transport::Tcp,
-                    bound: true,
-                    error: None,
-                }],
-            }],
             interface_ips: vec!["10.128.0.9".into(), ip.into()],
-            networks: [("udn-a".to_string(), ip.to_string())].into(),
-            ..Default::default()
-        };
-        let reported = |p: &Pipeline, gw: &Gateway, r: InstanceReport| {
-            p.ctx.reports.record(
-                &testkit::key(gw),
-                InstanceId(format!("{}-pod", gw.name_any())),
-                InstanceReport {
-                    gateway_uid: gw.uid().unwrap(),
-                    ..r
-                },
-            );
-            super::super::report_trigger(
-                &p.ctx,
-                Trigger {
-                    gateway: testkit::key(gw),
-                    dns_moved: false,
-                },
-            );
+            ..on_udn_a(ip)
         };
         woken();
-        reported(&p, &edge, at("10.250.0.9"));
-        reported(&p, &foreign, at("10.250.0.10"));
+        reported(&p, &edge, "edge-pod", at("10.250.0.9"));
+        reported(&p, &foreign, "foreign-pod", at("10.250.0.10"));
         assert!(woken().contains(&testkit::key(&project)));
         p.pass(&project).await.unwrap();
-        let trusted = |p: &Pipeline| {
-            p.served(&project)
-                .unwrap()
-                .config
-                .gateway
-                .proxy_protocol
-                .clone()
-                .map(|c| c.trusted_sources)
-        };
         assert_eq!(
-            trusted(&p),
+            trusted(&p, &project),
             Some(vec!["10.250.0.9/32".to_string()]),
             "its udn-a address alone; foreign is another controller's"
         );
 
-        reported(&p, &edge, at("10.250.0.8"));
+        reported(&p, &edge, "edge-pod", at("10.250.0.8"));
         assert!(woken().contains(&testkit::key(&project)), "edge moved");
         p.pass(&project).await.unwrap();
-        assert_eq!(trusted(&p), Some(vec!["10.250.0.8/32".to_string()]));
+        assert_eq!(
+            trusted(&p, &project),
+            Some(vec!["10.250.0.8/32".to_string()])
+        );
+    }
+
+    /// Parameters `edge`, attaching udn-a only to dial out.
+    fn dialing_udn_a() -> crate::kubernetes::crds::GatewayParameters {
+        let networks = "networks: [{name: udn-a, listeners: false}]";
+        testkit::parameters("default", "edge", networks)
     }
 
     /// An edge attached to udn-a only to dial out names no address there:
@@ -2451,53 +2317,10 @@ mod tests {
     /// udn-a address, which it reports though it binds elsewhere.
     #[tokio::test]
     async fn an_edge_dialing_out_on_a_network_reaches_and_is_trusted_there() {
-        use super::super::reports::{InstanceId, Trigger};
-        use crate::kubernetes::crds::{
-            GatewayParameters, GatewayParametersSpec, NetworkSelection, Provisioning,
-            ProxyProtocolParameters, TrustedGateway, TrustedSource,
-        };
-        use crate::sync::{EndpointReport, InstanceReport, ListenerReport, Transport};
-
         let mut p = Pipeline::new();
         p.api.reply_to(NAD_UDN_A, 200, nad_udn_a("10.250.0.0/16"));
-        let parameters = |name: &str, spec: GatewayParametersSpec| {
-            let mut params = GatewayParameters::new(name, spec);
-            params.metadata.namespace = Some("default".into());
-            params
-        };
-        apply(
-            &mut p.cluster.parameters,
-            parameters(
-                "unmanaged",
-                GatewayParametersSpec {
-                    provisioning: Some(Provisioning::Unmanaged),
-                    proxy_protocol: Some(ProxyProtocolParameters {
-                        trusted_sources: Some(vec![TrustedSource {
-                            cidr: None,
-                            gateway: Some(TrustedGateway {
-                                namespace: "default".into(),
-                                name: "edge".into(),
-                            }),
-                        }]),
-                    }),
-                    ..Default::default()
-                },
-            ),
-        );
-        apply(
-            &mut p.cluster.parameters,
-            parameters(
-                "edge",
-                GatewayParametersSpec {
-                    networks: Some(vec![NetworkSelection {
-                        name: "udn-a".into(),
-                        listeners: Some(false),
-                        ..Default::default()
-                    }]),
-                    ..Default::default()
-                },
-            ),
-        );
+        trust(&mut p, "{gateway: {namespace: default, name: edge}}");
+        apply(&mut p.cluster.parameters, dialing_udn_a());
 
         let mut project = with_addresses(
             testkit::gateway("project", 1),
@@ -2507,57 +2330,17 @@ mod tests {
         project.spec.listeners[0].port = 80;
         apply(&mut p.cluster.gateways, project.clone());
         p.pass(&project).await.unwrap();
-        let mut edge = testkit::gateway("edge", 1);
-        edge.spec.infrastructure = Some(gateway_api::gateways::GatewayInfrastructure {
-            parameters_ref: Some(gateway_api::gateways::GatewayInfrastructureParametersRef {
-                group: "portail.epheo.eu".into(),
-                kind: "GatewayParameters".into(),
-                name: "edge".into(),
-            }),
-            ..Default::default()
-        });
+        let edge = testkit::with_parameters(testkit::gateway("edge", 1), "edge");
         apply(&mut p.cluster.gateways, edge.clone());
-        let mut route = testkit::http_route("r", &["edge"], 1);
-        route.spec.rules = Some(vec![serde_json::from_value(serde_json::json!({
-            "backendRefs": [{"group": "gateway.networking.k8s.io", "kind": "Gateway",
-                             "name": "project", "port": 80}],
-        }))
-        .unwrap()]);
-        apply(&mut p.cluster.http_routes, route);
+        apply(&mut p.cluster.http_routes, route_to_gateway("project"));
 
-        let instance = |bound_on: Option<&str>, udn_a: &str| InstanceReport {
-            listeners: vec![ListenerReport {
-                name: "http".into(),
-                endpoints: vec![EndpointReport {
-                    address: bound_on.map(str::to_string),
-                    port: 8000,
-                    transport: Transport::Tcp,
-                    bound: true,
-                    error: None,
-                }],
-            }],
-            interface_ips: vec!["10.128.0.9".into(), udn_a.into()],
-            networks: [("udn-a".to_string(), udn_a.to_string())].into(),
-            ..Default::default()
+        let instance = |bound_on: Option<&str>, udn_a: &str| {
+            let mut report = on_udn_a(udn_a);
+            report.listeners[0].endpoints[0].address = bound_on.map(str::to_string);
+            report.interface_ips.insert(0, "10.128.0.9".into());
+            report
         };
-        let reported = |p: &Pipeline, gw: &Gateway, r: InstanceReport| {
-            p.ctx.reports.record(
-                &testkit::key(gw),
-                InstanceId(format!("{}-pod", gw.name_any())),
-                InstanceReport {
-                    gateway_uid: gw.uid().unwrap(),
-                    ..r
-                },
-            );
-            super::super::report_trigger(
-                &p.ctx,
-                Trigger {
-                    gateway: testkit::key(gw),
-                    dns_moved: false,
-                },
-            );
-        };
-        reported(&p, &project, instance(None, "10.250.0.7"));
+        reported(&p, &project, "project-pod", instance(None, "10.250.0.7"));
 
         p.pass(&edge).await.unwrap();
         let served = p.served(&edge).unwrap();
@@ -2578,16 +2361,15 @@ mod tests {
             }]
         );
 
-        reported(&p, &edge, instance(Some("10.128.0.9"), "10.250.0.9"));
+        reported(
+            &p,
+            &edge,
+            "edge-pod",
+            instance(Some("10.128.0.9"), "10.250.0.9"),
+        );
         p.pass(&project).await.unwrap();
         assert_eq!(
-            p.served(&project)
-                .unwrap()
-                .config
-                .gateway
-                .proxy_protocol
-                .clone()
-                .map(|c| c.trusted_sources),
+            trusted(&p, &project),
             Some(vec!["10.250.0.9/32".to_string()]),
             "the edge's udn-a address, though nothing binds there"
         );
@@ -2618,35 +2400,11 @@ mod tests {
     /// InvalidParameters once that network's CIDRs are read.
     #[tokio::test]
     async fn an_address_inside_a_dialed_network_is_invalid_parameters() {
-        use crate::kubernetes::crds::{GatewayParameters, GatewayParametersSpec, NetworkSelection};
         let mut p = Pipeline::new();
         p.api.reply_to(NAD_UDN_A, 200, nad_udn_a("10.250.0.0/16"));
-        let mut params = GatewayParameters::new(
-            "edge",
-            GatewayParametersSpec {
-                networks: Some(vec![NetworkSelection {
-                    name: "udn-a".into(),
-                    listeners: Some(false),
-                    ..Default::default()
-                }]),
-                ..Default::default()
-            },
-        );
-        params.metadata.namespace = Some("default".into());
-        apply(&mut p.cluster.parameters, params);
-        let mut edge = with_addresses(
-            testkit::gateway("edge", 1),
-            1,
-            &[("IPAddress", "10.250.0.5")],
-        );
-        edge.spec.infrastructure = Some(gateway_api::gateways::GatewayInfrastructure {
-            parameters_ref: Some(gateway_api::gateways::GatewayInfrastructureParametersRef {
-                group: "portail.epheo.eu".into(),
-                kind: "GatewayParameters".into(),
-                name: "edge".into(),
-            }),
-            ..Default::default()
-        });
+        apply(&mut p.cluster.parameters, dialing_udn_a());
+        let edge = testkit::with_parameters(testkit::gateway("edge", 1), "edge");
+        let edge = with_addresses(edge, 1, &[("IPAddress", "10.250.0.5")]);
         apply(&mut p.cluster.gateways, edge.clone());
         let _ = p.pass(&edge).await;
         assert!(p.served(&edge).is_none(), "nothing published");
@@ -2663,102 +2421,25 @@ mod tests {
     /// endpoints of, or the trust in, a Gateway deleted since.
     #[tokio::test]
     async fn a_failed_pass_drops_what_a_deleted_gateway_gave() {
-        use super::super::reports::{InstanceId, Trigger};
-        use crate::kubernetes::crds::{
-            GatewayParameters, GatewayParametersSpec, Provisioning, ProxyProtocolParameters,
-            TrustedGateway, TrustedSource,
-        };
-        use crate::sync::{EndpointReport, InstanceReport, ListenerReport, Transport};
-
         let mut p = Pipeline::new();
         p.api.reply_to(NAD_UDN_A, 200, nad_udn_a("10.250.0.0/16"));
         let network = [(NETWORK_ADDRESS_TYPE, "udn-a")];
-        let unmanaged = |source: TrustedSource| {
-            let mut params = GatewayParameters::new(
-                "unmanaged",
-                GatewayParametersSpec {
-                    provisioning: Some(Provisioning::Unmanaged),
-                    proxy_protocol: Some(ProxyProtocolParameters {
-                        trusted_sources: Some(vec![source]),
-                    }),
-                    ..Default::default()
-                },
-            );
-            params.metadata.namespace = Some("default".into());
-            params
-        };
-        apply(
-            &mut p.cluster.parameters,
-            unmanaged(TrustedSource {
-                cidr: None,
-                gateway: Some(TrustedGateway {
-                    namespace: "default".into(),
-                    name: "target".into(),
-                }),
-            }),
-        );
+        trust(&mut p, "{gateway: {namespace: default, name: target}}");
         let mut target = with_addresses(testkit::gateway("target", 1), 1, &network);
         target.spec.listeners[0].port = 80;
         apply(&mut p.cluster.gateways, target.clone());
         p.pass(&target).await.unwrap();
-        p.ctx.reports.record(
-            &testkit::key(&target),
-            InstanceId("pod-a".into()),
-            InstanceReport {
-                gateway_uid: target.uid().unwrap(),
-                listeners: vec![ListenerReport {
-                    name: "http".into(),
-                    endpoints: vec![EndpointReport {
-                        address: None,
-                        port: 8000,
-                        transport: Transport::Tcp,
-                        bound: true,
-                        error: None,
-                    }],
-                }],
-                interface_ips: vec!["10.250.0.7".into()],
-                networks: [("udn-a".to_string(), "10.250.0.7".to_string())].into(),
-                ..Default::default()
-            },
-        );
-        super::super::report_trigger(
-            &p.ctx,
-            Trigger {
-                gateway: testkit::key(&target),
-                dns_moved: false,
-            },
-        );
+        reported(&p, &target, "pod-a", on_udn_a("10.250.0.7"));
 
         let edge = with_addresses(testkit::gateway("edge", 1), 1, &network);
         apply(&mut p.cluster.gateways, edge.clone());
-        let mut route = testkit::http_route("r", &["edge"], 1);
-        route.spec.rules = Some(vec![serde_json::from_value(serde_json::json!({
-            "backendRefs": [{"group": "gateway.networking.k8s.io", "kind": "Gateway",
-                             "name": "target", "port": 80}],
-        }))
-        .unwrap()]);
-        apply(&mut p.cluster.http_routes, route);
+        apply(&mut p.cluster.http_routes, route_to_gateway("target"));
         p.pass(&edge).await.unwrap();
         let served = p.served(&edge).unwrap();
         assert_eq!(served.backends.external_names.len(), 1);
-        assert_eq!(
-            served
-                .config
-                .gateway
-                .proxy_protocol
-                .as_ref()
-                .unwrap()
-                .trusted_sources,
-            ["10.250.0.7/32"]
-        );
+        assert_eq!(trusted(&p, &edge).unwrap(), ["10.250.0.7/32"]);
 
-        apply(
-            &mut p.cluster.parameters,
-            unmanaged(TrustedSource {
-                cidr: Some("10.0.0.1/8".into()),
-                gateway: None,
-            }),
-        );
+        trust(&mut p, "{cidr: 10.0.0.1/8}");
         p.delete(&target).await;
         let _ = p.pass(&edge).await;
         let served = p.served(&edge).unwrap();
@@ -2778,106 +2459,28 @@ mod tests {
     /// Gateway holds no more: a live Gateway's instance that left.
     #[tokio::test]
     async fn a_failed_pass_keeps_the_trust_dependency_and_drops_what_left() {
-        use super::super::reports::{InstanceId, Trigger};
-        use crate::kubernetes::crds::{
-            GatewayParameters, GatewayParametersSpec, Provisioning, ProxyProtocolParameters,
-            TrustedGateway, TrustedSource,
-        };
-        use crate::sync::{EndpointReport, InstanceReport, ListenerReport, Transport};
-
         let mut p = Pipeline::new();
         p.api.reply_to(NAD_UDN_A, 200, nad_udn_a("10.250.0.0/16"));
         let network = [(NETWORK_ADDRESS_TYPE, "udn-a")];
-        let unmanaged = |source: TrustedSource| {
-            let mut params = GatewayParameters::new(
-                "unmanaged",
-                GatewayParametersSpec {
-                    provisioning: Some(Provisioning::Unmanaged),
-                    proxy_protocol: Some(ProxyProtocolParameters {
-                        trusted_sources: Some(vec![source]),
-                    }),
-                    ..Default::default()
-                },
-            );
-            params.metadata.namespace = Some("default".into());
-            params
-        };
-        apply(
-            &mut p.cluster.parameters,
-            unmanaged(TrustedSource {
-                cidr: None,
-                gateway: Some(TrustedGateway {
-                    namespace: "default".into(),
-                    name: "edge".into(),
-                }),
-            }),
-        );
+        trust(&mut p, "{gateway: {namespace: default, name: edge}}");
         let edge = with_addresses(testkit::gateway("edge", 1), 1, &network);
         apply(&mut p.cluster.gateways, edge.clone());
         p.pass(&edge).await.unwrap();
-        let instance = |ip: &str, leaving: bool| InstanceReport {
-            listeners: vec![ListenerReport {
-                name: "http".into(),
-                endpoints: vec![EndpointReport {
-                    address: None,
-                    port: 8000,
-                    transport: Transport::Tcp,
-                    bound: true,
-                    error: None,
-                }],
-            }],
-            interface_ips: vec![ip.into()],
-            networks: [("udn-a".to_string(), ip.to_string())].into(),
-            leaving,
-            ..Default::default()
-        };
-        let reported = |p: &Pipeline, pod: &str, r: InstanceReport| {
-            p.ctx.reports.record(
-                &testkit::key(&edge),
-                InstanceId(pod.into()),
-                InstanceReport {
-                    gateway_uid: edge.uid().unwrap(),
-                    ..r
-                },
-            );
-            super::super::report_trigger(
-                &p.ctx,
-                Trigger {
-                    gateway: testkit::key(&edge),
-                    dns_moved: false,
-                },
-            );
-        };
-        reported(&p, "edge-a", instance("10.250.0.8", false));
-        reported(&p, "edge-b", instance("10.250.0.9", false));
+        reported(&p, &edge, "edge-a", on_udn_a("10.250.0.8"));
+        reported(&p, &edge, "edge-b", on_udn_a("10.250.0.9"));
 
         let project = with_addresses(testkit::gateway("project", 1), 1, &network);
         apply(&mut p.cluster.gateways, project.clone());
         p.pass(&project).await.unwrap();
-        let trusted = |p: &Pipeline| {
-            p.served(&project)
-                .unwrap()
-                .config
-                .gateway
-                .proxy_protocol
-                .clone()
-                .map(|c| c.trusted_sources)
-        };
         assert_eq!(
-            trusted(&p),
+            trusted(&p, &project),
             Some(vec![
                 "10.250.0.8/32".to_string(),
                 "10.250.0.9/32".to_string()
             ])
         );
 
-        apply(
-            &mut p.cluster.parameters,
-            unmanaged(TrustedSource {
-                cidr: Some("10.0.0.1/8".into()),
-                gateway: None,
-            }),
-        );
+        trust(&mut p, "{cidr: 10.0.0.1/8}");
         let _ = p.pass(&project).await;
         assert_eq!(
             p.ctx.backends.dependents(&testkit::key(&edge)),
@@ -2885,7 +2488,7 @@ mod tests {
             "still woken by edge"
         );
         assert_eq!(
-            trusted(&p),
+            trusted(&p, &project),
             Some(vec![
                 "10.250.0.8/32".to_string(),
                 "10.250.0.9/32".to_string()
@@ -2893,10 +2496,14 @@ mod tests {
             "nothing moved"
         );
 
-        reported(&p, "edge-b", instance("10.250.0.9", true));
+        let leaving = InstanceReport {
+            leaving: true,
+            ..on_udn_a("10.250.0.9")
+        };
+        reported(&p, &edge, "edge-b", leaving);
         let _ = p.pass(&project).await;
         assert_eq!(
-            trusted(&p),
+            trusted(&p, &project),
             Some(vec!["10.250.0.8/32".to_string()]),
             "edge-b left"
         );
@@ -2909,12 +2516,7 @@ mod tests {
     /// The Programmed condition of Gateway `name`'s last status write.
     fn gateway_programmed(p: &Pipeline, name: &str) -> serde_json::Value {
         let patch = p.api.status_patch("gateways", name).unwrap();
-        let conditions = patch["status"]["conditions"].as_array().unwrap();
-        conditions
-            .iter()
-            .find(|c| c["type"] == "Programmed")
-            .unwrap()
-            .clone()
+        testkit::condition(&patch["status"], "Programmed")
     }
 
     /// A network dropped from spec.addresses forgets its CIDRs. They were
