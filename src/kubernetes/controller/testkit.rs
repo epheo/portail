@@ -399,9 +399,7 @@ impl Pipeline {
         apply(&mut cluster.gateway_classes, class);
         let ctx = cluster.ctx_led(api.client(), leader);
         let perf = crate::config::PerformanceConfig::default();
-        let data_plane =
-            crate::proxy::data_plane::DataPlane::new(&[], &perf, std::path::Path::new("/unused"))
-                .unwrap();
+        let data_plane = crate::proxy::data_plane::DataPlane::new(&perf, "/unused");
         let ready = Arc::new(AtomicBool::new(false));
         let applier = Applier::new(
             Arc::new(Mutex::new(data_plane)),

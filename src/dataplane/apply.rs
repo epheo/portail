@@ -835,7 +835,7 @@ mod tests {
 
     fn applier() -> (Applier, Arc<AtomicBool>) {
         let perf = PerformanceConfig::default();
-        let data_plane = DataPlane::new(&[], &perf, std::path::Path::new("/unused")).unwrap();
+        let data_plane = DataPlane::new(&perf, "/unused");
         let ready = Arc::new(AtomicBool::new(false));
         let applier = Applier::new(
             Arc::new(Mutex::new(data_plane)),

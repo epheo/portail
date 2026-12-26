@@ -105,48 +105,26 @@ impl BuiltConfig {
     }
 }
 
-struct TcpListenerEntry {
+/// The accept loop of one bound endpoint.
+struct ListenerSlot {
+    handle: JoinHandle<()>,
+    /// This listener's own (a child of the process shutdown): cancelling it
+    /// tears down just this accept loop, so a listener removed from the
+    /// Gateway spec stops serving without touching its siblings.
+    cancel: CancellationToken,
+    /// The published port the loop serves: it routes, and reads its plan,
+    /// by it.
     port: u16,
-    /// Socket actually bound (the Service targetPort when decoupled from `port`).
-    bound_port: u16,
-    address: Option<String>,
-    listener: TcpListener,
-    plan: PortPlan,
-}
-
-struct UdpListenerEntry {
-    port: u16,
-    bound_port: u16,
-    address: Option<String>,
-    socket: UdpSocket,
-}
-
-/// State of one bound endpoint.
-enum ListenerSlot {
-    /// Socket bound at construction, accept loop not yet spawned — the
-    /// standalone-mode window between `new()` and `start()`. Counts as
-    /// bound: the kernel is already queueing connections on the socket.
-    Pending,
-    /// The token is this listener's own (a child of the process shutdown):
-    /// cancelling it tears down just this accept loop, so a listener removed
-    /// from the Gateway spec stops serving without touching its siblings.
-    /// The port is the published one the loop serves: it routes, and reads
-    /// its plan, by it.
-    Running(JoinHandle<()>, CancellationToken, u16),
 }
 
 impl ListenerSlot {
     fn alive(&self) -> bool {
-        match self {
-            ListenerSlot::Pending => true,
-            ListenerSlot::Running(handle, ..) => !handle.is_finished(),
-        }
+        !self.handle.is_finished()
     }
 }
 
 pub struct DataPlane {
-    tcp_listeners: Vec<TcpListenerEntry>,
-    udp_listeners: Vec<UdpListenerEntry>,
+    cert_dir: std::path::PathBuf,
     /// One accept-loop slot per bound endpoint.
     /// Readiness reads LIVE task state from this map — a finished task no
     /// longer counts as bound, which keeps /readyz and Programmed truthful
@@ -161,7 +139,6 @@ pub struct DataPlane {
     /// Bumped with that flip: the data plane re-applies to rebind, and
     /// reports the loss meanwhile.
     listener_exits: tokio::sync::watch::Sender<u64>,
-    serve_config: listener::ServeConfig,
     health: Arc<HealthRegistry>,
     /// Cloned into every UDP listener's loop, the controller's too: a rebuilt one
     /// would split the default session budget.
@@ -268,8 +245,8 @@ pub(crate) fn merge_cert_refs_by_port(
 /// listener is on it, which TLS then is for every connection, else plain.
 /// The terminating config is rebuilt only when its port's merged certs
 /// changed (`built`, kept for ports with HTTPS listeners only). Failures
-/// come back per port so construction can hard-fail while the reconcile
-/// path retries next pass.
+/// come back per port: the standalone mode stops on one, a reconcile
+/// retries next pass.
 ///
 /// A rebuild that loads no cert keeps the last good config when the
 /// port's refs are the same ones (a bad Secret rotation), else the port
@@ -393,113 +370,22 @@ fn compute_cert_fingerprint(refs: &[CertificateRef]) -> u64 {
 }
 
 impl DataPlane {
-    /// Create one TcpListener / UdpSocket per endpoint the listener configs bind.
-    /// The Tokio runtime multiplexes accepts across its worker threads; no
-    /// per-core SO_REUSEPORT fan-out is needed for a single-process data plane.
+    /// `cert_dir` holds the certs a config names without their PEM.
     pub fn new(
-        listeners: &[ListenerConfig],
         performance_config: &PerformanceConfig,
-        cert_dir: &std::path::Path,
-    ) -> Result<Self> {
-        let health = Arc::new(HealthRegistry::new());
-
-        let mut tcp_listeners = Vec::new();
-        let mut udp_listeners = Vec::new();
-
-        // Per-port plans, their terminating configs from the MERGED cert
-        // refs, the reconcile path's own, so siblings on a shared port
-        // cannot clobber each other's SNI bindings here either. A bad cert
-        // set fails construction outright: standalone mode has no retry pass.
-        let mut terminate_configs = HashMap::new();
-        let (plans, tls_errors) = plan_ports(
-            listeners,
-            cert_dir,
-            performance_config.http2,
-            &mut terminate_configs,
-        );
-        if let Some((port, err)) = tls_errors.into_iter().next() {
-            return Err(anyhow::anyhow!("port {}: {}", port, err));
-        }
-        let plans: HashMap<u16, PortPlan> = plans
-            .into_iter()
-            .map(|(port, plan)| (port, Arc::new(ArcSwapOption::from_pointee(plan))))
-            .collect();
-
-        // One socket per endpoint: siblings on a shared port ride the same
-        // socket (routing is port-keyed), and a second bind would fail
-        // EADDRINUSE against our own listener.
-        let mut bound_endpoints: HashSet<Endpoint> = HashSet::new();
-
-        for listener_cfg in listeners.iter() {
-            // `port` is the published identity (routing/TLS key); `bound_port` is
-            // the socket we actually bind — the Service's targetPort when set.
-            let port = listener_cfg.port;
-            let bound_port = listener_cfg.target_port.unwrap_or(port);
-            let plan = match listener_cfg.protocol {
-                Protocol::UDP => None,
-                // A listener no plan took (TLS Terminate) binds nothing.
-                _ => match plans.get(&port) {
-                    Some(plan) => Some(plan),
-                    None => continue,
-                },
-            };
-            if !bound_endpoints.insert(Endpoint::of(listener_cfg)) {
-                continue;
-            }
-            match plan {
-                None => {
-                    let std_socket = create_udp_socket(
-                        bound_port,
-                        listener_cfg.address.as_deref(),
-                        listener_cfg.interface.as_deref(),
-                    )?;
-                    let tokio_socket = UdpSocket::from_std(std_socket)?;
-
-                    udp_listeners.push(UdpListenerEntry {
-                        port,
-                        bound_port,
-                        address: listener_cfg.address.clone(),
-                        socket: tokio_socket,
-                    });
-                }
-                Some(plan) => {
-                    let std_listener = create_tcp_listener(
-                        bound_port,
-                        listener_cfg.address.as_deref(),
-                        listener_cfg.interface.as_deref(),
-                        &listener::tcp_keepalive(performance_config.tcp_keepalive_time),
-                    )?;
-                    let tokio_listener = TcpListener::from_std(std_listener)?;
-
-                    tcp_listeners.push(TcpListenerEntry {
-                        port,
-                        bound_port,
-                        address: listener_cfg.address.clone(),
-                        listener: tokio_listener,
-                        plan: plan.clone(),
-                    });
-                }
-            }
-        }
-        // Sockets exist from here on; `start()` attaches accept loops.
-        let listener_tasks = bound_endpoints
-            .into_iter()
-            .map(|endpoint| (endpoint, ListenerSlot::Pending))
-            .collect();
-
-        Ok(Self {
-            tcp_listeners,
-            udp_listeners,
-            listener_tasks,
+        cert_dir: impl Into<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            cert_dir: cert_dir.into(),
+            listener_tasks: HashMap::new(),
             ready_flag: None,
             listener_exits: tokio::sync::watch::Sender::new(0),
-            serve_config: listener::ServeConfig::from_perf(performance_config),
-            health,
+            health: Arc::new(HealthRegistry::new()),
             udp_sessions: udp::SessionLimits::from_perf(performance_config),
             shutdown: CancellationToken::new(),
             active_connections: TaskTracker::new(),
-            plans,
-            terminate_configs,
+            plans: HashMap::new(),
+            terminate_configs: HashMap::new(),
             closing: Vec::new(),
             tls_failures: HashMap::new(),
             selector: Arc::new(BackendSelector::new()),
@@ -507,7 +393,7 @@ impl DataPlane {
                 crate::config::PoolScope::Process => Some(Arc::default()),
                 crate::config::PoolScope::Connection => None,
             },
-        })
+        }
     }
 
     /// Share the pod readiness flag so a dying accept loop can flip it
@@ -562,8 +448,12 @@ impl DataPlane {
                 exits.send_modify(|n| *n += 1);
             }
         });
-        self.listener_tasks
-            .insert(endpoint, ListenerSlot::Running(handle, cancel, port));
+        let slot = ListenerSlot {
+            handle,
+            cancel,
+            port,
+        };
+        self.listener_tasks.insert(endpoint, slot);
     }
 
     /// The endpoints `listener_configs` bind, each with the published port
@@ -624,23 +514,16 @@ impl DataPlane {
     }
 
     /// Cancel the running loops `close` picks, by endpoint and the
-    /// published port each serves; returns them. Pre-start sockets
-    /// (standalone mode) are never managed here.
+    /// published port each serves; returns them.
     fn close_where(
         &mut self,
         mut close: impl FnMut(&Endpoint, u16) -> bool,
     ) -> Vec<JoinHandle<()>> {
         self.listener_tasks
-            .extract_if(|endpoint, slot| match slot {
-                ListenerSlot::Pending => false,
-                ListenerSlot::Running(.., port) => close(endpoint, *port),
-            })
-            .filter_map(|(_, slot)| match slot {
-                ListenerSlot::Running(handle, cancel, _) => {
-                    cancel.cancel();
-                    Some(handle)
-                }
-                ListenerSlot::Pending => None,
+            .extract_if(|endpoint, slot| close(endpoint, slot.port))
+            .map(|(_, slot)| {
+                slot.cancel.cancel();
+                slot.handle
             })
             .collect()
     }
@@ -672,7 +555,7 @@ impl DataPlane {
         // still gets bound when the certs are unchanged.
         let (plans, plan_errors) = plan_ports(
             listener_configs,
-            std::path::Path::new("/unused"),
+            &self.cert_dir,
             performance_config.http2,
             &mut self.terminate_configs,
         );
@@ -821,65 +704,6 @@ impl DataPlane {
         Ok(())
     }
 
-    /// Start async listener tasks (one accept loop per TCP listener / UDP socket).
-    /// Upgrades each construction-time `Pending` slot to `Running`.
-    pub fn start(&mut self, routes: Arc<ArcSwap<RouteTable>>) {
-        let tcp_count = self.tcp_listeners.len();
-        let udp_count = self.udp_listeners.len();
-
-        let tcp_entries = std::mem::take(&mut self.tcp_listeners);
-        for entry in tcp_entries {
-            let TcpListenerEntry {
-                port,
-                bound_port,
-                address,
-                listener,
-                plan,
-            } = entry;
-            let ctx = listener::ListenerCtx {
-                server_port: port,
-                routes: routes.clone(),
-                cfg: self.serve_config,
-                plan,
-                health: self.health.clone(),
-                selector: self.selector.clone(),
-                active_connections: self.active_connections.clone(),
-                shared_pool: self.shared_pool.clone(),
-            };
-            let endpoint = Endpoint {
-                address,
-                port: bound_port,
-                transport: Transport::Tcp,
-            };
-            self.spawn_listener_task(endpoint, port, |cancel| async move {
-                listener::serve(listener, ctx, cancel).await;
-            });
-        }
-
-        let udp_entries = std::mem::take(&mut self.udp_listeners);
-        for entry in udp_entries {
-            let socket = Arc::new(entry.socket);
-            let routes = routes.clone();
-            let health = self.health.clone();
-            let limits = self.udp_sessions.clone();
-            let port = entry.port;
-
-            let endpoint = Endpoint {
-                address: entry.address,
-                port: entry.bound_port,
-                transport: Transport::Udp,
-            };
-            self.spawn_listener_task(endpoint, port, |cancel| async move {
-                udp::serve(socket, port, routes, limits, cancel, health).await;
-            });
-        }
-
-        info!(
-            "Data plane started: {} TCP + {} UDP listener tasks",
-            tcp_count, udp_count
-        );
-    }
-
     /// The handle that drains this data plane. Take it before sharing the
     /// data plane: the controller holds a clone for as long as it runs, so
     /// a drain that had to own the data plane would never run.
@@ -891,7 +715,7 @@ impl DataPlane {
     }
 
     /// Check if all the specified endpoints are bound with a
-    /// LIVE accept loop (or a construction-time socket awaiting `start()`).
+    /// LIVE accept loop.
     /// A dead accept loop does NOT count: readiness and Programmed must go
     /// false the moment a listener can no longer accept, so the reconcile
     /// safety net rebinds instead of trusting stale bookkeeping.
@@ -1265,10 +1089,10 @@ mod tests {
                     tls: None,
                     rate_limit: None,
                 }];
-                DataPlane::new(&listeners, &perf, std::path::Path::new("/unused"))
-                    .map(|dp| (dp, target))
-                    .map_err(|e| refused = Some(e))
-                    .ok()
+                let mut dp = DataPlane::new(&perf, "/unused");
+                let (_, errors) = dp.add_tcp_listeners(&listeners, Default::default(), &perf);
+                refused = errors.into_iter().next();
+                refused.is_none().then_some((dp, target))
             })
             .unwrap_or_else(|| {
                 panic!(
@@ -1299,13 +1123,10 @@ mod tests {
         }
     }
 
-    /// Two Terminate listeners on one port taken through CONSTRUCTION
-    /// (standalone mode) must share one merged acceptor: a handshake under
-    /// either hostname's SNI succeeds. Before the fix each listener built
-    /// its own acceptor from only its own refs and the second bind failed
-    /// EADDRINUSE — the cert-clobber fix only covered the reconcile path.
+    /// Two Terminate listeners on one port must share one merged acceptor: a
+    /// handshake under either hostname's SNI succeeds.
     #[tokio::test]
-    async fn construction_path_merges_certs_per_port() {
+    async fn certs_merge_per_port() {
         let certs = ["a.example.org", "b.example.org"]
             .map(|cn| crate::proxy::tls::test_util::generate_test_cert(cn).map(|c| (cn, c)));
         let [Some((host_a, (cert_a, key_a))), Some((host_b, (cert_b, key_b)))] = certs else {
@@ -1322,9 +1143,9 @@ mod tests {
 
         // In-memory PEMs only, so cert_dir is never consulted.
         let perf = test_perf();
-        let mut dp = DataPlane::new(&[la, lb], &perf, std::path::Path::new("/unused")).unwrap();
-        let routes = Arc::new(ArcSwap::from_pointee(RouteTable::new()));
-        dp.start(routes);
+        let mut dp = DataPlane::new(&perf, "/unused");
+        let (_, errors) = dp.add_tcp_listeners(&[la, lb], Default::default(), &perf);
+        assert_eq!(errors, vec![]);
 
         let client_cfg = Arc::new(
             rustls::ClientConfig::builder()
@@ -1397,7 +1218,7 @@ mod tests {
                 vec![forward],
             );
             let routes = Arc::new(ArcSwap::from_pointee(table));
-            let mut dp = DataPlane::new(&[], &perf, std::path::Path::new("/unused")).unwrap();
+            let mut dp = DataPlane::new(&perf, "/unused");
             bind_until(&mut dp, &listeners, &routes, &perf, 1).await;
 
             let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -1528,7 +1349,7 @@ mod tests {
     /// One pass binding `listeners` on a fresh data plane over `table`.
     async fn serve(listeners: &[ListenerConfig], table: RouteTable) -> DataPlane {
         let perf = test_perf();
-        let mut dp = DataPlane::new(&[], &perf, std::path::Path::new("/unused")).unwrap();
+        let mut dp = DataPlane::new(&perf, "/unused");
         let routes = Arc::new(ArcSwap::from_pointee(table));
         bind_until(&mut dp, listeners, &routes, &perf, 1).await;
         dp
@@ -1671,7 +1492,7 @@ mod tests {
                 test_perf(),
                 Arc::new(ArcSwap::from_pointee(RouteTable::new())),
             );
-            let mut dp = DataPlane::new(&[], &perf, std::path::Path::new("/unused")).unwrap();
+            let mut dp = DataPlane::new(&perf, "/unused");
             assert_eq!(
                 ensure(&mut dp, &listeners, &routes, &perf).await,
                 (1, vec![])
@@ -1705,14 +1526,12 @@ mod tests {
                     Arc::new(ArcSwap::from_pointee(RouteTable::new())),
                 );
 
-                let mut fresh =
-                    DataPlane::new(&[], &perf, std::path::Path::new("/unused")).unwrap();
+                let mut fresh = DataPlane::new(&perf, "/unused");
                 assert_eq!(ensure(&mut fresh, &gone, &routes, &perf).await, (0, vec![]));
                 assert!(!fresh.endpoint_alive(&tcp(None, port)));
                 drop(fresh);
 
-                let mut running =
-                    DataPlane::new(&[], &perf, std::path::Path::new("/unused")).unwrap();
+                let mut running = DataPlane::new(&perf, "/unused");
                 assert_eq!(
                     ensure(&mut running, std::slice::from_ref(&serving), &routes, &perf).await,
                     (1, vec![])
@@ -1767,7 +1586,7 @@ mod tests {
             ),
         );
         let (perf, routes) = (test_perf(), Arc::new(ArcSwap::from_pointee(table)));
-        let mut dp = DataPlane::new(&[], &perf, std::path::Path::new("/unused")).unwrap();
+        let mut dp = DataPlane::new(&perf, "/unused");
         rebind(&mut dp, &on(http_listener(0, None), old), &routes, &perf).await;
         rebind(&mut dp, &on(http_listener(0, None), new), &routes, &perf).await;
 
@@ -2113,7 +1932,7 @@ mod tests {
         };
 
         let perf = test_perf();
-        let mut dp = DataPlane::new(&[], &perf, std::path::Path::new("/unused")).unwrap();
+        let mut dp = DataPlane::new(&perf, "/unused");
         let routes = Arc::new(ArcSwap::from_pointee(RouteTable::new()));
 
         let (opened, errors) = dp.add_tcp_listeners(&on(&["127.0.0.1"]), routes.clone(), &perf);
@@ -2145,7 +1964,7 @@ mod tests {
             https_listener("b", 23444, Some("b.example.org"), "bad"),
         ];
         let perf = test_perf();
-        let mut dp = DataPlane::new(&[], &perf, std::path::Path::new("/unused")).unwrap();
+        let mut dp = DataPlane::new(&perf, "/unused");
         let routes = Arc::new(ArcSwap::from_pointee(RouteTable::new()));
 
         let (opened, errors) = dp.add_tcp_listeners(&listeners, routes, &perf);
@@ -2230,7 +2049,7 @@ mod tests {
         let on_one_address = http_listener(port, Some("127.0.0.1"));
         let (wildcard, specific) = (tcp(None, port), tcp(Some("127.0.0.1"), port));
         let perf = test_perf();
-        let mut dp = DataPlane::new(&[], &perf, std::path::Path::new("/unused")).unwrap();
+        let mut dp = DataPlane::new(&perf, "/unused");
         let routes = Arc::new(ArcSwap::from_pointee(RouteTable::new()));
 
         rebind(&mut dp, &on_every_interface, &routes, &perf).await;
@@ -2261,7 +2080,7 @@ mod tests {
             http_listener(port, None),
         ];
         let perf = test_perf();
-        let mut dp = DataPlane::new(&[], &perf, std::path::Path::new("/unused")).unwrap();
+        let mut dp = DataPlane::new(&perf, "/unused");
         let routes = Arc::new(ArcSwap::from_pointee(RouteTable::new()));
 
         bind_until(&mut dp, &listeners, &routes, &perf, 1).await;
@@ -2290,7 +2109,7 @@ mod tests {
                 rate_limit: None,
             }];
             let perf = test_perf();
-            let mut dp = DataPlane::new(&[], &perf, std::path::Path::new("/unused")).unwrap();
+            let mut dp = DataPlane::new(&perf, "/unused");
             let routes = Arc::new(ArcSwap::from_pointee(RouteTable::new()));
 
             let (opened, errors) = dp.add_tcp_listeners(&listeners, routes.clone(), &perf);
@@ -2298,9 +2117,7 @@ mod tests {
             assert!(dp.is_ready_for_endpoints(&[tcp(None, 23447)]));
 
             // Kill the accept loop out-of-band — stands in for any task death.
-            if let Some(ListenerSlot::Running(handle, ..)) =
-                dp.listener_tasks.get(&tcp(None, 23447))
-            {
+            if let Some(ListenerSlot { handle, .. }) = dp.listener_tasks.get(&tcp(None, 23447)) {
                 handle.abort();
             } else {
                 panic!("expected a running listener slot");
@@ -2388,7 +2205,7 @@ mod tests {
         let endpoint = |port| tcp(Some(ADDR), port);
         let both = vec![mk("a", a), mk("b", b)];
         let perf = test_perf();
-        let mut dp = DataPlane::new(&[], &perf, std::path::Path::new("/unused")).unwrap();
+        let mut dp = DataPlane::new(&perf, "/unused");
         let routes = Arc::new(ArcSwap::from_pointee(RouteTable::new()));
 
         bind_until(&mut dp, &both, &routes, &perf, 2).await;
@@ -2429,15 +2246,14 @@ mod tests {
             .unwrap()
     }
 
-    /// TCP and UDP listeners on one port are two sockets, in both bind
-    /// paths: keyed without the transport, the second counted as bound.
+    /// TCP and UDP listeners on one port are two sockets:
+    /// keyed without the transport, the second counted as bound.
     #[test]
     fn tcp_and_udp_listeners_on_one_port_both_bind() {
         alone("tcp_and_udp_listeners_on_one_port_both_bind", async {
             let perf = test_perf();
             let port = free_tcp_and_udp_port();
             let listeners = [http_listener(port, None), udp_listener(port)];
-            let dp = DataPlane::new(&listeners, &perf, std::path::Path::new("/unused")).unwrap();
             let (tcp_endpoint, udp_endpoint) =
                 (Endpoint::of(&listeners[0]), Endpoint::of(&listeners[1]));
             assert_eq!(udp_endpoint.transport, Transport::Udp);
@@ -2448,18 +2264,14 @@ mod tests {
                 )
             };
 
-            assert!(dp.is_ready_for_endpoints(&[tcp_endpoint.clone(), udp_endpoint.clone()]));
-            assert_eq!(held(), (true, true), "construction binds both");
-            drop(dp);
-
-            let mut dp = DataPlane::new(&[], &perf, std::path::Path::new("/unused")).unwrap();
+            let mut dp = DataPlane::new(&perf, "/unused");
             let routes = Arc::new(ArcSwap::from_pointee(RouteTable::new()));
             assert_eq!(
                 ensure(&mut dp, &listeners, &routes, &perf).await,
                 (2, vec![])
             );
             assert!(dp.is_ready_for_endpoints(&[tcp_endpoint, udp_endpoint]));
-            assert_eq!(held(), (true, true), "a pass binds both");
+            assert_eq!(held(), (true, true));
         });
     }
 
@@ -2477,7 +2289,7 @@ mod tests {
             http_listener(port, Some(FREE)),
         ];
         let perf = test_perf();
-        let mut dp = DataPlane::new(&[], &perf, std::path::Path::new("/unused")).unwrap();
+        let mut dp = DataPlane::new(&perf, "/unused");
         let routes = Arc::new(ArcSwap::from_pointee(RouteTable::new()));
 
         let (opened, errors) = dp.add_tcp_listeners(&listeners, routes, &perf);
@@ -2495,7 +2307,7 @@ mod tests {
     #[tokio::test]
     async fn an_accept_loop_exit_is_announced() {
         let perf = test_perf();
-        let mut dp = DataPlane::new(&[], &perf, std::path::Path::new("/unused")).unwrap();
+        let mut dp = DataPlane::new(&perf, "/unused");
         let ready = Arc::new(AtomicBool::new(true));
         dp.set_ready_flag(ready.clone());
         let mut exits = dp.listener_exits();

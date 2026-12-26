@@ -63,7 +63,7 @@ pub async fn run(args: DataplaneArgs, stop: CancellationToken) -> anyhow::Result
     };
     // No listener and no cert directory: every bind comes from a snapshot,
     // its certs in memory.
-    let data_plane = DataPlane::new(&[], &perf, std::path::Path::new("/unused"))?;
+    let data_plane = DataPlane::new(&perf, "/unused");
     let drain = data_plane.drain_handle();
     let listener_exits = data_plane.listener_exits();
 
@@ -591,7 +591,7 @@ mod tests {
 
     fn sync_loop() -> (SyncLoop, Arc<AtomicBool>) {
         let perf = PerformanceConfig::default();
-        let data_plane = DataPlane::new(&[], &perf, std::path::Path::new("/unused")).unwrap();
+        let data_plane = DataPlane::new(&perf, "/unused");
         let exits = data_plane.listener_exits();
         let ready = Arc::new(AtomicBool::new(false));
         let applier = Applier::new(

@@ -209,16 +209,13 @@ async fn async_main(args: Args, portail_config: PortailConfig) -> Result<()> {
         portail_config.tcp_routes.len()
     );
 
-    let data_plane = std::sync::Arc::new(std::sync::Mutex::new(DataPlane::new(
-        &listeners,
-        &performance_config,
-        &cert_dir,
-    )?));
-
-    // Start initial listeners from config file
-    data_plane.lock().unwrap().start(routes.clone());
+    let mut data_plane = DataPlane::new(&performance_config, cert_dir);
+    let (_, errors) = data_plane.add_tcp_listeners(&listeners, routes.clone(), &performance_config);
+    if let Some(e) = errors.first() {
+        anyhow::bail!("{}: {}", e.endpoint, e.error);
+    }
     info!("Portail ready: {} listeners", listeners.len());
-    let drain = data_plane.lock().unwrap().drain_handle();
+    let drain = data_plane.drain_handle();
 
     let shutdown_token = CancellationToken::new();
     // The admin endpoint (/metrics + /readyz) is opt-in: there is no
@@ -233,7 +230,7 @@ async fn async_main(args: Args, portail_config: PortailConfig) -> Result<()> {
     // Watch the config file for SIGHUP-triggered reloads
     if let Some(config_path) = args.config.clone() {
         let reload_routes = routes;
-        let reload_health = data_plane.lock().unwrap().health().clone();
+        let reload_health = data_plane.health().clone();
         let reload_shutdown = shutdown_token.clone();
         tokio::spawn(async move {
             config_watcher::watch_config(
