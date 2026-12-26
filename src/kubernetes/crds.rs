@@ -194,12 +194,14 @@ pub struct GatewayParametersSpec {
     pub service_endpoints_on_attached_networks: Option<AttachedNetworkEndpoints>,
 
     /// Whether a Gateway's `spec.infrastructure` labels and annotations go
-    /// on its data-plane pods too (Managed), as they do on its other
-    /// objects. Set only in the GatewayClass's parameters: on a Gateway's
-    /// own, the Gateway is Accepted=False InvalidParameters. Pod metadata
-    /// may inject a sidecar of any image, attach a network, or make the pod
-    /// an endpoint of another Service: allow it where whoever edits a
-    /// Gateway may create pods in its namespace. Default Refused.
+    /// on its data-plane pods too (Managed), and on the Deployment and
+    /// ServiceAccount behind them, as they do on its Service. Set only in
+    /// the GatewayClass's parameters: on a Gateway's own, the Gateway is
+    /// Accepted=False InvalidParameters. Such metadata may change a pod's
+    /// image, inject a sidecar, attach a network, or make the pod an
+    /// endpoint of another Service. Any Gateway may name the class: allow it
+    /// where whoever edits one may create pods in its namespace. Default
+    /// Refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub infrastructure_metadata_on_pods: Option<InfrastructureMetadataOnPods>,
 

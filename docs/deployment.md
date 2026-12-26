@@ -189,7 +189,7 @@ Multus: the pods get `k8s.v1.cni.cncf.io/networks` with `networks`, then each Ne
 
 ### Labels and annotations
 
-A Managed Gateway's `spec.infrastructure.labels` and `annotations` go on its Service, Deployment, ServiceAccount and PodDisruptionBudget:
+A Managed Gateway's `spec.infrastructure.labels` and `annotations` go on its Service and PodDisruptionBudget:
 
 ```yaml
 spec:
@@ -199,12 +199,18 @@ spec:
 ```
 
 - The controller's own labels win over them, and keys under `portail.epheo.eu/` are left out.
-- They stay off the pods, unless the GatewayClass's parameters set `infrastructureMetadataOnPods: Allowed`. A Gateway's own parameters cannot: it would be `Accepted=False`, reason `InvalidParameters`.
-- Pod metadata may inject a sidecar of any image, attach a network, or make the pod an endpoint of another Service. Allow it where whoever edits a Gateway may create pods in its namespace.
-- Allowed, any change to them rolls the pods, a load balancer's annotation included.
+- Leave out a key another controller writes back, such as `cloud.google.com/neg-status`: the two would undo each other without end.
+- A value the apiserver refuses gives `Programmed=False`, with its message. The Gateway's later changes wait too, a new listener's port included.
+
+The pods, and the Deployment and ServiceAccount behind them, have none of it by default:
+
+- Such metadata may change a pod's image, inject a sidecar, attach a network, or make the pod an endpoint of another Service.
+- `infrastructureMetadataOnPods: Allowed` in the GatewayClass's parameters puts it there too.
+- A Gateway's own parameters cannot set it: it would be `Accepted=False`, reason `InvalidParameters`.
+- Any Gateway of the cluster may name that class. Allow it where whoever edits a Gateway may create pods in its namespace, or restrict the class by admission.
+- Allowed, any change to the metadata rolls the pods, a load balancer's annotation included.
 - Multus annotations never go on the pods from there: networks come from `networks` and the Gateway's Network addresses.
-- The Gateway API feature `GatewayInfrastructure` asks for them on the pods, so portail does not claim it.
-- A value the apiserver refuses leaves the object as it was: `Programmed=False`, with its message.
+- The Gateway API feature `GatewayInfrastructurePropagation` asks for the metadata on the pods, so portail does not claim it.
 
 ### externalIPs
 

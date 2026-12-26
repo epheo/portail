@@ -205,8 +205,8 @@ fn render(
     let metadata = ObjectMeta {
         name: Some(name.clone()),
         namespace: Some(gw_ns.clone()),
-        labels: Some(labels.clone()),
-        annotations: (!annotations.is_empty()).then(|| annotations.clone()),
+        labels: Some(labels),
+        annotations: (!annotations.is_empty()).then_some(annotations),
         // No blockOwnerDeletion: it needs a gateways/finalizers grant, and
         // garbage collection deletes the children without it.
         owner_references: Some(vec![OwnerReference {
@@ -220,8 +220,16 @@ fn render(
         ..Default::default()
     };
 
+    // Other controllers read a Deployment's and a ServiceAccount's to change
+    // the pods: OpenShift's image triggers, EKS's roles.
+    let mut pod_owner = metadata.clone();
+    if params.infrastructure_metadata_on_pods == InfrastructureMetadataOnPods::Refused {
+        pod_owner.labels = Some(own_labels);
+        pod_owner.annotations = None;
+    }
+
     let service_account = ServiceAccount {
-        metadata: metadata.clone(),
+        metadata: pod_owner.clone(),
         automount_service_account_token: Some(false),
         ..Default::default()
     };
@@ -430,28 +438,24 @@ fn render(
         ..Default::default()
     };
 
-    let (pod_labels, mut pod_annotations) = match params.infrastructure_metadata_on_pods {
-        InfrastructureMetadataOnPods::Allowed => (labels, annotations),
-        InfrastructureMetadataOnPods::Refused => (own_labels, BTreeMap::new()),
-    };
+    let mut pod_annotations = pod_owner.annotations.clone().unwrap_or_default();
     pod_annotations.retain(|key, _| !MULTUS_PREFIXES.iter().any(|p| key.starts_with(p)));
     pod_annotations.extend(networks.map(|n| (MULTUS_NETWORKS.to_string(), n)));
 
     // The deployment controller writes these, and would write them again
     // after every apply.
-    let mut metadata = metadata;
-    if let Some(annotations) = &mut metadata.annotations {
+    if let Some(annotations) = &mut pod_owner.annotations {
         annotations.retain(|key, _| !key.starts_with("deployment.kubernetes.io/"));
     }
     let deployment = Deployment {
-        metadata,
+        metadata: pod_owner.clone(),
         spec: Some(DeploymentSpec {
             replicas: params.replicas,
             selector,
             strategy: Some(strategy),
             template: PodTemplateSpec {
                 metadata: Some(ObjectMeta {
-                    labels: Some(pod_labels),
+                    labels: pod_owner.labels,
                     annotations: (!pod_annotations.is_empty()).then_some(pod_annotations),
                     ..Default::default()
                 }),
@@ -543,8 +547,8 @@ fn service_type_name(t: ServiceType) -> &'static str {
 
 const MULTUS_NETWORKS: &str = "k8s.v1.cni.cncf.io/networks";
 
-/// GatewayParameters alone attach Multus networks: the data plane is told of
-/// theirs, and keeps Service backends off them.
+/// Only GatewayParameters and Network addresses attach Multus networks: the
+/// data plane is told of those, and keeps Service backends off them.
 const MULTUS_PREFIXES: [&str; 2] = ["k8s.v1.cni.cncf.io/", "v1.multus-cni.io/"];
 
 /// The labels and annotations of `gateway`'s `spec.infrastructure`, but for
@@ -743,9 +747,10 @@ mod tests {
         golden("loadbalancer-1", &objects_of(&gw, None, None).await);
     }
 
-    /// `spec.infrastructure`'s labels and annotations are on every object,
-    /// under the controller's own, and on the pods only where the class
-    /// allows it. They never attach a network.
+    /// `spec.infrastructure`'s labels and annotations are on the Service and
+    /// the PodDisruptionBudget, under the controller's own. The pods and
+    /// what shapes them have them only where the class allows it, and never
+    /// to attach a network.
     #[tokio::test]
     async fn infrastructure_metadata_reaches_the_pods_only_if_allowed() {
         let mut gw = gateway("public", http_https(), serde_json::Value::Null);
@@ -762,38 +767,45 @@ mod tests {
             }))
             .unwrap(),
         );
+        let own = Some("replicas: 2");
         let plain = {
             let mut gw = gw.clone();
             gw.spec.infrastructure = None;
-            deployment_of(&objects_of(&gw, None, None).await)["spec"]["template"].clone()
+            objects_of(&gw, None, own).await
         };
-
-        let objects = objects_of(&gw, None, Some("replicas: 2")).await;
-        assert_eq!(objects.len(), 4, "with its PodDisruptionBudget");
-        for object in &objects {
-            let metadata = &object["metadata"];
+        let of = |objects: &[serde_json::Value], kind: &str| {
+            let found = objects.iter().find(|o| o["kind"] == kind);
+            found.unwrap_or_else(|| panic!("no {kind}")).clone()
+        };
+        let has_it = |metadata: &serde_json::Value| {
             assert_eq!(metadata["labels"]["team"], "edge", "{metadata}");
             assert_eq!(metadata["labels"][LABEL_GATEWAY], "public", "{metadata}");
             assert_ne!(metadata["labels"][LABEL_CONTROLLER], "another");
             assert!(metadata["labels"].get("portail.epheo.eu/mark").is_none());
-            let annotations = &metadata["annotations"];
-            assert_eq!(annotations["metallb.io/address-pool"], "public");
+            assert_eq!(metadata["annotations"]["metallb.io/address-pool"], "public");
+        };
+
+        let objects = objects_of(&gw, None, own).await;
+        for kind in ["Service", "PodDisruptionBudget"] {
+            has_it(&of(&objects, kind)["metadata"]);
         }
-        let deployment = deployment_of(&objects);
-        let annotations = &deployment["metadata"]["annotations"];
-        assert!(annotations
-            .get("deployment.kubernetes.io/revision")
-            .is_none());
-        let pods = &deployment["spec"]["template"]["metadata"];
-        assert_eq!(pods, &plain["metadata"], "none on the pods");
+        for kind in ["Deployment", "ServiceAccount"] {
+            assert_eq!(of(&objects, kind), of(&plain, kind));
+        }
 
         let class = Some("infrastructureMetadataOnPods: Allowed");
-        let objects = objects_of(&gw, class, None).await;
-        let pods = &deployment_of(&objects)["spec"]["template"]["metadata"];
-        assert_eq!(pods["labels"]["team"], "edge");
-        assert_eq!(pods["labels"][LABEL_GATEWAY], "public");
+        let objects = objects_of(&gw, class, own).await;
+        for object in &objects {
+            has_it(&object["metadata"]);
+        }
+        let deployment = of(&objects, "Deployment");
+        let revision = "deployment.kubernetes.io/revision";
+        assert!(deployment["metadata"]["annotations"]
+            .get(revision)
+            .is_none());
+        let pods = &deployment["spec"]["template"]["metadata"];
+        has_it(pods);
         let annotations = pods["annotations"].as_object().unwrap();
-        assert_eq!(annotations["metallb.io/address-pool"], "public");
         assert!(!annotations.keys().any(|k| k.contains("cni")), "{pods}");
     }
 
