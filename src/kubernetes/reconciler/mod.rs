@@ -1203,8 +1203,7 @@ fn collect_routes<R: GatewayRoute>(
         if !as_http1.is_empty() {
             let ports: Vec<String> = as_http1.into_iter().collect();
             refs_messages.push(format!(
-                "Warning: these ports ask for h2c and get HTTP/1.1, as portail speaks \
-                 h2c for a GRPCRoute only: {}",
+                "Warning: these ports ask for h2c, and an HTTPRoute sends them HTTP/1.1: {}",
                 ports.join(", ")
             ));
         }

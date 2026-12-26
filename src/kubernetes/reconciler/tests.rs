@@ -2349,7 +2349,7 @@ fn an_h2c_port_of_an_http_route_is_served_and_noted() {
         let message = &ra.refs_message;
         assert!(message.starts_with("All references resolved"), "{message}");
         assert_eq!(
-            message.ends_with("only: api.default:8080"),
+            message.ends_with("HTTP/1.1: api.default:8080"),
             noted,
             "{message}"
         );
