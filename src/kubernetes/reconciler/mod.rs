@@ -13,7 +13,7 @@ use gateway_api::referencegrants::v1beta1::ReferenceGrant;
 use k8s_openapi::api::core::v1::Service;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 
-use crate::config::compile::compile_http_route;
+use crate::config::compile::{judge_grpc_route, judge_http_route, FailedRules};
 use crate::config::*;
 
 use super::converters::{
@@ -85,15 +85,20 @@ pub(crate) trait GatewayRoute: Sized {
     fn hostnames(&self) -> &[String] {
         &[]
     }
-    /// The converted config carries no parentRefs: see `attach`. `Err`
-    /// names a part the config could not represent and leaves out; every
-    /// backendRef is still in it.
-    fn convert(&self) -> (Self::Config, Result<(), RouteError>);
+    /// The converted config carries no parentRefs: see `attach`. A failed
+    /// rule lacks the part the config could not represent, and still has
+    /// every backendRef.
+    fn convert(&self) -> (Self::Config, FailedRules);
     /// The table build's own check of a converted route: acceptance then
-    /// rejects, with the spec reason, every route the build would leave out.
-    fn check(_config: &Self::Config) -> Result<(), RouteError> {
-        Ok(())
+    /// reports, with the spec reason, every rule the build would refuse.
+    fn check(_config: &Self::Config) -> Verdict {
+        Ok(FailedRules::new())
     }
+    fn rule_count(config: &Self::Config) -> usize;
+    /// Leave a failed rule its matches alone. Without a backend or a filter
+    /// it answers its requests 500 (UNAVAILABLE over gRPC), where leaving it
+    /// out would send them by a broader rule.
+    fn fail_rule(_config: &mut Self::Config, _rule: usize) {}
     /// The one source of attachment for the table: one ref per listener
     /// the route was accepted on, never re-derived from the spec's refs.
     fn attach(config: &mut Self::Config, parent_refs: Vec<ParentRef>);
@@ -147,8 +152,11 @@ macro_rules! impl_gateway_route {
             fn creation_timestamp(&self) -> Option<&Time> {
                 self.metadata.creation_timestamp.as_ref()
             }
-            fn convert(&self) -> (Self::Config, Result<(), RouteError>) {
+            fn convert(&self) -> (Self::Config, FailedRules) {
                 $cv(self)
+            }
+            fn rule_count(config: &Self::Config) -> usize {
+                config.rules.len()
             }
             fn attach(config: &mut Self::Config, parent_refs: Vec<ParentRef>) {
                 config.parent_refs = parent_refs;
@@ -172,8 +180,18 @@ extras: {
     fn hostnames(&self) -> &[String] {
         self.spec.hostnames.as_deref().unwrap_or(&[])
     }
-    fn check(config: &HttpRouteConfig) -> Result<(), RouteError> {
-        compile_http_route(config).map(drop)
+    fn check(config: &HttpRouteConfig) -> Verdict {
+        judge_http_route(config)
+    }
+    fn fail_rule(config: &mut HttpRouteConfig, rule: usize) {
+        let rule = &mut config.rules[rule];
+        *rule = HttpRouteRule {
+            matches: std::mem::take(&mut rule.matches),
+            filters: Vec::new(),
+            backend_refs: Vec::new(),
+            timeouts: None,
+            retry: None,
+        };
     }
     fn mirror_backend_refs(config: &HttpRouteConfig) -> Vec<(&str, u16, &str, &str)> {
         config
@@ -211,8 +229,13 @@ extras: {
     fn hostnames(&self) -> &[String] {
         self.spec.hostnames.as_deref().unwrap_or(&[])
     }
-    fn check(config: &GrpcRouteConfig) -> Result<(), RouteError> {
-        crate::config::compile::compile_grpc_route(config)
+    fn check(config: &GrpcRouteConfig) -> Verdict {
+        judge_grpc_route(config)
+    }
+    fn fail_rule(config: &mut GrpcRouteConfig, rule: usize) {
+        let rule = &mut config.rules[rule];
+        rule.filters.clear();
+        rule.backend_refs.clear();
     }
     fn mirror_backend_refs(config: &GrpcRouteConfig) -> Vec<(&str, u16, &str, &str)> {
         config
@@ -299,6 +322,9 @@ pub struct RouteAcceptance {
     pub accepted: bool,
     pub accepted_reason: &'static str,
     pub message: String,
+    /// Some rules are refused and the others served: why, for the
+    /// PartiallyInvalid condition.
+    pub partially_invalid: Option<(&'static str, String)>,
     pub refs_resolved: bool,
     pub refs_reason: &'static str,
     pub refs_message: String,
@@ -312,7 +338,8 @@ pub struct RouteAcceptance {
     pub listener_names: Vec<String>,
 }
 
-type Verdict = Result<(), RouteError>;
+/// `Err` rejects the whole route.
+type Verdict = Result<FailedRules, RouteError>;
 
 /// One Gateway-matching parentRef of a route, evaluated on its own.
 struct ParentOutcome {
@@ -889,6 +916,24 @@ fn check_gateway(
     None
 }
 
+/// A condition's longest message, in characters. The apiserver refuses the
+/// whole status over it.
+const MAX_CONDITION_MESSAGE: usize = 32_768;
+
+/// The PartiallyInvalid message: Gateway API has it start with "Dropped Rule"
+/// and name the rules.
+fn dropped_rules(failed: &FailedRules) -> String {
+    let rules: Vec<String> = failed.iter().map(|(i, _)| i.to_string()).collect();
+    let errors: Vec<String> = failed.iter().map(|(_, e)| e.to_string()).collect();
+    let message = format!(
+        "Dropped Rule(s) {}, whose requests are answered with an error: {}",
+        rules.join(", "),
+        errors.join("; ")
+    );
+    // The errors quote the route's values.
+    message.chars().take(MAX_CONDITION_MESSAGE).collect()
+}
+
 fn collect_routes<R: GatewayRoute>(
     routes: &[Arc<R>],
     cx: &RouteCollectCtx,
@@ -981,6 +1026,7 @@ fn collect_routes<R: GatewayRoute>(
                 accepted: false,
                 accepted_reason: reason,
                 message: message.to_string(),
+                partially_invalid: None,
                 refs_resolved: true,
                 refs_reason: "ResolvedRefs",
                 refs_message: "All references resolved".to_string(),
@@ -1007,8 +1053,19 @@ fn collect_routes<R: GatewayRoute>(
             continue;
         }
 
-        let (mut config, converted) = route.convert();
-        let verdict = converted.and_then(|()| checks.verdict(route, &config));
+        let (mut config, mut failed) = route.convert();
+        let refused = match checks.verdict(route, &config) {
+            Ok(judged) => {
+                for (rule, e) in judged {
+                    if !failed.iter().any(|(earlier, _)| *earlier == rule) {
+                        failed.push((rule, e));
+                    }
+                }
+                failed.sort_by_key(|(rule, _)| *rule);
+                None
+            }
+            Err(e) => Some(e),
+        };
 
         let mut refs_resolved = true;
         let mut refs_messages = Vec::new();
@@ -1127,11 +1184,21 @@ fn collect_routes<R: GatewayRoute>(
             refs_messages.join("; ")
         };
 
-        // A route that fails its check is exactly one the table build
-        // would leave out. Its refs still decide ResolvedRefs.
-        let (accepted_reason, message) = match &verdict {
-            Ok(()) => ("Accepted", "Accepted".to_string()),
-            Err(e) => (e.reason.as_str(), format!("Conversion failed: {}", e)),
+        // The refs of a refused rule still decide ResolvedRefs, above.
+        for (rule, _) in &failed {
+            R::fail_rule(&mut config, *rule);
+        }
+        let all_failed = !failed.is_empty() && failed.len() == R::rule_count(&config);
+        let refusal = refused
+            .as_ref()
+            .or_else(|| failed.first().map(|(_, e)| e).filter(|_| all_failed));
+        let (accepted_reason, message) = match refusal {
+            None => ("Accepted", "Accepted".to_string()),
+            Some(e) => (e.reason.as_str(), format!("Conversion failed: {}", e)),
+        };
+        let partially_invalid = match (&refusal, failed.first()) {
+            (None, Some((_, first))) => Some((first.reason.as_str(), dropped_rules(&failed))),
+            _ => None,
         };
         for p in &per_parent {
             match &p.served {
@@ -1142,15 +1209,16 @@ fn collect_routes<R: GatewayRoute>(
                     name: name.to_string(),
                     namespace: route_ns.to_string(),
                     kind,
-                    accepted: verdict.is_ok(),
+                    accepted: refusal.is_none(),
                     accepted_reason,
-                    message: if p.lost && verdict.is_ok() {
+                    message: if p.lost && refusal.is_none() {
                         "Accepted; an older route serves every listener this parentRef \
                          selects, so this one gets no traffic"
                             .to_string()
                     } else {
                         message.clone()
                     },
+                    partially_invalid: partially_invalid.clone(),
                     refs_resolved,
                     refs_reason,
                     refs_message: refs_message.clone(),
@@ -1165,7 +1233,7 @@ fn collect_routes<R: GatewayRoute>(
                 }),
             }
         }
-        if verdict.is_err() {
+        if refused.is_some() {
             continue;
         }
 

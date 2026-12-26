@@ -1875,10 +1875,10 @@ fn reconcile_http(routes: Vec<HttpRoute>) -> ReconcileResult {
 
 /// The CRD patterns header names but not values, and nothing on this path
 /// runs `PortailConfig::validate()`: a CRLF value used to reach the backend
-/// as an injected header. The route must stay out of the data plane and
-/// say why in status, while its siblings keep serving.
+/// as an injected header. Its rule must reach the data plane without
+/// it and say why in status, while the other routes keep serving.
 #[test]
-fn test_crlf_header_value_keeps_route_out_and_reports_it() {
+fn test_crlf_header_value_fails_its_rule_and_reports_it() {
     let crlf_set = HttpRouteRulesFilters {
         r#type: HttpRouteRulesFiltersType::RequestHeaderModifier,
         request_header_modifier: Some(HttpRouteRulesFiltersRequestHeaderModifier {
@@ -1895,7 +1895,13 @@ fn test_crlf_header_value_keeps_route_out_and_reports_it() {
         test_http_route(),
     ]);
 
-    assert_eq!(result.config.http_routes.len(), 1, "only the sibling");
+    let refs: Vec<usize> = result
+        .config
+        .http_routes
+        .iter()
+        .map(|r| r.rules[0].backend_refs.len())
+        .collect();
+    assert_eq!(refs, [0, 1], "the sibling alone forwards");
     assert!(result.config.http_routes[0].rules[0].filters.is_empty());
 
     let ra = result
@@ -1996,7 +2002,7 @@ fn test_injection_in_any_wire_bound_filter_field_rejects_route() {
             route.spec.rules.as_mut().unwrap()[0].backend_refs = None;
         }
         let result = reconcile_http(vec![route]);
-        assert!(result.config.http_routes.is_empty(), "{field}");
+        assert_answers_errors_only(&result, 1);
         let ra = &result.route_status[0];
         assert!(!ra.accepted, "{field}");
         assert!(
@@ -2042,7 +2048,7 @@ fn test_backend_ref_header_modifier_values_are_checked() {
         vec![],
         vec![backend_set_header("v1\r\nX-Injected: 1")],
     )]);
-    assert!(result.config.http_routes.is_empty());
+    assert_answers_errors_only(&result, 1);
     let ra = &result.route_status[0];
     assert!(!ra.accepted);
     assert!(
@@ -2070,7 +2076,7 @@ fn test_unsupported_backend_ref_filter_rejects_route() {
         vec![],
         vec![redirect],
     )]);
-    assert!(result.config.http_routes.is_empty());
+    assert_answers_errors_only(&result, 1);
     let ra = &result.route_status[0];
     assert!(!ra.accepted);
     assert!(
@@ -2105,6 +2111,17 @@ fn rejection<'a>(result: &'a ReconcileResult, name: &str) -> &'a RouteAcceptance
         .unwrap();
     assert!(!ra.accepted, "{name}: {}", ra.message);
     ra
+}
+
+/// Every route's every rule has its matches alone: no filter runs, nothing
+/// is forwarded, and the table build takes it.
+fn assert_answers_errors_only(result: &ReconcileResult, routes: usize) {
+    assert_eq!(result.config.http_routes.len(), routes);
+    for rule in result.config.http_routes.iter().flat_map(|r| &r.rules) {
+        assert!(rule.filters.is_empty() && rule.backend_refs.is_empty());
+        assert!(rule.timeouts.is_none() && rule.retry.is_none());
+    }
+    result.config.to_route_table_strict().unwrap();
 }
 
 /// A redirect rule never forwards. A cluster that skips the CRD's CEL
@@ -2234,6 +2251,62 @@ fn rejected_route_reports_resolved_refs_from_its_refs() {
     assert_eq!(ra.refs_reason, "RefNotPermitted", "{}", ra.refs_message);
 }
 
+/// GEP-1364: a route with valid and invalid rules is Accepted, and
+/// PartiallyInvalid says which are not served. A rule whose filters fail
+/// keeps its matches, so its requests get an error; dropped, they would go
+/// by a broader rule, without the filter.
+#[test]
+fn a_bad_filter_fails_its_rule_alone() {
+    let filter = serde_json::json!([{"type": "ExtensionRef",
+        "extensionRef": {"group": "x.io", "kind": "Auth", "name": "a"}}]);
+    let framing = serde_json::json!([{"type": "RequestHeaderModifier",
+        "requestHeaderModifier": {"remove": ["Content-Length"]}}]);
+    let on = |path: &str| serde_json::json!([{"path": {"type": "PathPrefix", "value": path}}]);
+    let to = serde_json::json!([{"name": "svc", "port": 80}]);
+    let rules = serde_json::json!([
+        {"backendRefs": to},
+        {"matches": on("/admin"), "filters": filter, "backendRefs": to,
+         "timeouts": {"request": "1s"}},
+        {"matches": on("/upload"), "filters": framing, "backendRefs": to},
+    ]);
+    let mut route = route_with_rule("mixed", rules[0].clone());
+    route.spec.rules = serde_json::from_value(rules).unwrap();
+    let result = reconcile_http(vec![route.clone()]);
+
+    let ra = status_of(&result, "mixed");
+    assert!(ra.accepted, "{}", ra.message);
+    assert_eq!(ra.accepted_reason, "Accepted");
+    let (reason, message) = ra.partially_invalid.as_ref().unwrap();
+    assert_eq!(*reason, "UnsupportedValue");
+    for part in [
+        "Dropped Rule(s) 1, 2,",
+        "rule 1: filter 0: unsupported filter type",
+        "rule 2: filter 0: RequestHeaderModifier remove[0]",
+    ] {
+        assert!(message.contains(part), "{message}");
+    }
+
+    let served = &result.config.http_routes[0].rules;
+    assert_eq!(served.len(), 3);
+    assert_eq!(served[0].backend_refs.len(), 1);
+    for (rule, path) in served[1..].iter().zip(["/admin", "/upload"]) {
+        assert_eq!(rule.matches[0].path.as_ref().unwrap().value, path);
+        assert!(rule.filters.is_empty() && rule.backend_refs.is_empty());
+        assert!(rule.timeouts.is_none());
+    }
+
+    // A match that cannot be read tells no request: the whole route is out.
+    let bad = serde_json::json!({"matches": [{"path": {"type": "RegularExpression", "value": "("}}],
+                                 "backendRefs": [{"name": "svc", "port": 80}]});
+    let rules = route.spec.rules.as_mut().unwrap();
+    rules.push(serde_json::from_value(bad).unwrap());
+    let result = reconcile_http(vec![route]);
+    let ra = rejection(&result, "mixed");
+    assert!(ra.message.contains("rule 3: match 0"), "{}", ra.message);
+    assert!(ra.partially_invalid.is_none());
+    assert!(result.config.http_routes.is_empty());
+}
+
 /// Gateway API v1.4.1 RouteReasonIncompatibleFilters: "incompatible filters
 /// present on a route rule (for example if the URLRewrite and
 /// RequestRedirect are both present on an HTTPRoute)".
@@ -2295,7 +2368,7 @@ fn test_incompatible_filters_reason() {
         assert_eq!(ra.accepted_reason, "IncompatibleFilters", "{name}");
         assert!(ra.message.contains(message), "{name}: {}", ra.message);
     }
-    assert!(result.config.http_routes.is_empty());
+    assert_answers_errors_only(&result, 4);
 }
 
 /// Gateway API v1.4.1 filter type: "Unknown values here must result in the
@@ -2345,7 +2418,7 @@ fn test_unsupported_filters_reason() {
         assert_eq!(ra.accepted_reason, "UnsupportedValue", "{name}");
         assert!(ra.message.contains(message), "{name}: {}", ra.message);
     }
-    assert!(result.config.http_routes.is_empty());
+    assert_answers_errors_only(&result, 3);
 }
 
 fn request_header_modifier(set: Vec<(&str, &str)>, remove: Vec<&str>) -> HttpRouteRulesFilters {
@@ -2378,7 +2451,7 @@ fn test_removing_content_length_rejects_route() {
         vec![request_header_modifier(vec![], vec!["Content-Length"])],
         vec![],
     )]);
-    assert!(result.config.http_routes.is_empty());
+    assert_answers_errors_only(&result, 1);
     let ra = &result.route_status[0];
     assert!(!ra.accepted);
     assert_eq!(ra.accepted_reason, "UnsupportedValue");
@@ -2419,7 +2492,7 @@ fn test_set_host_converts_unless_url_rewrite_also_sets_it() {
         vec![set_host(), rewrite_host],
         vec![],
     )]);
-    assert!(result.config.http_routes.is_empty());
+    assert_answers_errors_only(&result, 1);
     let ra = &result.route_status[0];
     assert!(!ra.accepted);
     assert!(
@@ -4297,4 +4370,19 @@ fn a_listener_loses_to_an_earlier_object_before_its_siblings() {
             ("ls/ns/c/y", "HostnameConflict"),
         ]
     );
+}
+
+/// Errors quote the route's values: a status over the message's limit is
+/// refused whole, and the route would keep an old one.
+#[test]
+fn a_dropped_rules_message_fits_a_condition() {
+    let quoted = "\u{a0}".repeat(MAX_CONDITION_MESSAGE);
+    let failed = vec![(3, RouteError::unsupported(quoted))];
+    let message = dropped_rules(&failed);
+    assert!(
+        message.starts_with("Dropped Rule(s) 3,"),
+        "{}",
+        &message[..40]
+    );
+    assert_eq!(message.chars().count(), MAX_CONDITION_MESSAGE);
 }

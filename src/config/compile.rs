@@ -1,7 +1,7 @@
-//! One HTTP route, checked and compiled. Standalone `validate()`, the
-//! Kubernetes route acceptance and the route-table build all call
-//! [`compile_http_route`]: every path judges a route by the same rules, and a
-//! table build compiles each regex once, however many hostnames and
+//! One HTTP route, checked and compiled. Standalone `validate()` and the
+//! route-table build call [`compile_http_route`], the Kubernetes route
+//! acceptance [`judge_http_route`]: every path judges a route by the same
+//! rules, and a table build compiles each regex once, however many hostnames and
 //! listeners the route attaches to.
 
 use std::fmt;
@@ -152,36 +152,11 @@ pub(crate) fn grpc_as_http(
         .iter()
         .enumerate()
         .map(|(i, rule)| {
-            let at = |e: RouteError| e.at(format_args!("rule {}", i));
-            check_grpc_rule(rule).map_err(at)?;
-            let mut rule_ranks = Vec::with_capacity(rule.matches.len().max(1));
-            let matches = rule
-                .matches
-                .iter()
-                .enumerate()
-                .map(|(j, m)| {
-                    let (path, rank) = grpc_path(m.method.as_ref())
-                        .map_err(|e| e.at(format_args!("rule {} match {}", i, j)))?;
-                    rule_ranks.push(rank);
-                    Ok(HttpRouteMatch {
-                        method: None,
-                        path,
-                        headers: m.headers.clone(),
-                        query_params: Vec::new(),
-                    })
-                })
-                .collect::<Result<Vec<_>, RouteError>>()?;
-            if matches.is_empty() {
-                rule_ranks.push((0, 0));
-            }
+            let (http, rule_ranks) = check_grpc_rule(rule)
+                .and_then(|()| grpc_rule_as_http(rule))
+                .map_err(|e| e.at(format_args!("rule {}", i)))?;
             ranks.push(rule_ranks);
-            Ok(HttpRouteRule {
-                matches,
-                filters: rule.filters.clone(),
-                backend_refs: rule.backend_refs.clone(),
-                timeouts: None,
-                retry: None,
-            })
+            Ok(http)
         })
         .collect::<Result<_, RouteError>>()?;
     let http = HttpRouteConfig {
@@ -192,11 +167,78 @@ pub(crate) fn grpc_as_http(
     Ok((http, ranks))
 }
 
-/// What the table build checks of a GRPCRoute: all it checks of an HTTP
-/// route, and what a gRPC rule cannot do.
-pub(crate) fn compile_grpc_route(route: &GrpcRouteConfig) -> Result<(), RouteError> {
-    let (http, _) = grpc_as_http(route)?;
-    compile_http_route(&http).map(drop)
+/// Fails on its matches alone.
+fn grpc_rule_as_http(rule: &GrpcRouteRule) -> Result<(HttpRouteRule, Vec<GrpcRank>), RouteError> {
+    let mut ranks = Vec::with_capacity(rule.matches.len().max(1));
+    let matches = rule
+        .matches
+        .iter()
+        .enumerate()
+        .map(|(j, m)| {
+            let (path, rank) =
+                grpc_path(m.method.as_ref()).map_err(|e| e.at(format_args!("match {}", j)))?;
+            ranks.push(rank);
+            Ok(HttpRouteMatch {
+                method: None,
+                path,
+                headers: m.headers.clone(),
+                query_params: Vec::new(),
+            })
+        })
+        .collect::<Result<Vec<_>, RouteError>>()?;
+    if matches.is_empty() {
+        ranks.push((0, 0));
+    }
+    let http = HttpRouteRule {
+        matches,
+        filters: rule.filters.clone(),
+        backend_refs: rule.backend_refs.clone(),
+        timeouts: None,
+        retry: None,
+    };
+    Ok((http, ranks))
+}
+
+/// The rules of a route that cannot be applied, by index, and why.
+pub(crate) type FailedRules = Vec<(usize, RouteError)>;
+
+/// The table build's checks, rule by rule: a rule fails alone when its
+/// matches stand, as they still tell which requests to answer with an error.
+/// `Err` is a match that cannot be read. It rejects the whole route: that
+/// rule's requests, told from no others, would go by a broader rule.
+pub(crate) fn judge_http_route(route: &HttpRouteConfig) -> Result<FailedRules, RouteError> {
+    judge(
+        &route.rules,
+        |rule| compile_rule(rule).map(drop),
+        |rule| compile_matches(rule).map(drop),
+    )
+}
+
+/// As [`judge_http_route`].
+pub(crate) fn judge_grpc_route(route: &GrpcRouteConfig) -> Result<FailedRules, RouteError> {
+    judge(
+        &route.rules,
+        |rule| {
+            check_grpc_rule(rule)?;
+            compile_rule(&grpc_rule_as_http(rule)?.0).map(drop)
+        },
+        |rule| compile_matches(&grpc_rule_as_http(rule)?.0).map(drop),
+    )
+}
+
+fn judge<R>(
+    rules: &[R],
+    check: impl Fn(&R) -> Result<(), RouteError>,
+    check_matches: impl Fn(&R) -> Result<(), RouteError>,
+) -> Result<FailedRules, RouteError> {
+    let mut failed = Vec::new();
+    for (i, rule) in rules.iter().enumerate() {
+        if let Err(e) = check(rule) {
+            check_matches(rule).map_err(|e| e.at(format_args!("rule {}", i)))?;
+            failed.push((i, e.at(format_args!("rule {}", i))));
+        }
+    }
+    Ok(failed)
 }
 
 fn check_grpc_rule(rule: &GrpcRouteRule) -> Result<(), RouteError> {
@@ -324,19 +366,7 @@ fn compile_rule(rule: &HttpRouteRule) -> Result<CompiledRule<'_>, RouteError> {
             compile_backend_filters(b).map_err(|e| e.at(format_args!("backendRef {}", i)))
         })
         .collect::<Result<_, _>>()?;
-    // Gateway API v1.4.1 HTTPRouteRule.matches: "If no matches are
-    // specified, the default is a prefix path match on "/"".
-    let default_match = [HttpRouteMatch::path_prefix("/")];
-    let matches = if rule.matches.is_empty() {
-        &default_match[..]
-    } else {
-        &rule.matches[..]
-    };
-    let matches = matches
-        .iter()
-        .enumerate()
-        .map(|(i, m)| compile_match(m).map_err(|e| e.at(format_args!("match {}", i))))
-        .collect::<Result<_, _>>()?;
+    let matches = compile_matches(rule)?;
     let filters = rule
         .filters
         .iter()
@@ -356,6 +386,22 @@ fn compile_rule(rule: &HttpRouteRule) -> Result<CompiledRule<'_>, RouteError> {
             .transpose()?
             .flatten(),
     })
+}
+
+fn compile_matches(rule: &HttpRouteRule) -> Result<Vec<CompiledMatch>, RouteError> {
+    // Gateway API v1.4.1 HTTPRouteRule.matches: "If no matches are
+    // specified, the default is a prefix path match on "/"".
+    let default_match = [HttpRouteMatch::path_prefix("/")];
+    let matches = if rule.matches.is_empty() {
+        &default_match[..]
+    } else {
+        &rule.matches[..]
+    };
+    matches
+        .iter()
+        .enumerate()
+        .map(|(i, m)| compile_match(m).map_err(|e| e.at(format_args!("match {}", i))))
+        .collect()
 }
 
 /// The most attempts a rule may ask for beyond the first.

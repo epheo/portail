@@ -638,6 +638,7 @@ pub struct RouteParentStatus {
     pub accepted: bool,
     pub accepted_reason: &'static str,
     pub message: String,
+    pub partially_invalid: Option<(&'static str, String)>,
     pub refs_resolved: bool,
     pub refs_reason: &'static str,
     pub refs_message: String,
@@ -665,14 +666,43 @@ pub(crate) fn route_parent_entry(p: &RouteParentStatus) -> Value {
     } else {
         ("Invalid", "Route not yet programmed")
     };
+    let mut conditions = vec![
+        condition(
+            "Accepted",
+            p.accepted,
+            p.accepted_reason,
+            &p.message,
+            p.generation,
+        ),
+        condition(
+            "ResolvedRefs",
+            p.refs_resolved,
+            p.refs_reason,
+            &p.refs_message,
+            p.generation,
+        ),
+        condition(
+            "Programmed",
+            p.programmed,
+            programmed_reason,
+            programmed_message,
+            p.generation,
+        ),
+    ];
+    // Present only while true: Gateway API gives it no False reason.
+    if let Some((reason, message)) = &p.partially_invalid {
+        conditions.push(condition(
+            "PartiallyInvalid",
+            true,
+            reason,
+            message,
+            p.generation,
+        ));
+    }
     json!({
         "controllerName": p.controller_name,
         "parentRef": parent_ref,
-        "conditions": [
-            condition("Accepted", p.accepted, p.accepted_reason, &p.message, p.generation),
-            condition("ResolvedRefs", p.refs_resolved, p.refs_reason, &p.refs_message, p.generation),
-            condition("Programmed", p.programmed, programmed_reason, programmed_message, p.generation),
-        ],
+        "conditions": conditions,
     })
 }
 
