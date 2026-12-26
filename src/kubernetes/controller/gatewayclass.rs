@@ -157,11 +157,7 @@ async fn pass(ctx: &ControllerCtx) -> bool {
 fn accepted(ctx: &ControllerCtx, class: &GatewayClass) -> GatewayCondition {
     match params::check_class(ctx, class) {
         Ok(()) => GatewayCondition::ok("Accepted", "GatewayClass accepted by portail controller"),
-        Err(why) => GatewayCondition {
-            ok: false,
-            reason: "InvalidParameters".into(),
-            message: why,
-        },
+        Err(why) => GatewayCondition::failed("InvalidParameters", why),
     }
 }
 
@@ -455,9 +451,7 @@ mod tests {
     }
 
     fn parameters(name: &str) -> GatewayParameters {
-        let mut params = GatewayParameters::new(name, Default::default());
-        params.metadata.namespace = Some("portail-system".into());
-        params
+        testkit::parameters("portail-system", name, "{}")
     }
 
     fn with_ref(group: &str, kind: &str, namespace: Option<&str>) -> GatewayClass {

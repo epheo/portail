@@ -541,25 +541,11 @@ fn is_cidr(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::testkit::{self, apply, MockApi, TestCluster, CONTROLLER};
+    use super::super::testkit::{
+        self, apply, class_ref, parameters, MockApi, TestCluster, CONTROLLER,
+    };
     use super::*;
     use gateway_api::gatewayclasses::GatewayClassParametersRef;
-    use gateway_api::gateways::{GatewayInfrastructure, GatewayInfrastructureParametersRef};
-
-    fn parameters(namespace: &str, name: &str, yaml: &str) -> GatewayParameters {
-        let mut p = GatewayParameters::new(name, serde_yaml::from_str(yaml).unwrap());
-        p.metadata.namespace = Some(namespace.into());
-        p
-    }
-
-    fn class_ref(namespace: Option<&str>, name: &str) -> GatewayClassParametersRef {
-        GatewayClassParametersRef {
-            group: GROUP.into(),
-            kind: KIND.into(),
-            name: name.into(),
-            namespace: namespace.map(Into::into),
-        }
-    }
 
     /// A cluster with class `portail`, its parametersRef `class_params`.
     fn cluster(class_params: Option<GatewayClassParametersRef>) -> TestCluster {
@@ -571,16 +557,18 @@ mod tests {
     }
 
     fn gateway_with_ref(name: &str) -> Gateway {
-        let mut gw = testkit::gateway("gw", 1);
-        gw.spec.infrastructure = Some(GatewayInfrastructure {
-            parameters_ref: Some(GatewayInfrastructureParametersRef {
-                group: GROUP.into(),
-                kind: KIND.into(),
-                name: name.into(),
-            }),
-            ..Default::default()
-        });
-        gw
+        testkit::with_parameters(testkit::gateway("gw", 1), name)
+    }
+
+    /// The class's parameters, `defaults`, are `yaml` from now on.
+    fn class_says(cluster: &mut TestCluster, yaml: &str) {
+        let params = parameters("portail-system", "defaults", yaml);
+        apply(&mut cluster.parameters, params);
+    }
+
+    /// The Gateway's own parameters, `mine`, are `yaml` from now on.
+    fn gateway_says(cluster: &mut TestCluster, yaml: &str) {
+        apply(&mut cluster.parameters, parameters("default", "mine", yaml));
     }
 
     fn resolve_in(cluster: &TestCluster, gw: &Gateway) -> Result<Params, String> {
@@ -632,27 +620,14 @@ mod tests {
     #[tokio::test]
     async fn the_controller_transport_merges_field_by_field() {
         let mut cluster = cluster(Some(class_ref(Some("portail-system"), "defaults")));
-        apply(
-            &mut cluster.parameters,
-            parameters(
-                "portail-system",
-                "defaults",
-                "controllerTransport: APIServerProxy",
-            ),
-        );
-        apply(
-            &mut cluster.parameters,
-            parameters("default", "mine", "replicas: 2"),
-        );
+        class_says(&mut cluster, "controllerTransport: APIServerProxy");
+        gateway_says(&mut cluster, "replicas: 2");
         let params = resolve_in(&cluster, &gateway_with_ref("mine")).unwrap();
         assert_eq!(
             params.controller_transport,
             ControllerTransport::ApiServerProxy
         );
-        apply(
-            &mut cluster.parameters,
-            parameters("default", "mine", "controllerTransport: Direct"),
-        );
+        gateway_says(&mut cluster, "controllerTransport: Direct");
         let params = resolve_in(&cluster, &gateway_with_ref("mine")).unwrap();
         assert_eq!(params.controller_transport, ControllerTransport::Direct);
     }
@@ -662,29 +637,21 @@ mod tests {
     #[tokio::test]
     async fn gateway_parameters_override_the_class_field_by_field() {
         let mut cluster = cluster(Some(class_ref(Some("portail-system"), "defaults")));
-        apply(
-            &mut cluster.parameters,
-            parameters(
-                "portail-system",
-                "defaults",
-                "replicas: 2
+        class_says(
+            &mut cluster,
+            "replicas: 2
 image: registry.local/portail:1
 service: {type: ClusterIP}
 resources: {limits: {cpu: \"3\", memory: 1Gi}, requests: {cpu: 500m}}
 networks: [{name: a}, {name: b}]
 ",
-            ),
         );
-        apply(
-            &mut cluster.parameters,
-            parameters(
-                "default",
-                "mine",
-                "image: registry.local/portail:2
+        gateway_says(
+            &mut cluster,
+            "image: registry.local/portail:2
 resources: {limits: {memory: 512Mi}}
 networks: [{name: c}]
 ",
-            ),
         );
         let params = resolve_in(&cluster, &gateway_with_ref("mine")).unwrap();
         assert_eq!(params.replicas, Some(2), "from the class");
@@ -726,27 +693,13 @@ networks: [{name: c}]
             AttachedNetworkEndpoints::Refused
         );
         let mut cluster = cluster(Some(class_ref(Some("portail-system"), "defaults")));
-        apply(
-            &mut cluster.parameters,
-            parameters(
-                "portail-system",
-                "defaults",
-                "serviceEndpointsOnAttachedNetworks: Allowed",
-            ),
-        );
+        class_says(&mut cluster, "serviceEndpointsOnAttachedNetworks: Allowed");
         let params = resolve_in(&cluster, &testkit::gateway("gw", 1)).unwrap();
         assert_eq!(
             params.service_endpoints_on_attached_networks,
             AttachedNetworkEndpoints::Allowed
         );
-        apply(
-            &mut cluster.parameters,
-            parameters(
-                "default",
-                "mine",
-                "serviceEndpointsOnAttachedNetworks: Refused",
-            ),
-        );
+        gateway_says(&mut cluster, "serviceEndpointsOnAttachedNetworks: Refused");
         let params = resolve_in(&cluster, &gateway_with_ref("mine")).unwrap();
         assert_eq!(
             params.service_endpoints_on_attached_networks,
@@ -757,21 +710,11 @@ networks: [{name: c}]
     #[tokio::test]
     async fn external_name_backends_from_the_class_unless_the_gateway_says() {
         let mut cluster = cluster(Some(class_ref(Some("portail-system"), "defaults")));
-        apply(
-            &mut cluster.parameters,
-            parameters(
-                "portail-system",
-                "defaults",
-                "externalNameBackends: Allowed",
-            ),
-        );
+        class_says(&mut cluster, "externalNameBackends: Allowed");
         let params = resolve_in(&cluster, &testkit::gateway("gw", 1)).unwrap();
         assert_eq!(params.external_name_backends, ExternalNameBackends::Allowed);
 
-        apply(
-            &mut cluster.parameters,
-            parameters("default", "mine", "externalNameBackends: Refused"),
-        );
+        gateway_says(&mut cluster, "externalNameBackends: Refused");
         let params = resolve_in(&cluster, &gateway_with_ref("mine")).unwrap();
         assert_eq!(params.external_name_backends, ExternalNameBackends::Refused);
     }
@@ -779,24 +722,14 @@ networks: [{name: c}]
     #[tokio::test]
     async fn access_log_and_http2_from_the_class_unless_the_gateway_says() {
         let mut cluster = cluster(Some(class_ref(Some("portail-system"), "defaults")));
-        apply(
-            &mut cluster.parameters,
-            parameters(
-                "portail-system",
-                "defaults",
-                "accessLog: Stdout\nhttp2: Enabled",
-            ),
-        );
+        class_says(&mut cluster, "accessLog: Stdout\nhttp2: Enabled");
         let params = resolve_in(&cluster, &testkit::gateway("gw", 1)).unwrap();
         assert_eq!(
             (params.access_log, params.http2),
             (AccessLog::Stdout, Http2::Enabled)
         );
 
-        apply(
-            &mut cluster.parameters,
-            parameters("default", "mine", "accessLog: Disabled\nhttp2: Disabled"),
-        );
+        gateway_says(&mut cluster, "accessLog: Disabled\nhttp2: Disabled");
         let params = resolve_in(&cluster, &gateway_with_ref("mine")).unwrap();
         assert_eq!(
             (params.access_log, params.http2),
@@ -811,28 +744,15 @@ networks: [{name: c}]
             let items: Vec<String> = cidrs.iter().map(|c| format!("{{cidr: \"{c}\"}}")).collect();
             format!("proxyProtocol: {{trustedSources: [{}]}}", items.join(", "))
         };
-        apply(
-            &mut cluster.parameters,
-            parameters(
-                "portail-system",
-                "defaults",
-                &sources(&["10.0.0.0/8", "2001:db8::/32"]),
-            ),
-        );
+        class_says(&mut cluster, &sources(&["10.0.0.0/8", "2001:db8::/32"]));
         let params = resolve_in(&cluster, &testkit::gateway("gw", 1)).unwrap();
         assert_eq!(params.proxy_sources, ["10.0.0.0/8", "2001:db8::/32"]);
 
-        apply(
-            &mut cluster.parameters,
-            parameters("default", "mine", &sources(&["192.0.2.0/24"])),
-        );
+        gateway_says(&mut cluster, &sources(&["192.0.2.0/24"]));
         let params = resolve_in(&cluster, &gateway_with_ref("mine")).unwrap();
         assert_eq!(params.proxy_sources, ["192.0.2.0/24"]);
 
-        apply(
-            &mut cluster.parameters,
-            parameters("default", "mine", &sources(&["192.0.2.7/24"])),
-        );
+        gateway_says(&mut cluster, &sources(&["192.0.2.7/24"]));
         let err = resolve_in(&cluster, &gateway_with_ref("mine")).unwrap_err();
         assert!(
             err.starts_with("proxyProtocol.trustedSources[0].cidr: "),
@@ -846,13 +766,9 @@ networks: [{name: c}]
     async fn a_trusted_source_is_exactly_one_of_cidr_or_gateway() {
         let mut cluster = cluster(None);
         let resolve = |cluster: &mut TestCluster, sources: &str| {
-            apply(
-                &mut cluster.parameters,
-                parameters(
-                    "default",
-                    "mine",
-                    &format!("proxyProtocol: {{trustedSources: [{sources}]}}"),
-                ),
+            gateway_says(
+                cluster,
+                &format!("proxyProtocol: {{trustedSources: [{sources}]}}"),
             );
             resolve_in(cluster, &gateway_with_ref("mine"))
         };
@@ -932,15 +848,11 @@ networks: [{name: c}]
     #[tokio::test]
     async fn static_ips_with_two_replicas_are_rejected() {
         let mut cluster = cluster(None);
-        apply(
-            &mut cluster.parameters,
-            parameters(
-                "default",
-                "mine",
-                "replicas: 2
+        gateway_says(
+            &mut cluster,
+            "replicas: 2
 networks: [{name: br-ex-network, namespace: default, ips: [172.16.87.21/24]}]
 ",
-            ),
         );
         let err = resolve_in(&cluster, &gateway_with_ref("mine")).unwrap_err();
         assert!(err.contains("static ips need replicas 1, not 2"), "{err}");
@@ -951,16 +863,12 @@ networks: [{name: br-ex-network, namespace: default, ips: [172.16.87.21/24]}]
     #[tokio::test]
     async fn static_ips_with_two_replicas_are_fine_unmanaged() {
         let mut cluster = cluster(None);
-        apply(
-            &mut cluster.parameters,
-            parameters(
-                "default",
-                "mine",
-                "provisioning: Unmanaged
+        gateway_says(
+            &mut cluster,
+            "provisioning: Unmanaged
 replicas: 2
 networks: [{name: br-ex-network, ips: [172.16.87.21/24]}]
 ",
-            ),
         );
         let params = resolve_in(&cluster, &gateway_with_ref("mine")).unwrap();
         assert_eq!(params.provisioning, Provisioning::Unmanaged);
@@ -971,18 +879,8 @@ networks: [{name: br-ex-network, ips: [172.16.87.21/24]}]
     #[tokio::test]
     async fn the_merge_is_checked() {
         let mut cluster = cluster(Some(class_ref(Some("portail-system"), "defaults")));
-        apply(
-            &mut cluster.parameters,
-            parameters("portail-system", "defaults", "replicas: 2"),
-        );
-        apply(
-            &mut cluster.parameters,
-            parameters(
-                "default",
-                "mine",
-                "networks: [{name: n, ips: [10.0.0.5/24]}]",
-            ),
-        );
+        class_says(&mut cluster, "replicas: 2");
+        gateway_says(&mut cluster, "networks: [{name: n, ips: [10.0.0.5/24]}]");
         assert!(resolve_in(&cluster, &gateway_with_ref("mine")).is_err());
     }
 
@@ -1011,7 +909,7 @@ networks: [{name: br-ex-network, ips: [172.16.87.21/24]}]
             ("resources: {limits: {cpu: \"0\"}}", "resources.limits.cpu"),
         ] {
             let mut cluster = cluster(None);
-            apply(&mut cluster.parameters, parameters("default", "mine", yaml));
+            gateway_says(&mut cluster, yaml);
             let err = resolve_in(&cluster, &gateway_with_ref("mine")).unwrap_err();
             assert!(
                 err.starts_with("GatewayParameters default/mine: ") && err.contains(says),
@@ -1049,10 +947,7 @@ networks: [{name: br-ex-network, ips: [172.16.87.21/24]}]
         ] {
             let mut cluster = cluster(None);
             let yaml = format!("resources: {{limits: {{cpu: \"{cpu}\"}}}}");
-            apply(
-                &mut cluster.parameters,
-                parameters("default", "mine", &yaml),
-            );
+            gateway_says(&mut cluster, &yaml);
             let params = resolve_in(&cluster, &gateway_with_ref("mine")).unwrap();
             assert_eq!(params.worker_threads, Some(threads), "{cpu}");
         }
@@ -1064,14 +959,10 @@ networks: [{name: br-ex-network, ips: [172.16.87.21/24]}]
     #[tokio::test]
     async fn a_network_listens_unless_attached_for_dialing_out() {
         let mut cluster = cluster(None);
-        apply(
-            &mut cluster.parameters,
-            parameters(
-                "default",
-                "mine",
-                "networks: [{name: br-ex}, {name: transit, listeners: false}, \
+        gateway_says(
+            &mut cluster,
+            "networks: [{name: br-ex}, {name: transit, listeners: false}, \
                  {name: shared, namespace: infra, listeners: false}]",
-            ),
         );
         let params = resolve_in(&cluster, &gateway_with_ref("mine")).unwrap();
         let listens: Vec<bool> = params.networks.iter().map(|n| !n.egress_only()).collect();
@@ -1085,13 +976,9 @@ networks: [{name: br-ex-network, ips: [172.16.87.21/24]}]
         );
         assert_eq!(params.service_type, ServiceType::None, "br-ex listens");
 
-        apply(
-            &mut cluster.parameters,
-            parameters(
-                "default",
-                "mine",
-                "networks: [{name: transit, listeners: false}]",
-            ),
+        gateway_says(
+            &mut cluster,
+            "networks: [{name: transit, listeners: false}]",
         );
         let params = resolve_in(&cluster, &gateway_with_ref("mine")).unwrap();
         assert_eq!(
@@ -1138,13 +1025,9 @@ networks: [{name: br-ex-network, ips: [172.16.87.21/24]}]
     #[tokio::test]
     async fn a_network_address_cannot_name_a_dialed_network() {
         let mut cluster = cluster(None);
-        apply(
-            &mut cluster.parameters,
-            parameters(
-                "default",
-                "mine",
-                "networks: [{name: transit, listeners: false}]",
-            ),
+        gateway_says(
+            &mut cluster,
+            "networks: [{name: transit, listeners: false}]",
         );
         let mut gw = gateway_with_ref("mine");
         gw.spec.addresses = Some(vec![serde_json::from_value(
@@ -1171,20 +1054,13 @@ networks: [{name: br-ex-network, ips: [172.16.87.21/24]}]
         assert_eq!(params.service_type, ServiceType::None);
 
         let mut cluster = cluster(None);
-        apply(
-            &mut cluster.parameters,
-            parameters("default", "mine", "networks: [{name: br-ex}]"),
-        );
+        gateway_says(&mut cluster, "networks: [{name: br-ex}]");
         let params = resolve_in(&cluster, &gateway_with_ref("mine")).unwrap();
         assert_eq!(params.service_type, ServiceType::None);
 
-        apply(
-            &mut cluster.parameters,
-            parameters(
-                "default",
-                "mine",
-                "networks: [{name: br-ex}]\nservice: {type: NodePort}",
-            ),
+        gateway_says(
+            &mut cluster,
+            "networks: [{name: br-ex}]\nservice: {type: NodePort}",
         );
         let params = resolve_in(&cluster, &gateway_with_ref("mine")).unwrap();
         assert_eq!(params.service_type, ServiceType::NodePort);
@@ -1196,13 +1072,9 @@ networks: [{name: br-ex-network, ips: [172.16.87.21/24]}]
     #[tokio::test]
     async fn external_ips_are_the_classs_to_allow() {
         let mut cluster = cluster(Some(class_ref(Some("portail-system"), "defaults")));
-        apply(
-            &mut cluster.parameters,
-            parameters(
-                "portail-system",
-                "defaults",
-                "service: {externalIPs: {allowedCIDRs: [192.0.2.0/28, \"2001:db8::/64\"]}}",
-            ),
+        class_says(
+            &mut cluster,
+            "service: {externalIPs: {allowedCIDRs: [192.0.2.0/28, \"2001:db8::/64\"]}}",
         );
         let params = resolve_in(&cluster, &testkit::gateway("gw", 1)).unwrap();
         let cidrs: Vec<String> = params
@@ -1212,24 +1084,16 @@ networks: [{name: br-ex-network, ips: [172.16.87.21/24]}]
             .collect();
         assert_eq!(cidrs, ["192.0.2.0/28", "2001:db8::/64"]);
 
-        apply(
-            &mut cluster.parameters,
-            parameters(
-                "default",
-                "mine",
-                "service: {externalIPs: {allowedCIDRs: [198.51.100.0/24]}}",
-            ),
+        gateway_says(
+            &mut cluster,
+            "service: {externalIPs: {allowedCIDRs: [198.51.100.0/24]}}",
         );
         let err = resolve_in(&cluster, &gateway_with_ref("mine")).unwrap_err();
         assert!(err.contains("only the GatewayClass's parameters"), "{err}");
 
-        apply(
-            &mut cluster.parameters,
-            parameters(
-                "portail-system",
-                "defaults",
-                "service: {externalIPs: {allowedCIDRs: [192.0.2.0/28, 192.0.2.7/24]}}",
-            ),
+        class_says(
+            &mut cluster,
+            "service: {externalIPs: {allowedCIDRs: [192.0.2.0/28, 192.0.2.7/24]}}",
         );
         let ctx = cluster.ctx(MockApi::default().client());
         let class = ctx
@@ -1248,27 +1112,18 @@ networks: [{name: br-ex-network, ips: [172.16.87.21/24]}]
     async fn metadata_on_pods_is_the_classs_to_allow() {
         let mut cluster = cluster(Some(class_ref(Some("portail-system"), "defaults")));
         let allowed = "infrastructureMetadataOnPods: Allowed";
-        apply(
-            &mut cluster.parameters,
-            parameters("portail-system", "defaults", "replicas: 1"),
-        );
+        class_says(&mut cluster, "replicas: 1");
         let params = resolve_in(&cluster, &testkit::gateway("gw", 1)).unwrap();
         assert_eq!(
             params.infrastructure_metadata_on_pods,
             InfrastructureMetadataOnPods::Refused
         );
 
-        apply(
-            &mut cluster.parameters,
-            parameters("default", "mine", allowed),
-        );
+        gateway_says(&mut cluster, allowed);
         let err = resolve_in(&cluster, &gateway_with_ref("mine")).unwrap_err();
         assert!(err.contains("only the GatewayClass's parameters"), "{err}");
 
-        apply(
-            &mut cluster.parameters,
-            parameters("portail-system", "defaults", allowed),
-        );
+        class_says(&mut cluster, allowed);
         let params = resolve_in(&cluster, &testkit::gateway("gw", 1)).unwrap();
         assert_eq!(
             params.infrastructure_metadata_on_pods,

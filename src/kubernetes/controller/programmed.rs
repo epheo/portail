@@ -170,17 +170,9 @@ fn decide(i: &Inputs) -> GatewayStatus {
             i.accepted.message
         )))
     } else if let Some(message) = i.not_usable {
-        Verdict::Fresh(GatewayCondition {
-            ok: false,
-            reason: "AddressNotUsable".to_string(),
-            message: message.to_string(),
-        })
+        Verdict::Fresh(GatewayCondition::failed("AddressNotUsable", message))
     } else if let Some(message) = service.as_ref().and_then(|s| s.unassigned(i.gateway)) {
-        Verdict::Fresh(GatewayCondition {
-            ok: false,
-            reason: "AddressNotAssigned".to_string(),
-            message,
-        })
+        Verdict::Fresh(GatewayCondition::failed("AddressNotAssigned", message))
     } else {
         verdict
     };
@@ -242,11 +234,7 @@ fn unpublished(i: &Inputs, why: &Unpublished, observed: &Value) -> GatewayStatus
     let (accepted, message) = match why {
         Unpublished::Rejected(e) => (i.accepted.clone(), format!("Reconciliation failed: {e}")),
         Unpublished::InvalidParameters(m) => (
-            GatewayCondition {
-                ok: false,
-                reason: "InvalidParameters".into(),
-                message: m.clone(),
-            },
+            GatewayCondition::failed("InvalidParameters", m),
             format!("Nothing published for this generation: {m}"),
         ),
     };
@@ -306,11 +294,7 @@ fn keep_listener_programmed(entries: &mut [Value], observed: &Value, pending: &[
 }
 
 fn pending(message: &str) -> GatewayCondition {
-    GatewayCondition {
-        ok: false,
-        reason: "Pending".into(),
-        message: message.to_string(),
-    }
+    GatewayCondition::failed("Pending", message)
 }
 
 /// Turn every listener the translation found programmable Pending;
@@ -487,36 +471,27 @@ fn evaluate(
         // nothing serves.
         GatewayCondition::invalid("No listener could be programmed")
     } else if unusable {
-        GatewayCondition {
-            ok: false,
-            reason: "AddressNotUsable".to_string(),
-            message: {
-                let unresolved: Vec<&str> =
-                    unresolved_networks(&config.gateway.addresses, &at_version[0].networks)
-                        .into_iter()
-                        .chain(DialOut::unresolved_names(&served.networks))
-                        .collect();
-                let mut message = format!(
-                    "Network {} has no IP on this pod, or its NetworkAttachmentDefinition could \
-                     not be read, so no listener of this Gateway is bound; check the \
-                     NetworkAttachmentDefinition and the pod's network attachment",
-                    unresolved.join(", ")
-                );
-                if let Some(why) = unheld.message() {
-                    message.push_str(&format!(". Not bound: {why}"));
-                }
-                message
-            },
+        let unresolved: Vec<&str> =
+            unresolved_networks(&config.gateway.addresses, &at_version[0].networks)
+                .into_iter()
+                .chain(DialOut::unresolved_names(&served.networks))
+                .collect();
+        let mut message = format!(
+            "Network {} has no IP on this pod, or its NetworkAttachmentDefinition could \
+             not be read, so no listener of this Gateway is bound; check the \
+             NetworkAttachmentDefinition and the pod's network attachment",
+            unresolved.join(", ")
+        );
+        if let Some(why) = unheld.message() {
+            message.push_str(&format!(". Not bound: {why}"));
         }
+        GatewayCondition::failed("AddressNotUsable", message)
     } else if unheld.none_held() {
-        GatewayCondition {
-            ok: false,
-            reason: "AddressNotAssigned".to_string(),
-            message: format!(
-                "No address of this Gateway is held: {}",
-                unheld.message().unwrap_or_default()
-            ),
-        }
+        let why = unheld.message().unwrap_or_default();
+        GatewayCondition::failed(
+            "AddressNotAssigned",
+            format!("No address of this Gateway is held: {why}"),
+        )
     } else if all_bound {
         GatewayCondition::ok("Programmed", "Programmed")
     } else {
@@ -982,21 +957,6 @@ mod tests {
         ("IPAddress".into(), value.into())
     }
 
-    /// Every observedGeneration in `v`.
-    fn generations(v: &Value) -> Vec<i64> {
-        match v {
-            Value::Object(map) => map
-                .iter()
-                .flat_map(|(k, v)| match (k.as_str(), v.as_i64()) {
-                    ("observedGeneration", Some(g)) => vec![g],
-                    _ => generations(v),
-                })
-                .collect(),
-            Value::Array(items) => items.iter().flat_map(generations).collect(),
-            _ => vec![],
-        }
-    }
-
     /// `gw` as the store holds it after `desired` was written.
     fn written(gw: &Gateway, desired: &Value) -> Gateway {
         let mut stored = gw.clone();
@@ -1041,7 +1001,7 @@ mod tests {
         assert_eq!(programmed_of(&out.desired)["status"], "True");
         assert_eq!(listener_programmed(&out.desired)["status"], "True");
         assert_eq!(addresses(&out.desired), [ip("10.0.0.5")]);
-        let g = generations(&out.desired);
+        let g = testkit::observed_generations(&out.desired);
         assert!(!g.is_empty() && g.iter().all(|g| *g == 3), "{g:?}");
     }
 

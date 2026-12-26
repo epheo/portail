@@ -218,7 +218,7 @@ fn accept_plain_json(
 /// Streaming lists are far lighter on the apiserver under that load. Requires
 /// server WatchList support (k8s >= 1.27; default-on >= 1.30).
 pub(super) fn create_reflector<K>(
-    api: Api<K>,
+    client: &Client,
     listings: &Listings,
 ) -> (Store<K>, BoxedReflectorStream<K>)
 where
@@ -231,7 +231,8 @@ where
         + 'static,
     K::DynamicType: Default + Eq + std::hash::Hash + Clone,
 {
-    create_reflector_with_config(api, watcher::Config::default().streaming_lists(), listings)
+    let config = watcher::Config::default().streaming_lists();
+    create_reflector_with_config(Api::all(client.clone()), config, listings)
 }
 
 /// Like `create_reflector`, for a CRD that may not be installed or
@@ -242,7 +243,6 @@ where
 /// after startup is watched without a restart. A discovery that fails says
 /// neither: it is retried, never taken as an answer.
 pub(super) fn create_optional_reflector<K>(
-    api: Api<K>,
     client: &Client,
     pending: &Arc<PendingWatches>,
     listings: &Listings,
@@ -263,6 +263,7 @@ where
         plural: K::plural(&dt).into_owned(),
         kind: K::kind(&dt).into_owned(),
     };
+    let api = Api::all(client.clone());
     let tracker = listings.track(&watch.kind, true);
     let writer = reflector::store::Writer::default();
     let reader = writer.as_reader();
@@ -654,7 +655,7 @@ pub(super) fn drop_unread_metadata<K: kube::Resource>(obj: &mut K) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::testkit::{self, apply, MockApi, CONTROLLER};
+    use super::super::testkit::{self, apply, settle, MockApi, CONTROLLER};
     use super::*;
     use gateway_api::experimental::tcproutes::v1::TcpRoute;
 
@@ -854,14 +855,6 @@ mod tests {
 
     const RECHECK: Duration = Duration::from_secs(super::super::RESYNC_SECS);
 
-    /// Lets in-process requests and the tasks they wake run to completion
-    /// without moving the paused clock.
-    async fn settle() {
-        for _ in 0..100 {
-            tokio::task::yield_now().await;
-        }
-    }
-
     fn status(code: u16, reason: &str) -> serde_json::Value {
         serde_json::json!({
             "kind": "Status", "apiVersion": "v1", "status": "Failure",
@@ -875,13 +868,8 @@ mod tests {
         pending: &Arc<PendingWatches>,
         listings: &Listings,
     ) -> (Store<TcpRoute>, tokio::task::JoinHandle<()>) {
-        let client = api.client();
-        let (store, stream) = create_optional_reflector(
-            Api::<TcpRoute>::all(client.clone()),
-            &client,
-            pending,
-            listings,
-        );
+        let (store, stream) =
+            create_optional_reflector::<TcpRoute>(&api.client(), pending, listings);
         (store, tokio::spawn(stream.for_each(|_| async {})))
     }
 
@@ -1019,7 +1007,7 @@ mod tests {
             status(403, "Forbidden"),
         );
         let listings = Listings::default();
-        let (_store, stream) = create_reflector(Api::<HttpRoute>::all(api.client()), &listings);
+        let (_store, stream) = create_reflector::<HttpRoute>(&api.client(), &listings);
         let driver = tokio::spawn(stream.for_each(|_| async {}));
         settle().await;
         assert!(!listings.is_synced());
@@ -1064,7 +1052,7 @@ mod tests {
         api.reply_to(httproutes, 403, status(403, "Forbidden"));
         discovery_serves(&api, Bundle::WithoutTcpRoutes);
         let listings = Listings::default();
-        let (_routes, stream) = create_reflector(Api::<HttpRoute>::all(api.client()), &listings);
+        let (_routes, stream) = create_reflector::<HttpRoute>(&api.client(), &listings);
         let http = tokio::spawn(stream.for_each(|_| async {}));
         let (_tcp, tcp) = tcproutes(&api, &Arc::default(), &listings);
         settle().await;

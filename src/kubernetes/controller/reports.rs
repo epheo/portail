@@ -9,6 +9,7 @@ use std::sync::{Mutex, MutexGuard};
 use futures::channel::mpsc;
 use tokio::time::{Duration, Instant};
 
+use super::wakes::Wakes;
 use crate::sync::{GatewayKey, InstanceReport, HOLD};
 
 /// A data-plane instance: the uid of the pod its token is bound to.
@@ -32,21 +33,10 @@ struct Entry {
 /// within a hold: an instance silent for two holds is gone.
 pub(super) const LIVENESS: Duration = Duration::from_secs(2 * HOLD.as_secs());
 
+#[derive(Default)]
 pub(crate) struct ReportStore {
     gateways: Mutex<HashMap<GatewayKey, HashMap<InstanceId, Entry>>>,
-    triggers: mpsc::UnboundedSender<Trigger>,
-    receiver: Mutex<Option<mpsc::UnboundedReceiver<Trigger>>>,
-}
-
-impl Default for ReportStore {
-    fn default() -> Self {
-        let (triggers, receiver) = mpsc::unbounded();
-        Self {
-            gateways: Mutex::default(),
-            triggers,
-            receiver: Mutex::new(Some(receiver)),
-        }
-    }
+    triggers: Wakes<Trigger>,
 }
 
 impl ReportStore {
@@ -77,7 +67,7 @@ impl ReportStore {
             return;
         }
         let dns_moved = previous.is_some_and(|p| p.report.dns_epoch != report.dns_epoch);
-        let _ = self.triggers.unbounded_send(Trigger {
+        self.triggers.send(Trigger {
             gateway: gateway.clone(),
             dns_moved,
         });
@@ -177,10 +167,7 @@ impl ReportStore {
 
     /// Every report change from here on. Taken once, by the controller.
     pub(crate) fn triggers(&self) -> Option<mpsc::UnboundedReceiver<Trigger>> {
-        self.receiver
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
+        self.triggers.take()
     }
 }
 

@@ -45,7 +45,9 @@ use crate::sync::{sha256_hex, Transport};
 
 pub(crate) use render::ControllerEndpoint;
 
-/// What provisioning left for the snapshot and the status.
+/// What provisioning left for the snapshot and the status. By default
+/// nothing is provisioned: listeners bind their published ports.
+#[derive(Default)]
 pub(crate) struct Provisioned {
     /// The port bound per (transport, published port) where a Service maps
     /// one onto the other: the snapshot listener's `targetPort`.
@@ -56,14 +58,6 @@ pub(crate) struct Provisioned {
 }
 
 impl Provisioned {
-    /// Nothing provisioned: listeners bind their published ports.
-    pub(crate) fn unmanaged() -> Self {
-        Self {
-            bound_ports: BTreeMap::new(),
-            problem: None,
-        }
-    }
-
     /// Give `config`'s listeners their bound ports.
     pub(crate) fn stamp(&self, config: &mut PortailConfig) {
         for l in &mut config.gateway.listeners {
@@ -650,7 +644,7 @@ pub(crate) async fn reconcile(
     let result = if unmanaged {
         delete_all_but(ctx, gateway, &[])
             .await
-            .map(|()| Provisioned::unmanaged())
+            .map(|()| Provisioned::default())
     } else {
         provision(ctx, gateway, params).await
     };
@@ -936,6 +930,13 @@ mod tests {
 
     const NS: &str = "default";
     const NAME: &str = "portail-gw";
+    /// What [`own_all`] caches, by uid.
+    const OWNED: [(Kind, &str); 4] = [
+        (Kind::ServiceAccount, "sa-uid"),
+        (Kind::Deployment, "deployment-uid"),
+        (Kind::Service, "service-uid"),
+        (Kind::PodDisruptionBudget, "pdb-uid"),
+    ];
 
     fn path(kind: Kind, name: &str) -> String {
         let plural = match kind {
@@ -1172,12 +1173,7 @@ mod tests {
         let mut cluster = TestCluster::default();
         own_all(&mut cluster);
         let ctx = cluster.ctx(api.client());
-        for (kind, uid) in [
-            (Kind::ServiceAccount, "sa-uid"),
-            (Kind::Deployment, "deployment-uid"),
-            (Kind::Service, "service-uid"),
-            (Kind::PodDisruptionBudget, "pdb-uid"),
-        ] {
+        for (kind, uid) in OWNED {
             answer(&api, kind, uid, "1", None);
         }
         reconcile(&ctx, &gateway(), &params(1, ServiceType::LoadBalancer)).await;
@@ -1216,14 +1212,9 @@ mod tests {
         let mut cluster = TestCluster::default();
         own_all(&mut cluster);
         let ctx = cluster.ctx(api.client());
-        for (kind, uid) in [
-            (Kind::ServiceAccount, "sa-uid"),
-            (Kind::Deployment, "deployment-uid"),
-            (Kind::Service, "service-uid"),
-        ] {
+        for (kind, uid) in OWNED {
             answer(&api, kind, uid, "1", None);
         }
-        answer(&api, Kind::PodDisruptionBudget, "pdb-uid", "1", None);
         let gw = gateway();
         let p = params(2, ServiceType::LoadBalancer);
         reconcile(&ctx, &gw, &p).await;
@@ -1378,10 +1369,9 @@ mod tests {
         let mut cluster = TestCluster::default();
         own_all(&mut cluster);
         let ctx = cluster.ctx(api.client());
-        answer(&api, Kind::ServiceAccount, "sa-uid", "1", None);
-        answer(&api, Kind::Deployment, "deployment-uid", "1", None);
-        answer(&api, Kind::Service, "service-uid", "1", None);
-        answer(&api, Kind::PodDisruptionBudget, "pdb-uid", "1", None);
+        for (kind, uid) in OWNED {
+            answer(&api, kind, uid, "1", None);
+        }
         let provisioned = reconcile(&ctx, &gateway(), &params(1, ServiceType::None)).await;
         assert!(
             provisioned.bound_ports.is_empty(),
@@ -1403,12 +1393,7 @@ mod tests {
         let mut cluster = TestCluster::default();
         own_all(&mut cluster);
         let ctx = cluster.ctx(api.client());
-        for (kind, uid) in [
-            (Kind::ServiceAccount, "sa-uid"),
-            (Kind::Deployment, "deployment-uid"),
-            (Kind::Service, "service-uid"),
-            (Kind::PodDisruptionBudget, "pdb-uid"),
-        ] {
+        for (kind, uid) in OWNED {
             answer(&api, kind, uid, "1", None);
         }
         reconcile(&ctx, &gateway(), &params(1, ServiceType::LoadBalancer)).await;
@@ -1446,12 +1431,7 @@ mod tests {
         elsewhere.namespace = Some("elsewhere".into());
         apply(&mut cluster.pdbs, partial(elsewhere));
         let ctx = cluster.ctx(api.client());
-        for kind in [
-            Kind::ServiceAccount,
-            Kind::Deployment,
-            Kind::Service,
-            Kind::PodDisruptionBudget,
-        ] {
+        for (kind, _) in OWNED {
             answer(&api, kind, "x", "1", None);
         }
         let mut unmanaged = params(1, ServiceType::LoadBalancer);
@@ -1484,12 +1464,7 @@ mod tests {
         let mut cluster = TestCluster::default();
         own_all(&mut cluster);
         let ctx = cluster.ctx(api.client());
-        for kind in [
-            Kind::ServiceAccount,
-            Kind::Deployment,
-            Kind::Service,
-            Kind::PodDisruptionBudget,
-        ] {
+        for (kind, _) in OWNED {
             answer(&api, kind, "x", "1", None);
         }
         release(&ctx, &gateway()).await.unwrap();
@@ -1534,17 +1509,9 @@ mod tests {
         let served = ctx.hub.current(&testkit::key(&gw)).unwrap().version.clone();
 
         own_all(&mut cluster);
-        let mut broken = gw.clone();
+        let mut broken = testkit::with_parameters(gw.clone(), "absent");
         broken.metadata.generation = Some(2);
         broken.spec.listeners[0].port = 81;
-        broken.spec.infrastructure = Some(gateway_api::gateways::GatewayInfrastructure {
-            parameters_ref: Some(gateway_api::gateways::GatewayInfrastructureParametersRef {
-                group: "portail.epheo.eu".into(),
-                kind: "GatewayParameters".into(),
-                name: "absent".into(),
-            }),
-            ..Default::default()
-        });
         apply(&mut cluster.gateways, broken.clone());
         api.clear();
         let Step::Continue(pass) = publish(&broken, &ctx).await else {
@@ -1560,13 +1527,7 @@ mod tests {
             .iter()
             .all(|(method, path)| method == "PATCH" && path.ends_with("/gateways/gw/status")));
         let patch = api.status_patch("gateways", "gw").unwrap();
-        let accepted = patch["status"]["conditions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["type"] == "Accepted")
-            .unwrap()
-            .clone();
+        let accepted = testkit::condition(&patch["status"], "Accepted");
         assert_eq!(accepted["reason"], "InvalidParameters", "{accepted}");
     }
 
@@ -1584,12 +1545,7 @@ mod tests {
         let gw = gateway();
         apply(&mut cluster.gateways, gw.clone());
         let ctx = cluster.ctx(api.client());
-        for kind in [
-            Kind::ServiceAccount,
-            Kind::Deployment,
-            Kind::Service,
-            Kind::PodDisruptionBudget,
-        ] {
+        for (kind, _) in OWNED {
             answer(&api, kind, "x", "1", None);
         }
         let Step::Done(_) = publish(&gw, &ctx).await else {
@@ -1885,13 +1841,7 @@ mod tests {
         assert_eq!(snapshot.config.gateway.listeners[0].target_port, None);
         finish(&gw, &ctx, *pass).await.unwrap();
         let patch = api.status_patch("gateways", "gw").unwrap();
-        let programmed = patch["status"]["conditions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["type"] == "Programmed")
-            .unwrap()
-            .clone();
+        let programmed = testkit::condition(&patch["status"], "Programmed");
         assert_eq!(programmed["status"], "False", "{programmed}");
         assert_eq!(programmed["reason"], "Invalid", "{programmed}");
         assert_eq!(

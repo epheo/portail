@@ -69,7 +69,7 @@ const MAX_HEAD: usize = 32 * 1024;
 /// replaces its poll: room for 512 data-plane pods per controller, each
 /// connection at most its read buffer and a TLS record or two, about
 /// 64 MiB in all.
-const MAX_CONNECTIONS: usize = 1024;
+pub(super) const MAX_CONNECTIONS: usize = 1024;
 /// The TLS handshake, the request head and the body each, and a response
 /// write that makes no progress: in-cluster they take milliseconds; 5s
 /// absorbs a loaded node and frees a stalled peer's connection in a sixth
@@ -99,29 +99,8 @@ impl SyncServer {
     /// `per_peer`: the open connections one peer IP may hold
     /// (`--sync-peer-connections`); `per_gateway`: the polls each Gateway's
     /// data planes are sure of (`--sync-gateway-polls`).
-    pub(crate) fn new(
-        ctx: Arc<ControllerCtx>,
-        auth: Authenticator,
-        signer: ServingKey,
-        lapses: Arc<Lapses>,
-        shutdown: CancellationToken,
-        per_peer: usize,
-        per_gateway: usize,
-    ) -> Arc<Self> {
-        Self::with_connections(
-            ctx,
-            auth,
-            signer,
-            lapses,
-            shutdown,
-            MAX_CONNECTIONS,
-            per_peer,
-            per_gateway,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
-    fn with_connections(
+    pub(crate) fn new(
         ctx: Arc<ControllerCtx>,
         auth: Authenticator,
         signer: ServingKey,
@@ -934,7 +913,9 @@ mod tests {
         authenticator, gateway_token, peer, review, token_of, PEER, REVIEWS, SA_UID,
     };
     use super::super::auth::METRICS_SERIAL;
-    use super::super::testkit::{self, apply, gateway_class, MockApi, TestCluster, CONTROLLER};
+    use super::super::testkit::{
+        self, apply, gateway_class, settle, MockApi, TestCluster, CONTROLLER,
+    };
     use super::*;
     use crate::cli::{DEFAULT_SYNC_GATEWAY_POLLS, DEFAULT_SYNC_PEER_CONNECTIONS};
     use crate::config::PortailConfig;
@@ -946,6 +927,23 @@ mod tests {
     use std::task::{Context, Poll};
 
     const SA: &str = "system:serviceaccount:default:portail-gw";
+
+    /// TokenReview accepts tokens from now on, as `pod` of `account`.
+    fn reviewed_as(api: &MockApi, account: &str, pod: &str) {
+        let user = format!("system:serviceaccount:default:{account}");
+        api.reply_to(REVIEWS, 201, review(true, &user, Some(pod)));
+    }
+
+    /// `server` on a port of its own.
+    async fn listening(
+        server: Arc<SyncServer>,
+        ca: &super::super::ca::ControllerCa,
+    ) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(server, ca.server_config(), listener));
+        addr
+    }
 
     struct Fixture {
         api: MockApi,
@@ -974,7 +972,7 @@ mod tests {
     async fn fixture_holding(edit: impl FnOnce(&mut ControllerCtx), per_gateway: usize) -> Fixture {
         let serial = METRICS_SERIAL.lock().await;
         let api = MockApi::default();
-        api.reply_to(REVIEWS, 201, review(true, SA, Some("pod-1")));
+        reviewed_as(&api, "portail-gw", "pod-1");
         let mut cluster = TestCluster::default();
         apply(
             &mut cluster.gateway_classes,
@@ -998,6 +996,7 @@ mod tests {
             ca.serving_key(),
             lapses,
             shutdown.clone(),
+            MAX_CONNECTIONS,
             DEFAULT_SYNC_PEER_CONNECTIONS,
             per_gateway,
         );
@@ -1037,6 +1036,20 @@ mod tests {
             let version = snapshot.version.clone();
             assert!(self.ctx.hub.publish(snapshot));
             version
+        }
+
+        /// Another server over this state, with these connection caps.
+        fn capped(&self, connections: usize, per_peer: usize) -> Arc<SyncServer> {
+            SyncServer::new(
+                self.ctx.clone(),
+                authenticator(self.api.client(), &self.serial),
+                signer(),
+                Lapses::new().0,
+                self.shutdown.clone(),
+                connections,
+                per_peer,
+                DEFAULT_SYNC_GATEWAY_POLLS,
+            )
         }
 
         async fn sync(&self, request: Request<Full<Bytes>>) -> Response<Full<Bytes>> {
@@ -1181,15 +1194,7 @@ mod tests {
     async fn a_gateway_not_ours_gets_no_slot() {
         let mut f = fixture().await;
         let ghost = GatewayKey::new("default", "ghost");
-        f.api.reply_to(
-            REVIEWS,
-            201,
-            review(
-                true,
-                "system:serviceaccount:default:portail-ghost",
-                Some("pod-9"),
-            ),
-        );
+        reviewed_as(&f.api, "portail-ghost", "pod-9");
         let response = f
             .sync(post(
                 Some(&gateway_token("default", "ghost", 0)),
@@ -1200,8 +1205,7 @@ mod tests {
         assert!(!f.ctx.hub.remove(&ghost), "no slot was created");
         assert!(f.ctx.reports.live(&ghost).is_empty(), "no report recorded");
 
-        f.api
-            .reply_to(REVIEWS, 201, review(true, SA, Some("pod-1")));
+        reviewed_as(&f.api, "portail-gw", "pod-1");
         assert_eq!(f.sync(poll("")).await.status(), StatusCode::NO_CONTENT);
         assert!(f.ctx.hub.remove(&key()));
         let mut other = testkit::gateway("gw", 1);
@@ -1249,15 +1253,7 @@ mod tests {
         );
         assert_eq!(f.reviews(), 1);
 
-        f.api.reply_to(
-            REVIEWS,
-            201,
-            review(
-                true,
-                "system:serviceaccount:default:portail-ghost",
-                Some("pod-9"),
-            ),
-        );
+        reviewed_as(&f.api, "portail-ghost", "pod-9");
         let own = post(
             Some(&gateway_token("default", "ghost", 1)),
             &body(&ghost, "", None),
@@ -1272,8 +1268,7 @@ mod tests {
             gateway_class("theirs", "example.com/other"),
         );
         apply(&mut f.cluster.gateways, theirs);
-        f.api
-            .reply_to(REVIEWS, 201, review(true, SA, Some("pod-1")));
+        reviewed_as(&f.api, "portail-gw", "pod-1");
         assert_eq!(f.sync(poll("")).await.status(), StatusCode::NOT_FOUND);
     }
 
@@ -1297,8 +1292,7 @@ mod tests {
             .gateways
             .apply_watcher_event(&kube::runtime::watcher::Event::Delete(gw.clone()));
         super::super::reconcile::forget_deleted_gateways(&p.ctx);
-        p.api
-            .reply_to(REVIEWS, 201, review(true, SA, Some("pod-1")));
+        reviewed_as(&p.api, "portail-gw", "pod-1");
         let ca = super::super::ca::ControllerCa::generated_for_localhost();
         let restarted = SyncServer::new(
             p.ctx.clone(),
@@ -1306,12 +1300,11 @@ mod tests {
             ca.serving_key(),
             Lapses::new().0,
             CancellationToken::new(),
+            MAX_CONNECTIONS,
             DEFAULT_SYNC_PEER_CONNECTIONS,
             DEFAULT_SYNC_GATEWAY_POLLS,
         );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(serve(restarted, ca.server_config(), listener));
+        let port = listening(restarted, &ca).await.port();
 
         let token = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(token.path(), gateway_token("default", "gw", 0)).unwrap();
@@ -1385,15 +1378,7 @@ mod tests {
             .is_err());
 
         let ghost = GatewayKey::new("default", "ghost");
-        f.api.reply_to(
-            REVIEWS,
-            201,
-            review(
-                true,
-                "system:serviceaccount:default:portail-ghost",
-                Some("pod-9"),
-            ),
-        );
+        reviewed_as(&f.api, "portail-ghost", "pod-9");
         let (status, headers, gone) = answer(
             f.sync(post(
                 Some(&gateway_token("default", "ghost", 0)),
@@ -1574,15 +1559,10 @@ mod tests {
 
         let mut again = testkit::gateway("gw", 1);
         again.metadata.uid = Some("gw-uid-2".into());
-        again.spec.infrastructure = Some(gateway_api::gateways::GatewayInfrastructure {
-            parameters_ref: Some(gateway_api::gateways::GatewayInfrastructureParametersRef {
-                group: "portail.epheo.eu".into(),
-                kind: "GatewayParameters".into(),
-                name: "missing".into(),
-            }),
-            ..Default::default()
-        });
-        apply(&mut f.cluster.gateways, again);
+        apply(
+            &mut f.cluster.gateways,
+            testkit::with_parameters(again, "missing"),
+        );
         let fresh = gateway_token("default", "gw", 1);
         for token in [&cached, &fresh] {
             let answer = f.sync(post(Some(token), &body(&key(), "", None))).await;
@@ -1619,24 +1599,9 @@ mod tests {
                     SA_UID,
                 ),
             ));
-        let mut params = crate::kubernetes::crds::GatewayParameters::new(
-            "hand-written",
-            crate::kubernetes::crds::GatewayParametersSpec {
-                provisioning: Some(Provisioning::Unmanaged),
-                ..Default::default()
-            },
-        );
-        params.metadata.namespace = Some("default".into());
+        let params = testkit::parameters("default", "hand-written", "provisioning: Unmanaged");
         apply(&mut f.cluster.parameters, params);
-        let mut gw = testkit::gateway("gw", 1);
-        gw.spec.infrastructure = Some(gateway_api::gateways::GatewayInfrastructure {
-            parameters_ref: Some(gateway_api::gateways::GatewayInfrastructureParametersRef {
-                group: "portail.epheo.eu".into(),
-                kind: "GatewayParameters".into(),
-                name: "hand-written".into(),
-            }),
-            ..Default::default()
-        });
+        let gw = testkit::with_parameters(testkit::gateway("gw", 1), "hand-written");
         apply(&mut f.cluster.gateways, gw);
         let v1 = f.publish(1);
         let token = gateway_token("default", "gw", 0);
@@ -1846,15 +1811,7 @@ mod tests {
         assert_eq!(metrics::sync_auth_rejected(SyncAuthStage::Authz), authz + 2);
 
         let reviews = f.reviews();
-        f.api.reply_to(
-            REVIEWS,
-            201,
-            review(
-                true,
-                "system:serviceaccount:default:portail-web",
-                Some("pod-7"),
-            ),
-        );
+        reviewed_as(&f.api, "portail-web", "pod-7");
         let unknown = body(&GatewayKey::new("default", "web"), "", None);
         let response = f
             .sync(post(Some(&gateway_token("default", "web", 7)), &unknown))
@@ -1927,8 +1884,7 @@ mod tests {
         let serial = METRICS_SERIAL.lock().await;
         use super::super::reconcile::{finish, publish, Step};
         let mut p = testkit::Pipeline::new();
-        p.api
-            .reply_to(REVIEWS, 201, review(true, SA, Some("pod-1")));
+        reviewed_as(&p.api, "portail-gw", "pod-1");
         let gw = testkit::gateway("gw", 1);
         apply(&mut p.cluster.gateways, gw.clone());
         let (lapses, mut wakes) = Lapses::new();
@@ -1938,6 +1894,7 @@ mod tests {
             signer(),
             lapses,
             CancellationToken::new(),
+            MAX_CONNECTIONS,
             DEFAULT_SYNC_PEER_CONNECTIONS,
             DEFAULT_SYNC_GATEWAY_POLLS,
         );
@@ -1954,13 +1911,7 @@ mod tests {
         };
         let programmed = |p: &testkit::Pipeline| {
             let written = p.api.status_patch("gateways", "gw").unwrap();
-            written["status"]["conditions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|c| c["type"] == "Programmed")
-                .unwrap()
-                .clone()
+            testkit::condition(&written["status"], "Programmed")
         };
 
         pass(&p, gw.clone()).await;
@@ -2042,6 +1993,7 @@ mod tests {
             signer(),
             Lapses::new().0,
             CancellationToken::new(),
+            MAX_CONNECTIONS,
             DEFAULT_SYNC_PEER_CONNECTIONS,
             DEFAULT_SYNC_GATEWAY_POLLS,
         );
@@ -2083,25 +2035,13 @@ mod tests {
     /// the Service name, and held polls end 503 on shutdown.
     #[tokio::test]
     async fn serves_over_tls_to_a_client_trusting_the_ca() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let ns = super::super::auth::testing::NS;
-        let ca = super::super::ca::ControllerCa::generated(ns, "portail-controller");
+        let (ca, connector, name) = tls_client();
         let f = fixture().await;
         let v1 = f.publish(1);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let serving = tokio::spawn(serve(f.server.clone(), ca.server_config(), listener));
 
-        let mut roots = rustls::RootCertStore::empty();
-        let der =
-            rustls::pki_types::pem::PemObject::from_pem_slice(ca.ca_pem().as_bytes()).unwrap();
-        roots.add(der).unwrap();
-        let config = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-        let name = rustls::pki_types::ServerName::try_from(format!("portail-controller.{ns}.svc"))
-            .unwrap();
         let tcp = TcpStream::connect(addr).await.unwrap();
         let tls = connector.connect(name, tcp).await.unwrap();
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
@@ -2123,12 +2063,10 @@ mod tests {
 
         let wrong =
             rustls::pki_types::ServerName::try_from("portail-controller.other.svc").unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         // A fixture holds METRICS_SERIAL: one at a time.
         drop(f);
         let g = fixture().await;
-        tokio::spawn(serve(g.server.clone(), ca.server_config(), listener));
+        let addr = listening(g.server.clone(), &ca).await;
         let tcp = TcpStream::connect(addr).await.unwrap();
         assert!(connector.connect(wrong, tcp).await.is_err());
         g.shutdown.cancel();
@@ -2140,9 +2078,7 @@ mod tests {
     async fn a_tls_1_2_client_is_served() {
         let (ca, _, name) = tls_client();
         let f = fixture().await;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(serve(f.server.clone(), ca.server_config(), listener));
+        let addr = listening(f.server.clone(), &ca).await;
         let mut roots = rustls::RootCertStore::empty();
         roots
             .add(rustls::pki_types::pem::PemObject::from_pem_slice(ca.ca_pem().as_bytes()).unwrap())
@@ -2297,8 +2233,7 @@ mod tests {
             .map(|n| gateway_token("default", "gw", n))
             .collect();
         for (n, token) in tokens.iter().enumerate() {
-            f.api
-                .reply_to(REVIEWS, 201, review(true, SA, Some(&format!("pod-{n}"))));
+            reviewed_as(&f.api, "portail-gw", &format!("pod-{n}"));
             let reviewed = post(Some(token), &body(&key(), "", None));
             let pod = peer(n as u32);
             assert_eq!(
@@ -2318,9 +2253,7 @@ mod tests {
                 tokio::spawn(async move { server.handle(request, PEER).await })
             })
             .collect();
-        for _ in 0..100 {
-            tokio::task::yield_now().await;
-        }
+        settle().await;
         let last = post(Some(&tokens[MAX_BODY_READS]), &body(&key(), "", None));
         let over = f.sync(last).await;
         assert_eq!(over.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -2338,19 +2271,7 @@ mod tests {
     async fn connections_over_the_cap_wait_to_be_accepted() {
         let (ca, connector, name) = tls_client();
         let f = fixture().await;
-        let server = SyncServer::with_connections(
-            f.ctx.clone(),
-            authenticator(f.api.client(), &f.serial),
-            signer(),
-            Lapses::new().0,
-            f.shutdown.clone(),
-            1,
-            DEFAULT_SYNC_PEER_CONNECTIONS,
-            DEFAULT_SYNC_GATEWAY_POLLS,
-        );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(serve(server, ca.server_config(), listener));
+        let addr = listening(f.capped(1, DEFAULT_SYNC_PEER_CONNECTIONS), &ca).await;
 
         let holder = TcpStream::connect(addr).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2376,9 +2297,7 @@ mod tests {
     async fn a_request_head_over_32_kib_is_refused() {
         let (ca, connector, name) = tls_client();
         let f = fixture().await;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(serve(f.server.clone(), ca.server_config(), listener));
+        let addr = listening(f.server.clone(), &ca).await;
         let tcp = TcpStream::connect(addr).await.unwrap();
         let tls = connector.connect(name, tcp).await.unwrap();
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
@@ -2400,9 +2319,7 @@ mod tests {
     async fn a_silent_peer_is_dropped_in_5s() {
         let (ca, _, _) = tls_client();
         let f = fixture().await;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(serve(f.server.clone(), ca.server_config(), listener));
+        let addr = listening(f.server.clone(), &ca).await;
         let mut silent = TcpStream::connect(addr).await.unwrap();
         let started = Instant::now();
         use tokio::io::AsyncReadExt;
@@ -2446,19 +2363,7 @@ mod tests {
     async fn one_peer_holds_its_share_of_connections() {
         let (ca, connector, name) = tls_client();
         let f = fixture().await;
-        let server = SyncServer::with_connections(
-            f.ctx.clone(),
-            authenticator(f.api.client(), &f.serial),
-            signer(),
-            Lapses::new().0,
-            f.shutdown.clone(),
-            MAX_CONNECTIONS,
-            1,
-            DEFAULT_SYNC_GATEWAY_POLLS,
-        );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(serve(server, ca.server_config(), listener));
+        let addr = listening(f.capped(MAX_CONNECTIONS, 1), &ca).await;
 
         let holder = TcpStream::connect(addr).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2527,19 +2432,7 @@ mod tests {
         });
         snapshot.version = "big".into();
         assert!(f.ctx.hub.publish(snapshot));
-        let server = SyncServer::with_connections(
-            f.ctx.clone(),
-            authenticator(f.api.client(), &f.serial),
-            signer(),
-            Lapses::new().0,
-            f.shutdown.clone(),
-            1,
-            DEFAULT_SYNC_PEER_CONNECTIONS,
-            DEFAULT_SYNC_GATEWAY_POLLS,
-        );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(serve(server, ca.server_config(), listener));
+        let addr = listening(f.capped(1, DEFAULT_SYNC_PEER_CONNECTIONS), &ca).await;
 
         let tcp = TcpStream::connect(addr).await.unwrap();
         let mut tls = connector.connect(name.clone(), tcp).await.unwrap();
@@ -2586,14 +2479,11 @@ mod tests {
                 tokio::spawn(async move { server.handle(request, peer(n)).await })
             })
             .collect();
-        for _ in 0..100 {
-            tokio::task::yield_now().await;
-        }
+        settle().await;
         let refused = stalled.iter().filter(|s| s.is_finished()).count();
         assert_eq!(refused, MAX_BODY_READS - 1, "all but one answered at once");
 
-        f.api
-            .reply_to(REVIEWS, 201, review(true, SA, Some("pod-2")));
+        reviewed_as(&f.api, "portail-gw", "pod-2");
         let other = post(
             Some(&gateway_token("default", "gw", 1)),
             &body(&key(), "", None),
@@ -2609,8 +2499,7 @@ mod tests {
         let v1 = f.publish(1);
         let pods = 0..=MAX_BODY_READS as u32;
         for n in pods.clone() {
-            f.api
-                .reply_to(REVIEWS, 201, review(true, SA, Some(&format!("pod-{n}"))));
+            reviewed_as(&f.api, "portail-gw", &format!("pod-{n}"));
             let reviewed = post(
                 Some(&gateway_token("default", "gw", n)),
                 &body(&key(), "", None),
@@ -2630,9 +2519,7 @@ mod tests {
                 tokio::spawn(async move { server.handle(request, peer(n)).await })
             })
             .collect();
-        for _ in 0..100 {
-            tokio::task::yield_now().await;
-        }
+        settle().await;
         assert!(held.iter().all(|h| !h.is_finished()), "every poll holds");
         let v2 = f.publish(2);
         for poll in held {
@@ -2642,8 +2529,7 @@ mod tests {
 
     /// Pod `n` of Gateway `default/gw`, reviewed and served `v1` once.
     async fn polled(f: &Fixture, n: u32, v1: &str) {
-        f.api
-            .reply_to(REVIEWS, 201, review(true, SA, Some(&format!("pod-{n}"))));
+        reviewed_as(&f.api, "portail-gw", &format!("pod-{n}"));
         let first = post(
             Some(&gateway_token("default", "gw", n)),
             &body(&key(), "", None),
@@ -2662,12 +2548,6 @@ mod tests {
         );
         let server = f.server.clone();
         tokio::spawn(async move { server.handle(request, peer(n)).await })
-    }
-
-    async fn settle() {
-        for _ in 0..100 {
-            tokio::task::yield_now().await;
-        }
     }
 
     /// Past its share a Gateway takes from the spare, and never what other
