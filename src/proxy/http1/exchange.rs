@@ -761,9 +761,8 @@ fn build_outgoing_headers(
 const COMBINE_MAX: usize = 16 * 1024;
 
 /// Write `scratch` plus `tail`. Small tails are appended to the
-/// scratch so the common case stays one write; the scratch is truncated back
-/// afterwards — on error too — so callers can reuse the kept
-/// prefix (pool-retry resend, response scratch).
+/// scratch so the common case stays one write; the scratch is truncated
+/// back, on error too, so callers can reuse the kept prefix.
 async fn write_with_tail(conn: &mut Connection, scratch: &mut Vec<u8>, tail: &[u8]) -> Result<()> {
     if tail.len() <= COMBINE_MAX {
         let keep_len = scratch.len();
@@ -783,13 +782,10 @@ async fn write_with_tail(conn: &mut Connection, scratch: &mut Vec<u8>, tail: &[u
 /// bytes beyond it belong to a pipelined next request and never reach the
 /// backend).
 ///
-/// Retry contract: if the conn came from the pool AND the send errors, we
-/// retry once on a fresh conn. SAFE — `relay_request_body` hasn't been
-/// called, so no client body bytes have been consumed yet, and no client
-/// write has happened either. The scratch and `body` still hold exactly
-/// what must be sent; the original send's bytes went into a dead pipe, so
-/// no backend observed them. The retry is unconditionally safe regardless
-/// of HTTP method.
+/// A send that fails on a pooled connection is made again, once, on a fresh
+/// one, whatever the method: the bytes went into a dead pipe, no backend saw
+/// them, and the scratch and `body` still hold them all. A failure on the
+/// fresh one is the backend's.
 ///
 /// `held` is the connection to send on and whether the pool gave it; without
 /// one the request goes out on a fresh connection.

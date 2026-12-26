@@ -37,10 +37,9 @@ use crate::proxy::upstream::tls::Verify;
 /// Client TLS connector that skips certificate verification.
 /// Backend services in k8s typically use self-signed certs.
 ///
-/// One per process, and one offering h2 by ALPN, built on the first TLS connect: it holds no config, and
-/// building it was most of a churned connection's allocations. Its session
-/// cache goes with it, so backend sessions resume across client connections,
-/// as the process-wide pool's already did.
+/// One per process and ALPN offer, built on the first TLS connect: building
+/// it was most of a churned connection's allocations. Its session cache goes
+/// with it, so backend sessions resume across client connections.
 fn tls_connector(h2: bool) -> &'static tokio_rustls::TlsConnector {
     static CONNECTORS: [OnceLock<tokio_rustls::TlsConnector>; 2] = [const { OnceLock::new() }; 2];
     CONNECTORS[usize::from(h2)].get_or_init(|| {
