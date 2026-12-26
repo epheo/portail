@@ -28,6 +28,21 @@ fn rule(path_type: PathMatchType, path: &str, backends: Vec<Backend>) -> HttpRou
     )
 }
 
+fn port_for(
+    rt: &RouteTable,
+    host: &str,
+    method: &str,
+    path: &str,
+    headers: &[u8],
+    query: &str,
+) -> u16 {
+    rt.find_http_route(host, method, path, headers, query, 0)
+        .unwrap()
+        .backends[0]
+        .socket_addr
+        .port()
+}
+
 // --- STRICT_DNS multi-A resolution + refresh comparison ---------------------
 // Tests stay hermetic: IP literals only, never the system resolver.
 
@@ -101,15 +116,12 @@ fn test_exact_path_matching() {
         rule(PathMatchType::Prefix, "/foo", vec![backend(8002)]),
     );
 
-    let r = rt
-        .find_http_route("example.com", "GET", "/foo", &[], "", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:8001".parse().unwrap());
+    assert_eq!(port_for(&rt, "example.com", "GET", "/foo", &[], ""), 8001);
 
-    let r = rt
-        .find_http_route("example.com", "GET", "/foo/bar", &[], "", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:8002".parse().unwrap());
+    assert_eq!(
+        port_for(&rt, "example.com", "GET", "/foo/bar", &[], ""),
+        8002
+    );
 }
 
 #[test]
@@ -124,15 +136,15 @@ fn test_wildcard_host_matching() {
         rule(PathMatchType::Prefix, "/", vec![backend(9002)]),
     );
 
-    let r = rt
-        .find_http_route("specific.example.com", "GET", "/", &[], "", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:9002".parse().unwrap());
+    assert_eq!(
+        port_for(&rt, "specific.example.com", "GET", "/", &[], ""),
+        9002
+    );
 
-    let r = rt
-        .find_http_route("other.example.com", "GET", "/", &[], "", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:9001".parse().unwrap());
+    assert_eq!(
+        port_for(&rt, "other.example.com", "GET", "/", &[], ""),
+        9001
+    );
 
     assert!(rt
         .find_http_route("example.org", "GET", "/", &[], "", 0)
@@ -162,15 +174,12 @@ fn test_header_matching() {
     );
 
     let headers = b"X-Env: canary\r\nAccept: */*\r\n";
-    let r = rt
-        .find_http_route("example.com", "GET", "/", headers, "", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:7001".parse().unwrap());
+    assert_eq!(port_for(&rt, "example.com", "GET", "/", headers, ""), 7001);
 
-    let r = rt
-        .find_http_route("example.com", "GET", "/", b"Accept: */*\r\n", "", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:7002".parse().unwrap());
+    assert_eq!(
+        port_for(&rt, "example.com", "GET", "/", b"Accept: */*\r\n", ""),
+        7002
+    );
 }
 
 #[test]
@@ -198,22 +207,19 @@ fn test_prefix_boundary_no_false_extension() {
     );
 
     // /foo/bar matches prefix /foo (boundary at /)
-    let r = rt
-        .find_http_route("example.com", "GET", "/foo/bar", &[], "", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:8001".parse().unwrap());
+    assert_eq!(
+        port_for(&rt, "example.com", "GET", "/foo/bar", &[], ""),
+        8001
+    );
 
     // /foobar must NOT match prefix /foo — falls through to /
-    let r = rt
-        .find_http_route("example.com", "GET", "/foobar", &[], "", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:8002".parse().unwrap());
+    assert_eq!(
+        port_for(&rt, "example.com", "GET", "/foobar", &[], ""),
+        8002
+    );
 
     // /foo exactly matches prefix /foo
-    let r = rt
-        .find_http_route("example.com", "GET", "/foo", &[], "", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:8001".parse().unwrap());
+    assert_eq!(port_for(&rt, "example.com", "GET", "/foo", &[], ""), 8001);
 }
 
 #[test]
@@ -229,16 +235,13 @@ fn test_prefix_boundary_trailing_slash() {
     );
 
     // /foo/bar matches prefix /foo/ (prefix ends with /)
-    let r = rt
-        .find_http_route("example.com", "GET", "/foo/bar", &[], "", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:8001".parse().unwrap());
+    assert_eq!(
+        port_for(&rt, "example.com", "GET", "/foo/bar", &[], ""),
+        8001
+    );
 
     // /foo/ matches prefix /foo/
-    let r = rt
-        .find_http_route("example.com", "GET", "/foo/", &[], "", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:8001".parse().unwrap());
+    assert_eq!(port_for(&rt, "example.com", "GET", "/foo/", &[], ""), 8001);
 }
 
 #[test]
@@ -246,30 +249,10 @@ fn test_weighted_backend() {
     let mut rt = RouteTable::new();
     rt.add_http_route(
         "test.com",
-        HttpRouteRule::new(
+        rule(
             PathMatchType::Prefix,
-            "/".to_string(),
-            vec![],
-            vec![],
-            vec![],
-            vec![
-                Backend {
-                    socket_addr: "127.0.0.1:8001".parse().unwrap(),
-                    weight: 3,
-                    filters: vec![],
-                    proto: crate::proxy::backend_pool::BackendProto::Plain,
-                    server_name: String::new(),
-                    action: BackendAction::Forward,
-                },
-                Backend {
-                    socket_addr: "127.0.0.1:8002".parse().unwrap(),
-                    weight: 1,
-                    filters: vec![],
-                    proto: crate::proxy::backend_pool::BackendProto::Plain,
-                    server_name: String::new(),
-                    action: BackendAction::Forward,
-                },
-            ],
+            "/",
+            vec![weighted(8001, 3), weighted(8002, 1)],
         ),
     );
     let r = rt
@@ -302,22 +285,13 @@ fn test_method_matching() {
     );
 
     // POST matches the method-constrained rule
-    let r = rt
-        .find_http_route("example.com", "POST", "/", &[], "", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:8001".parse().unwrap());
+    assert_eq!(port_for(&rt, "example.com", "POST", "/", &[], ""), 8001);
 
     // GET skips the method-constrained rule, hits fallback
-    let r = rt
-        .find_http_route("example.com", "GET", "/", &[], "", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:8002".parse().unwrap());
+    assert_eq!(port_for(&rt, "example.com", "GET", "/", &[], ""), 8002);
 
     // Case-insensitive
-    let r = rt
-        .find_http_route("example.com", "post", "/", &[], "", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:8001".parse().unwrap());
+    assert_eq!(port_for(&rt, "example.com", "post", "/", &[], ""), 8001);
 }
 
 #[test]
@@ -343,28 +317,25 @@ fn test_query_param_matching() {
     );
 
     // Matching query param
-    let r = rt
-        .find_http_route("example.com", "GET", "/", &[], "version=2", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:8001".parse().unwrap());
+    assert_eq!(
+        port_for(&rt, "example.com", "GET", "/", &[], "version=2"),
+        8001
+    );
 
     // Missing query param -> fallback
-    let r = rt
-        .find_http_route("example.com", "GET", "/", &[], "", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:8002".parse().unwrap());
+    assert_eq!(port_for(&rt, "example.com", "GET", "/", &[], ""), 8002);
 
     // Wrong value -> fallback
-    let r = rt
-        .find_http_route("example.com", "GET", "/", &[], "version=1", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:8002".parse().unwrap());
+    assert_eq!(
+        port_for(&rt, "example.com", "GET", "/", &[], "version=1"),
+        8002
+    );
 
     // Multiple params, one matches
-    let r = rt
-        .find_http_route("example.com", "GET", "/", &[], "foo=bar&version=2", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:8001".parse().unwrap());
+    assert_eq!(
+        port_for(&rt, "example.com", "GET", "/", &[], "foo=bar&version=2"),
+        8001
+    );
 }
 
 #[test]
@@ -396,16 +367,13 @@ fn test_multiple_query_params_and_logic() {
     );
 
     // Both params present
-    let r = rt
-        .find_http_route("example.com", "GET", "/", &[], "a=1&b=2", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:8001".parse().unwrap());
+    assert_eq!(
+        port_for(&rt, "example.com", "GET", "/", &[], "a=1&b=2"),
+        8001
+    );
 
     // Only one param -> fallback
-    let r = rt
-        .find_http_route("example.com", "GET", "/", &[], "a=1", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:8002".parse().unwrap());
+    assert_eq!(port_for(&rt, "example.com", "GET", "/", &[], "a=1"), 8002);
 }
 
 #[test]
@@ -437,22 +405,22 @@ fn test_combined_method_path_header_query() {
     let headers = b"X-Env: prod\r\n";
 
     // All match
-    let r = rt
-        .find_http_route("example.com", "POST", "/api/users", headers, "v=2", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:8001".parse().unwrap());
+    assert_eq!(
+        port_for(&rt, "example.com", "POST", "/api/users", headers, "v=2"),
+        8001
+    );
 
     // Wrong method -> fallback
-    let r = rt
-        .find_http_route("example.com", "GET", "/api/users", headers, "v=2", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:8002".parse().unwrap());
+    assert_eq!(
+        port_for(&rt, "example.com", "GET", "/api/users", headers, "v=2"),
+        8002
+    );
 
     // Wrong query -> fallback
-    let r = rt
-        .find_http_route("example.com", "POST", "/api/users", headers, "v=1", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:8002".parse().unwrap());
+    assert_eq!(
+        port_for(&rt, "example.com", "POST", "/api/users", headers, "v=1"),
+        8002
+    );
 }
 
 #[test]
@@ -487,22 +455,13 @@ fn test_regex_header_matching() {
     );
 
     let headers = b"X-Env: canary\r\n";
-    let r = rt
-        .find_http_route("example.com", "GET", "/", headers, "", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:7001".parse().unwrap());
+    assert_eq!(port_for(&rt, "example.com", "GET", "/", headers, ""), 7001);
 
     let headers = b"X-Env: staging\r\n";
-    let r = rt
-        .find_http_route("example.com", "GET", "/", headers, "", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:7001".parse().unwrap());
+    assert_eq!(port_for(&rt, "example.com", "GET", "/", headers, ""), 7001);
 
     let headers = b"X-Env: production\r\n";
-    let r = rt
-        .find_http_route("example.com", "GET", "/", headers, "", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:7002".parse().unwrap());
+    assert_eq!(port_for(&rt, "example.com", "GET", "/", headers, ""), 7002);
 }
 
 #[test]
@@ -527,15 +486,15 @@ fn test_regex_query_param_matching() {
         rule(PathMatchType::Prefix, "/", vec![backend(8002)]),
     );
 
-    let r = rt
-        .find_http_route("example.com", "GET", "/", &[], "version=2", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:8001".parse().unwrap());
+    assert_eq!(
+        port_for(&rt, "example.com", "GET", "/", &[], "version=2"),
+        8001
+    );
 
-    let r = rt
-        .find_http_route("example.com", "GET", "/", &[], "version=abc", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:8002".parse().unwrap());
+    assert_eq!(
+        port_for(&rt, "example.com", "GET", "/", &[], "version=abc"),
+        8002
+    );
 }
 
 #[test]
@@ -553,21 +512,21 @@ fn test_regex_path_matching() {
         rule(PathMatchType::Prefix, "/", vec![backend(8002)]),
     );
 
-    let r = rt
-        .find_http_route("example.com", "GET", "/api/v1/users", &[], "", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:8001".parse().unwrap());
+    assert_eq!(
+        port_for(&rt, "example.com", "GET", "/api/v1/users", &[], ""),
+        8001
+    );
 
-    let r = rt
-        .find_http_route("example.com", "GET", "/api/v2/users", &[], "", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:8001".parse().unwrap());
+    assert_eq!(
+        port_for(&rt, "example.com", "GET", "/api/v2/users", &[], ""),
+        8001
+    );
 
     // No match — falls to prefix
-    let r = rt
-        .find_http_route("example.com", "GET", "/api/v1/posts", &[], "", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:8002".parse().unwrap());
+    assert_eq!(
+        port_for(&rt, "example.com", "GET", "/api/v1/posts", &[], ""),
+        8002
+    );
 }
 
 #[test]
@@ -586,10 +545,7 @@ fn test_exact_beats_regex_precedence() {
     );
 
     // Exact match wins over regex
-    let r = rt
-        .find_http_route("example.com", "GET", "/foo", &[], "", 0)
-        .unwrap();
-    assert_eq!(r.backends[0].socket_addr, "127.0.0.1:8002".parse().unwrap());
+    assert_eq!(port_for(&rt, "example.com", "GET", "/foo", &[], ""), 8002);
 }
 
 fn resolve_pt(rt: &RouteTable, sni: &str, port: u16) -> Option<std::net::SocketAddr> {
@@ -983,30 +939,10 @@ fn test_equal_weights() {
     let mut rt = RouteTable::new();
     rt.add_http_route(
         "test.com",
-        HttpRouteRule::new(
+        rule(
             PathMatchType::Prefix,
-            "/".to_string(),
-            vec![],
-            vec![],
-            vec![],
-            vec![
-                Backend {
-                    socket_addr: "127.0.0.1:8001".parse().unwrap(),
-                    weight: 1,
-                    filters: vec![],
-                    proto: crate::proxy::backend_pool::BackendProto::Plain,
-                    server_name: String::new(),
-                    action: BackendAction::Forward,
-                },
-                Backend {
-                    socket_addr: "127.0.0.1:8002".parse().unwrap(),
-                    weight: 1,
-                    filters: vec![],
-                    proto: crate::proxy::backend_pool::BackendProto::Plain,
-                    server_name: String::new(),
-                    action: BackendAction::Forward,
-                },
-            ],
+            "/",
+            vec![weighted(8001, 1), weighted(8002, 1)],
         ),
     );
     let r = rt
@@ -1031,30 +967,10 @@ fn test_zero_weight_backend_never_selected() {
     let mut rt = RouteTable::new();
     rt.add_http_route(
         "test.com",
-        HttpRouteRule::new(
+        rule(
             PathMatchType::Prefix,
-            "/".to_string(),
-            vec![],
-            vec![],
-            vec![],
-            vec![
-                Backend {
-                    socket_addr: "127.0.0.1:8001".parse().unwrap(),
-                    weight: 1,
-                    filters: vec![],
-                    proto: crate::proxy::backend_pool::BackendProto::Plain,
-                    server_name: String::new(),
-                    action: BackendAction::Forward,
-                },
-                Backend {
-                    socket_addr: "127.0.0.1:8002".parse().unwrap(),
-                    weight: 0,
-                    filters: vec![],
-                    proto: crate::proxy::backend_pool::BackendProto::Plain,
-                    server_name: String::new(),
-                    action: BackendAction::Forward,
-                },
-            ],
+            "/",
+            vec![weighted(8001, 1), weighted(8002, 0)],
         ),
     );
     let r = rt
@@ -1330,30 +1246,10 @@ fn test_cumulative_weights_precomputed() {
     let mut rt = RouteTable::new();
     rt.add_http_route(
         "test.com",
-        HttpRouteRule::new(
+        rule(
             PathMatchType::Prefix,
-            "/".to_string(),
-            vec![],
-            vec![],
-            vec![],
-            vec![
-                Backend {
-                    socket_addr: "127.0.0.1:8001".parse().unwrap(),
-                    weight: 3,
-                    filters: vec![],
-                    proto: crate::proxy::backend_pool::BackendProto::Plain,
-                    server_name: String::new(),
-                    action: BackendAction::Forward,
-                },
-                Backend {
-                    socket_addr: "127.0.0.1:8002".parse().unwrap(),
-                    weight: 1,
-                    filters: vec![],
-                    proto: crate::proxy::backend_pool::BackendProto::Plain,
-                    server_name: String::new(),
-                    action: BackendAction::Forward,
-                },
-            ],
+            "/",
+            vec![weighted(8001, 3), weighted(8002, 1)],
         ),
     );
     let r = rt
