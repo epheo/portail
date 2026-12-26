@@ -200,7 +200,7 @@ spec:
 
 - The controller's own labels win over them, and keys under `portail.epheo.eu/` are left out.
 - Leave out a key another controller writes back, such as `cloud.google.com/neg-status`: the two would undo each other without end.
-- A value the apiserver refuses gives `Programmed=False`, with its message. The Gateway's later changes wait too, a new listener's port included.
+- A value the apiserver refuses gives `Programmed=False`, with its message. On the Service, a new listener's port waits until it is corrected.
 
 The pods, and the Deployment and ServiceAccount behind them, have none of it by default:
 
