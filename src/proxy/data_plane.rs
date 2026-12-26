@@ -223,10 +223,6 @@ impl Drain {
     }
 }
 
-/// Idle backend connections retained per backend identity, in whichever pool
-/// scope is configured. Not user-tunable today.
-const DEFAULT_MAX_IDLE_PER_BACKEND: usize = 64;
-
 /// Merge TLS cert refs across all HTTPS listeners on the same port.
 ///
 /// One TCP listener per port serves traffic for every (port, hostname) scope,
@@ -497,10 +493,7 @@ impl DataPlane {
             listener_tasks,
             ready_flag: None,
             listener_exits: tokio::sync::watch::Sender::new(0),
-            serve_config: listener::ServeConfig::from_perf(
-                performance_config,
-                DEFAULT_MAX_IDLE_PER_BACKEND,
-            ),
+            serve_config: listener::ServeConfig::from_perf(performance_config),
             health,
             udp_sessions: udp::SessionLimits::from_perf(performance_config),
             shutdown: CancellationToken::new(),
@@ -511,12 +504,7 @@ impl DataPlane {
             tls_failures: HashMap::new(),
             selector: Arc::new(BackendSelector::new()),
             shared_pool: match performance_config.backend_pool_scope {
-                crate::config::PoolScope::Process => Some(Arc::new(
-                    crate::proxy::backend_pool::SharedBackendPool::new(
-                        DEFAULT_MAX_IDLE_PER_BACKEND,
-                        performance_config.backend_timeout,
-                    ),
-                )),
+                crate::config::PoolScope::Process => Some(Arc::default()),
                 crate::config::PoolScope::Connection => None,
             },
         })
@@ -816,10 +804,7 @@ impl DataPlane {
             TcpListener::from_std(std_listener).map_err(|e| format!("TCP from_std: {}", e))?;
         // The controller's perf config takes precedence over the startup
         // one for dynamic listeners.
-        let cfg = listener::ServeConfig::from_perf(
-            performance_config,
-            self.serve_config.max_idle_per_backend,
-        );
+        let cfg = listener::ServeConfig::from_perf(performance_config);
         let ctx = listener::ListenerCtx {
             server_port: listener_cfg.port,
             routes: routes.clone(),

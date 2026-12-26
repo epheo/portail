@@ -516,7 +516,6 @@ mod tests {
         rt.add_tls_route(0, "empty.test", vec![]);
         let routes = Arc::new(ArcSwap::from_pointee(rt));
         let cfg = ServeConfig {
-            max_idle_per_backend: 4,
             connect_timeout: Duration::from_secs(2),
             client_header_timeout: Duration::from_secs(2),
             tcp_keepalive_time: Duration::from_secs(60),
@@ -580,7 +579,7 @@ mod tests {
         let stats = Arc::new(ListenerStats::default());
         let cfg = ServeConfig {
             idle_body_timeout: idle.unwrap_or_default(),
-            ..ServeConfig::from_perf(&Default::default(), 4)
+            ..ServeConfig::from_perf(&Default::default())
         };
         let counted = stats.clone();
         let task = tokio::spawn(async move {
@@ -711,7 +710,7 @@ mod tests {
             routes,
             Arc::default(),
             Arc::default(),
-            &ServeConfig::from_perf(&Default::default(), 4),
+            &ServeConfig::from_perf(&Default::default()),
             &stats,
         )
         .await;

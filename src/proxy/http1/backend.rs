@@ -14,8 +14,8 @@ use anyhow::Result;
 
 use super::reply::send_error_response;
 use super::ConnectionState;
-use crate::proxy::backend_pool::warn_throttled;
-use crate::proxy::backend_pool::{log_local_exhaustion, ConnectError};
+use crate::metrics::METRICS;
+use crate::proxy::backend_pool::{connect_new, log_local_exhaustion, warn_throttled, ConnectError};
 use crate::proxy::deadline::within;
 use crate::proxy::health::HealthRegistry;
 use crate::proxy::proxy_protocol;
@@ -26,7 +26,7 @@ use crate::routing::BackendAction;
 /// A backend connect that failed (`502`) or timed out (`504`): counted as
 /// one, against the backend's health too, then answered as [`fail_backend`]
 /// does, unless the attempt is to be made again.
-pub(super) async fn fail_connect(
+async fn fail_connect(
     state: &mut ConnectionState,
     backend_ref: &crate::routing::Backend,
     client: &mut Connection,
@@ -103,7 +103,7 @@ fn note_failure(
 
 /// Answer a connect the proxy could not make for want of its own fds or
 /// memory: a 503, and the backend's health left alone.
-pub(super) async fn refuse_locally(
+async fn refuse_locally(
     state: &mut ConnectionState,
     client: &mut Connection,
     addr: SocketAddr,
@@ -123,18 +123,19 @@ pub(super) async fn refuse_locally(
 /// which signals the connection is not reusable.
 ///
 /// `Ok(Some((conn, from_pool)))`: `from_pool == true` means the conn came from
-/// the idle pool and the caller may retry once with `acquire_fresh` if the
-/// backend turns out to have dropped it (the probe is best-effort).
+/// the idle pool and the caller may retry once with `fresh`, past the pool,
+/// if the backend turns out to have dropped it (the probe is best-effort).
 pub(super) async fn connect_to_backend(
     client: &mut Connection,
     state: &mut ConnectionState,
     backend_ref: &crate::routing::Backend,
+    fresh: bool,
     timer: Pin<&mut tokio::time::Sleep>,
     deadline: Option<tokio::time::Instant>,
     again: &mut super::exchange::Again<'_>,
 ) -> Result<Option<(Connection, bool)>> {
     let backend_addr = backend_ref.socket_addr;
-    let proto = backend_ref.proto.as_ref();
+    let proto = &backend_ref.proto;
     let acquired = if backend_ref.action == BackendAction::ForwardProxied {
         // Never pooled: its header names this request's client, and a
         // pooled conn would carry it to another client's request.
@@ -147,12 +148,22 @@ pub(super) async fn connect_to_backend(
         );
         within(timer, deadline, connect).await
     } else {
-        match state.pool.take_idle(backend_addr, proto) {
+        let idle = if fresh {
+            None
+        } else {
+            state.pool.take_idle(backend_addr, proto)
+        };
+        match idle {
             Some(conn) => Some(Ok((conn, true))),
             None => {
+                if !fresh {
+                    METRICS.pool_misses_total.inc();
+                }
                 let keepalive = &state.backend_keepalive;
-                let connect = state.pool.acquire(backend_addr, proto, keepalive);
-                within(timer, deadline, connect).await
+                let connect = connect_new(state.connect_timeout, backend_addr, proto, keepalive);
+                within(timer, deadline, connect)
+                    .await
+                    .map(|connected| connected.map(|conn| (conn, false)))
             }
         }
     };

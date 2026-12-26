@@ -107,16 +107,15 @@ impl Verify {
         &self.key
     }
 
-    /// The handshake, the backend's certificate checked.
-    pub async fn connect(&self, tcp: TcpStream) -> std::io::Result<TlsStream<TcpStream>> {
-        self.connector.connect(self.server_name.clone(), tcp).await
-    }
-
-    /// [`Self::connect`], offering h2 by ALPN.
-    pub async fn connect_h2(&self, tcp: TcpStream) -> std::io::Result<TlsStream<TcpStream>> {
-        self.connector_h2
-            .connect(self.server_name.clone(), tcp)
-            .await
+    /// The handshake, the backend's certificate checked, `h2` offered by ALPN
+    /// or not.
+    pub async fn connect(&self, tcp: TcpStream, h2: bool) -> std::io::Result<TlsStream<TcpStream>> {
+        let connector = if h2 {
+            &self.connector_h2
+        } else {
+            &self.connector
+        };
+        connector.connect(self.server_name.clone(), tcp).await
     }
 }
 
@@ -239,7 +238,7 @@ mod tests {
 
     async fn handshake(verify: &Verify, backend: SocketAddr) -> std::io::Result<()> {
         let tcp = TcpStream::connect(backend).await.unwrap();
-        verify.connect(tcp).await.map(drop)
+        verify.connect(tcp, false).await.map(drop)
     }
 
     #[tokio::test]
@@ -354,7 +353,7 @@ mod tests {
         for _ in 0..2 {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let tcp = TcpStream::connect(backend).await.unwrap();
-            let mut tls = verify.connect(tcp).await.unwrap();
+            let mut tls = verify.connect(tcp, false).await.unwrap();
             kinds.push(tls.get_ref().1.handshake_kind());
             // The ticket comes after the handshake, with the first bytes read.
             tls.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();

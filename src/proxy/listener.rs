@@ -25,8 +25,6 @@ use crate::routing::{BackendSelector, RouteTable};
 /// `PerformanceConfig` by the data plane.
 #[derive(Clone, Copy)]
 pub struct ServeConfig {
-    /// Idle backend connections retained per backend in each connection's pool.
-    pub max_idle_per_backend: usize,
     /// Default backend connect budget (rule-level timeouts override per request).
     pub connect_timeout: Duration,
     /// Client TLS-handshake / request-header-completion budget (slow-loris
@@ -45,9 +43,8 @@ pub struct ServeConfig {
 }
 
 impl ServeConfig {
-    pub fn from_perf(perf: &crate::config::PerformanceConfig, max_idle_per_backend: usize) -> Self {
+    pub fn from_perf(perf: &crate::config::PerformanceConfig) -> Self {
         Self {
-            max_idle_per_backend,
             connect_timeout: perf.backend_timeout,
             client_header_timeout: perf.client_header_timeout,
             tcp_keepalive_time: perf.tcp_keepalive_time,
@@ -167,13 +164,10 @@ impl Drop for ConnGuard {
 /// Pool handle for one client connection: the process-wide shared pool when
 /// `performance.backendPoolScope: process` is set, else a fresh
 /// per-connection pool (the default).
-pub(crate) fn make_pool(shared: &Option<Arc<SharedBackendPool>>, cfg: &ServeConfig) -> PoolHandle {
+pub(crate) fn make_pool(shared: &Option<Arc<SharedBackendPool>>) -> PoolHandle {
     match shared {
         Some(p) => PoolHandle::Shared(p.clone()),
-        None => PoolHandle::PerConn(BackendPool::new(
-            cfg.max_idle_per_backend,
-            cfg.connect_timeout,
-        )),
+        None => PoolHandle::PerConn(BackendPool::default()),
     }
 }
 
@@ -325,7 +319,7 @@ pub async fn serve(listener: TcpListener, ctx: ListenerCtx, shutdown: Cancellati
                             let state = ConnectionState::new(
                                 server_port,
                                 routes,
-                                make_pool(&shared_pool, &cfg),
+                                make_pool(&shared_pool),
                                 selector,
                                 health,
                                 false,
@@ -339,7 +333,7 @@ pub async fn serve(listener: TcpListener, ctx: ListenerCtx, shutdown: Cancellati
                             let conn = Connection::Plain { inner: tcp_stream };
                             if let Ok(Some(h2c)) = http1::serve(conn, state).await {
                                 METRICS.http2_connections_total.inc();
-                                let pool = h2_pool(shared_pool, &cfg);
+                                let pool = shared_pool.unwrap_or_default();
                                 let (client, ctx) = h2c.into_h2(cfg, pool);
                                 // Boxed: every plain connection's task would
                                 // else be the size of an h2 server.
@@ -389,20 +383,6 @@ async fn ends_of(
         }
     }
     Some((client, stream.local_addr().ok()?))
-}
-
-/// One pool per h2 connection: the process pool when set, else a
-/// connection-scoped pool its streams share (h1 keepalive semantics).
-fn h2_pool(
-    shared_pool: Option<Arc<SharedBackendPool>>,
-    cfg: &ServeConfig,
-) -> Arc<SharedBackendPool> {
-    shared_pool.unwrap_or_else(|| {
-        Arc::new(SharedBackendPool::new(
-            cfg.max_idle_per_backend,
-            cfg.connect_timeout,
-        ))
-    })
 }
 
 /// One accepted connection on a TLS port: its SNI selects a listener by
@@ -493,7 +473,7 @@ async fn serve_tls_connection(
     // ALPN decided the protocol during the handshake: h2 only where offered.
     if tls_stream.get_ref().1.alpn_protocol() == Some(b"h2".as_ref()) {
         METRICS.http2_connections_total.inc();
-        let pool = h2_pool(shared_pool, &cfg);
+        let pool = shared_pool.unwrap_or_default();
         // Boxed, as the engine below: a TLS port's task would else be the
         // size of the largest thing behind it, and a passthrough tunnel
         // carries that for as long as it lives.
@@ -523,7 +503,7 @@ async fn serve_tls_connection(
     let state = ConnectionState::new(
         server_port,
         routes,
-        make_pool(&shared_pool, &cfg),
+        make_pool(&shared_pool),
         selector,
         health,
         true,
@@ -598,7 +578,6 @@ mod tests {
         let plan = Arc::new(plan);
         let routes = Arc::new(ArcSwap::from_pointee(RouteTable::new()));
         let cfg = ServeConfig {
-            max_idle_per_backend: 4,
             connect_timeout: Duration::from_secs(2),
             client_header_timeout: Duration::from_secs(2),
             tcp_keepalive_time: Duration::from_secs(60),
@@ -668,7 +647,7 @@ mod tests {
                 routes: Arc::new(ArcSwap::from_pointee(RouteTable::new())),
                 cfg: ServeConfig {
                     tcp_keepalive_time: time,
-                    ..ServeConfig::from_perf(&Default::default(), 4)
+                    ..ServeConfig::from_perf(&Default::default())
                 },
                 plan: Default::default(),
                 health: Arc::new(HealthRegistry::new()),
@@ -711,7 +690,7 @@ mod tests {
             routes: Arc::new(ArcSwap::from_pointee(rt)),
             cfg: ServeConfig {
                 client_header_timeout: Duration::from_millis(300),
-                ..ServeConfig::from_perf(&Default::default(), 4)
+                ..ServeConfig::from_perf(&Default::default())
             },
             plan: Default::default(),
             health: Arc::new(HealthRegistry::new()),
@@ -816,7 +795,7 @@ mod tests {
         let ctx = ListenerCtx {
             server_port: 8080,
             routes: Arc::new(ArcSwap::from_pointee(rt)),
-            cfg: ServeConfig::from_perf(&Default::default(), 4),
+            cfg: ServeConfig::from_perf(&Default::default()),
             plan: Default::default(),
             health: Arc::default(),
             selector: Arc::default(),

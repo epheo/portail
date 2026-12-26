@@ -125,7 +125,6 @@ pub(crate) fn routes(backend: SocketAddr) -> RouteTable {
 
 pub(crate) fn conn_state(rt: RouteTable, is_tls: bool) -> ConnectionState {
     let cfg = ServeConfig {
-        max_idle_per_backend: 4,
         connect_timeout: Duration::from_secs(2),
         client_header_timeout: Duration::from_secs(2),
         tcp_keepalive_time: Duration::from_secs(60),
@@ -137,7 +136,7 @@ pub(crate) fn conn_state(rt: RouteTable, is_tls: bool) -> ConnectionState {
     ConnectionState::new(
         8080,
         Arc::new(ArcSwap::from_pointee(rt)),
-        make_pool(&None, &cfg),
+        make_pool(&None),
         Arc::new(BackendSelector::new()),
         Arc::new(HealthRegistry::new()),
         is_tls,

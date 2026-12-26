@@ -641,7 +641,7 @@ pub(crate) fn dispatch_mirrors(filters: &[HttpFilter], head: &[u8], body: &[u8])
             let result = tokio::time::timeout(Duration::from_secs(5), async {
                 // A copy that cannot go out as its backend is spoken to
                 // does not go out: never in the clear to a TLS port.
-                let connect = async { proto.as_ref().over(TcpStream::connect(addr).await?).await };
+                let connect = async { proto.over(TcpStream::connect(addr).await?, false).await };
                 if let Ok(Ok(mut conn)) =
                     tokio::time::timeout(Duration::from_secs(2), connect).await
                 {

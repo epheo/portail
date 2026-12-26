@@ -13,10 +13,9 @@
 //! Both key idle conns alike (see [`IdleConns`]): by address and protocol,
 //! and TLS ones also by the SNI they were opened with.
 //!
-//! On a pool hit `acquire` returns `(Connection, true)`; the caller uses that
-//! signal to retry once with a fresh conn (`acquire_fresh`) if the pooled
-//! conn turns out to be closed by the time we write to it, or closes before
-//! answering a request it may replay.
+//! A pooled conn may turn out closed by the time we write to it, or close
+//! before answering a request the proxy may replay: the caller then tries
+//! once more on a fresh one (`connect_new`).
 
 use crate::logging::{debug, warn};
 use crate::metrics::METRICS;
@@ -38,30 +37,20 @@ use crate::proxy::upstream::tls::Verify;
 /// Client TLS connector that skips certificate verification.
 /// Backend services in k8s typically use self-signed certs.
 ///
-/// One per process, built on the first TLS connect: it holds no config, and
+/// One per process, and one offering h2 by ALPN, built on the first TLS connect: it holds no config, and
 /// building it was most of a churned connection's allocations. Its session
 /// cache goes with it, so backend sessions resume across client connections,
 /// as the process-wide pool's already did.
-fn tls_connector() -> &'static tokio_rustls::TlsConnector {
-    static CONNECTOR: OnceLock<tokio_rustls::TlsConnector> = OnceLock::new();
-    CONNECTOR.get_or_init(|| {
-        let client_config = rustls::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoVerifier))
-            .with_no_client_auth();
-        tokio_rustls::TlsConnector::from(Arc::new(client_config))
-    })
-}
-
-/// [`tls_connector`], offering h2 by ALPN: gRPC's.
-fn tls_connector_h2() -> &'static tokio_rustls::TlsConnector {
-    static CONNECTOR: OnceLock<tokio_rustls::TlsConnector> = OnceLock::new();
-    CONNECTOR.get_or_init(|| {
+fn tls_connector(h2: bool) -> &'static tokio_rustls::TlsConnector {
+    static CONNECTORS: [OnceLock<tokio_rustls::TlsConnector>; 2] = [const { OnceLock::new() }; 2];
+    CONNECTORS[usize::from(h2)].get_or_init(|| {
         let mut client_config = rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerifier))
             .with_no_client_auth();
-        client_config.alpn_protocols = vec![b"h2".to_vec()];
+        if h2 {
+            client_config.alpn_protocols = vec![b"h2".to_vec()];
+        }
         tokio_rustls::TlsConnector::from(Arc::new(client_config))
     })
 }
@@ -73,6 +62,9 @@ fn sni_of(server_name: &str) -> rustls::pki_types::ServerName<'static> {
         rustls::pki_types::ServerName::try_from("localhost".to_string()).unwrap()
     })
 }
+
+/// Idle conns kept per pool, address and [`TlsKey`].
+const MAX_IDLE_PER_BACKEND: usize = 64;
 
 /// Idle conns to one backend address. One addr can be reachable both plain
 /// and TLS (two routes, different backendRef TLS), and a plain conn handed
@@ -125,7 +117,7 @@ impl IdleConns {
         None
     }
 
-    fn put(&mut self, key: Option<TlsKey<&str>>, conn: Connection, max_idle: usize) {
+    fn put(&mut self, key: Option<TlsKey<&str>>, conn: Connection) {
         let conns = match key {
             None => &mut self.plain,
             Some(key) => {
@@ -143,7 +135,7 @@ impl IdleConns {
                 &mut self.tls[i].1
             }
         };
-        if conns.len() < max_idle {
+        if conns.len() < MAX_IDLE_PER_BACKEND {
             conns.push(conn);
         } else {
             // Drop closes the fd.
@@ -154,66 +146,37 @@ impl IdleConns {
 
 /// How a backend is spoken to, and so what an idle connection to it is
 /// kept by.
-#[derive(Clone, Copy)]
-pub enum Proto<'a> {
-    Plain,
-    /// TLS to this server name, its certificate not checked.
-    Tls(&'a str),
-    /// TLS under a BackendTLSPolicy.
-    Verified(&'a Verify),
-}
-
-impl<'a> Proto<'a> {
-    fn key(self) -> Option<TlsKey<&'a str>> {
-        let (verified, name) = match self {
-            Proto::Plain => return None,
-            Proto::Tls(server_name) => (false, server_name),
-            Proto::Verified(verify) => (true, verify.key()),
-        };
-        Some(TlsKey { verified, name })
-    }
-
-    /// `tcp`, the handshake done when there is one.
-    pub(crate) async fn over(self, tcp: TcpStream) -> std::io::Result<Connection> {
-        let tls = match self {
-            Proto::Plain => return Ok(Connection::Plain { inner: tcp }),
-            Proto::Tls(server_name) => tls_connector().connect(sni_of(server_name), tcp).await?,
-            Proto::Verified(verify) => verify.connect(tcp).await?,
-        };
-        Ok(Connection::ClientTls {
-            inner: Box::new(tls),
-        })
-    }
-
-    /// [`Self::over`], offering h2 by ALPN: how gRPC reaches a backend, and
-    /// a gRPC server may refuse a handshake without it (grpc-go since 1.67).
-    pub(crate) async fn over_h2(self, tcp: TcpStream) -> std::io::Result<Connection> {
-        let tls = match self {
-            Proto::Plain => return Ok(Connection::Plain { inner: tcp }),
-            Proto::Tls(server_name) => tls_connector_h2().connect(sni_of(server_name), tcp).await?,
-            Proto::Verified(verify) => verify.connect_h2(tcp).await?,
-        };
-        Ok(Connection::ClientTls {
-            inner: Box::new(tls),
-        })
-    }
-}
-
-/// A [`Proto`] a route table keeps.
 #[derive(Debug, Clone)]
 pub enum BackendProto {
     Plain,
+    /// TLS to this server name, its certificate not checked.
     Tls(Box<str>),
+    /// TLS under a BackendTLSPolicy.
     Verified(Arc<Verify>),
 }
 
 impl BackendProto {
-    pub fn as_ref(&self) -> Proto<'_> {
-        match self {
-            BackendProto::Plain => Proto::Plain,
-            BackendProto::Tls(server_name) => Proto::Tls(server_name),
-            BackendProto::Verified(verify) => Proto::Verified(verify),
-        }
+    fn key(&self) -> Option<TlsKey<&str>> {
+        let (verified, name) = match self {
+            Self::Plain => return None,
+            Self::Tls(server_name) => (false, &**server_name),
+            Self::Verified(verify) => (true, verify.key()),
+        };
+        Some(TlsKey { verified, name })
+    }
+
+    /// `tcp`, the handshake done when there is one. `h2` offers it by ALPN:
+    /// how gRPC reaches a backend, and a gRPC server may refuse a handshake
+    /// without it (grpc-go since 1.67).
+    pub(crate) async fn over(&self, tcp: TcpStream, h2: bool) -> std::io::Result<Connection> {
+        let tls = match self {
+            Self::Plain => return Ok(Connection::Plain { inner: tcp }),
+            Self::Tls(server_name) => tls_connector(h2).connect(sni_of(server_name), tcp).await?,
+            Self::Verified(verify) => verify.connect(tcp, h2).await?,
+        };
+        Ok(Connection::ClientTls {
+            inner: Box::new(tls),
+        })
     }
 }
 
@@ -361,10 +324,11 @@ pub(crate) async fn connect_tcp(
     Ok(tcp)
 }
 
-async fn connect_new(
+/// A brand-new backend connection, whatever a pool holds.
+pub(crate) async fn connect_new(
     connect_timeout: Duration,
     addr: SocketAddr,
-    proto: Proto<'_>,
+    proto: &BackendProto,
     keepalive: &TcpKeepalive,
 ) -> Result<Connection, ConnectError> {
     debug!(
@@ -374,7 +338,7 @@ async fn connect_new(
     );
     let tcp = connect_tcp(addr, connect_timeout, keepalive).await?;
     METRICS.upstream_connects_total.inc();
-    proto.over(tcp).await.map_err(|e| {
+    proto.over(tcp, false).await.map_err(|e| {
         ConnectError::Backend(anyhow::anyhow!(
             "Backend TLS handshake failed {}: {}",
             addr,
@@ -383,129 +347,46 @@ async fn connect_new(
     })
 }
 
+#[derive(Default)]
 pub struct BackendPool {
     pools: FnvHashMap<SocketAddr, IdleConns>,
-    max_idle_per_backend: usize,
-    connect_timeout: Duration,
 }
 
 impl BackendPool {
-    pub fn new(max_idle_per_backend: usize, connect_timeout: Duration) -> Self {
-        Self {
-            pools: FnvHashMap::default(),
-            max_idle_per_backend,
-            connect_timeout,
-        }
-    }
-
     /// A live idle conn opened for this address, protocol and SNI, if the
     /// pool holds one. Never waits.
-    pub fn take_idle(&mut self, addr: SocketAddr, proto: Proto<'_>) -> Option<Connection> {
+    pub fn take_idle(&mut self, addr: SocketAddr, proto: &BackendProto) -> Option<Connection> {
         let idle = self.pools.get_mut(&addr)?;
         let conn = idle.take_live(proto.key())?;
         debug!("Pool hit: reusing connection to {}", addr);
         Some(conn)
     }
 
-    /// Get a backend connection — pooled if available and alive, otherwise fresh.
-    ///
-    /// Returns `(Connection, from_pool)`. `from_pool == true` means the caller
-    /// may retry once with `acquire_fresh` if the conn fails before the
-    /// backend answered (see the module docs): the probe is best-effort and
-    /// a backend can close a pooled conn between the probe and our request.
-    ///
-    /// `keepalive` comes per call, not per pool: the process-wide pool
-    /// serves every listener, each with its own config.
-    pub async fn acquire(
-        &mut self,
-        addr: SocketAddr,
-        proto: Proto<'_>,
-        keepalive: &TcpKeepalive,
-    ) -> Result<(Connection, bool), ConnectError> {
-        if let Some(conn) = self.take_idle(addr, proto) {
-            return Ok((conn, true));
-        }
-
-        METRICS.pool_misses_total.inc();
-        let conn = connect_new(self.connect_timeout, addr, proto, keepalive).await?;
-        Ok((conn, false))
-    }
-
-    /// Open a brand-new backend connection, skipping the pool entirely.
-    /// Used by the caller's retry path when a pooled conn turns out to be stale.
-    pub async fn acquire_fresh(
-        &self,
-        addr: SocketAddr,
-        proto: Proto<'_>,
-        keepalive: &TcpKeepalive,
-    ) -> Result<Connection, ConnectError> {
-        connect_new(self.connect_timeout, addr, proto, keepalive).await
-    }
-
-    pub fn release(&mut self, addr: SocketAddr, proto: Proto<'_>, conn: Connection) {
-        self.pools
-            .entry(addr)
-            .or_default()
-            .put(proto.key(), conn, self.max_idle_per_backend);
+    pub fn release(&mut self, addr: SocketAddr, proto: &BackendProto, conn: Connection) {
+        self.pools.entry(addr).or_default().put(proto.key(), conn);
     }
 }
 
 /// Process-wide idle pool shared by every client connection. Same probe and
-/// retry semantics as [`BackendPool`]; `max_idle_per_backend` caps each
+/// retry semantics as [`BackendPool`]; `MAX_IDLE_PER_BACKEND` caps each
 /// distinct backend identity process-wide. No background reaper — like the
 /// per-connection pool, dead idle conns are discarded at checkout by the
 /// probe, with the caller's from_pool retry as the safety net.
+#[derive(Default)]
 pub struct SharedBackendPool {
     pools: DashMap<SocketAddr, IdleConns, FnvBuildHasher>,
-    max_idle_per_backend: usize,
-    connect_timeout: Duration,
 }
 
 impl SharedBackendPool {
-    pub fn new(max_idle_per_backend: usize, connect_timeout: Duration) -> Self {
-        Self {
-            pools: DashMap::default(),
-            max_idle_per_backend,
-            connect_timeout,
-        }
-    }
-
-    pub fn take_idle(&self, addr: SocketAddr, proto: Proto<'_>) -> Option<Connection> {
+    pub fn take_idle(&self, addr: SocketAddr, proto: &BackendProto) -> Option<Connection> {
         // Shard lock held only for the sync pop+probe loop.
         let conn = self.pools.get_mut(&addr)?.take_live(proto.key())?;
         debug!("Shared pool hit: reusing connection to {}", addr);
         Some(conn)
     }
 
-    pub async fn acquire(
-        &self,
-        addr: SocketAddr,
-        proto: Proto<'_>,
-        keepalive: &TcpKeepalive,
-    ) -> Result<(Connection, bool), ConnectError> {
-        if let Some(conn) = self.take_idle(addr, proto) {
-            return Ok((conn, true));
-        }
-
-        METRICS.pool_misses_total.inc();
-        let conn = connect_new(self.connect_timeout, addr, proto, keepalive).await?;
-        Ok((conn, false))
-    }
-
-    pub async fn acquire_fresh(
-        &self,
-        addr: SocketAddr,
-        proto: Proto<'_>,
-        keepalive: &TcpKeepalive,
-    ) -> Result<Connection, ConnectError> {
-        connect_new(self.connect_timeout, addr, proto, keepalive).await
-    }
-
-    pub fn release(&self, addr: SocketAddr, proto: Proto<'_>, conn: Connection) {
-        self.pools
-            .entry(addr)
-            .or_default()
-            .put(proto.key(), conn, self.max_idle_per_backend);
+    pub fn release(&self, addr: SocketAddr, proto: &BackendProto, conn: Connection) {
+        self.pools.entry(addr).or_default().put(proto.key(), conn);
     }
 }
 
@@ -520,38 +401,14 @@ pub enum PoolHandle {
 impl PoolHandle {
     /// A live idle conn, if the pool holds one: a hit needs no connect
     /// budget, and arming one costs a timer.
-    pub fn take_idle(&mut self, addr: SocketAddr, proto: Proto<'_>) -> Option<Connection> {
+    pub fn take_idle(&mut self, addr: SocketAddr, proto: &BackendProto) -> Option<Connection> {
         match self {
             PoolHandle::PerConn(p) => p.take_idle(addr, proto),
             PoolHandle::Shared(p) => p.take_idle(addr, proto),
         }
     }
 
-    pub async fn acquire(
-        &mut self,
-        addr: SocketAddr,
-        proto: Proto<'_>,
-        keepalive: &TcpKeepalive,
-    ) -> Result<(Connection, bool), ConnectError> {
-        match self {
-            PoolHandle::PerConn(p) => p.acquire(addr, proto, keepalive).await,
-            PoolHandle::Shared(p) => p.acquire(addr, proto, keepalive).await,
-        }
-    }
-
-    pub async fn acquire_fresh(
-        &self,
-        addr: SocketAddr,
-        proto: Proto<'_>,
-        keepalive: &TcpKeepalive,
-    ) -> Result<Connection, ConnectError> {
-        match self {
-            PoolHandle::PerConn(p) => p.acquire_fresh(addr, proto, keepalive).await,
-            PoolHandle::Shared(p) => p.acquire_fresh(addr, proto, keepalive).await,
-        }
-    }
-
-    pub fn release(&mut self, addr: SocketAddr, proto: Proto<'_>, conn: Connection) {
+    pub fn release(&mut self, addr: SocketAddr, proto: &BackendProto, conn: Connection) {
         match self {
             PoolHandle::PerConn(p) => p.release(addr, proto, conn),
             PoolHandle::Shared(p) => p.release(addr, proto, conn),
@@ -693,6 +550,20 @@ mod tests {
         assert_eq!(peek_syscalls(), before + 1);
     }
 
+    /// As the engine does: an idle conn (`true`), else a fresh one.
+    async fn acquire(
+        pool: &mut PoolHandle,
+        addr: SocketAddr,
+        proto: &BackendProto,
+    ) -> (Connection, bool) {
+        if let Some(conn) = pool.take_idle(addr, proto) {
+            return (conn, true);
+        }
+        let keepalive = TcpKeepalive::new();
+        let fresh = connect_new(Duration::from_secs(2), addr, proto, &keepalive);
+        (fresh.await.unwrap(), false)
+    }
+
     fn peek_syscalls() -> usize {
         crate::proxy::tls::PEEK_SYSCALLS.with(|n| n.get())
     }
@@ -711,9 +582,8 @@ mod tests {
             sock.write_all(b"pong").await.unwrap();
             let _ = sock.read_to_end(&mut Vec::new()).await;
         });
-        let mut pool = BackendPool::new(4, Duration::from_secs(2));
-        let keepalive = TcpKeepalive::new();
-        let (mut conn, _) = pool.acquire(addr, Proto::Plain, &keepalive).await.unwrap();
+        let mut pool = PoolHandle::PerConn(BackendPool::default());
+        let (mut conn, _) = acquire(&mut pool, addr, &BackendProto::Plain).await;
         conn.write_all(b"ping").await.unwrap();
         // Read as the engine does, with room to spare: a short read tells
         // tokio the socket is drained.
@@ -721,10 +591,10 @@ mod tests {
         while got < 4 {
             got += conn.read(&mut pong[got..]).await.unwrap();
         }
-        pool.release(addr, Proto::Plain, conn);
+        pool.release(addr, &BackendProto::Plain, conn);
 
         let before = peek_syscalls();
-        let (_, reused) = pool.acquire(addr, Proto::Plain, &keepalive).await.unwrap();
+        let (_, reused) = acquire(&mut pool, addr, &BackendProto::Plain).await;
         assert!(reused);
         assert_eq!(
             peek_syscalls(),
@@ -762,7 +632,7 @@ mod tests {
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
         let (local, remote) = pair().await;
         let sni = rustls::pki_types::ServerName::try_from("b.test").unwrap();
-        let (client, server) = tokio::join!(tls_connector().connect(sni, local), async {
+        let (client, server) = tokio::join!(tls_connector(false).connect(sni, local), async {
             acceptor.accept(remote).await
         });
         let (mut client, mut server) = (client.unwrap(), server.unwrap());
@@ -827,53 +697,34 @@ mod tests {
                 held.push(sock);
             }
         });
-        let keepalive = TcpKeepalive::new();
-        let timeout = Duration::from_secs(2);
         for mut pool in [
-            PoolHandle::PerConn(BackendPool::new(4, timeout)),
-            PoolHandle::Shared(Arc::new(SharedBackendPool::new(4, timeout))),
+            PoolHandle::PerConn(BackendPool::default()),
+            PoolHandle::Shared(Arc::default()),
         ] {
-            let (mut conn, _) = pool
-                .acquire(tls, Proto::Tls("a.test"), &keepalive)
-                .await
-                .unwrap();
+            let (mut conn, _) = acquire(&mut pool, tls, &BackendProto::Tls("a.test".into())).await;
             conn.read_exact(&mut [0u8; 1]).await.unwrap();
-            pool.release(tls, Proto::Tls("a.test"), conn);
-            let (_, reused) = pool
-                .acquire(tls, Proto::Tls("b.test"), &keepalive)
-                .await
-                .unwrap();
+            pool.release(tls, &BackendProto::Tls("a.test".into()), conn);
+            let (_, reused) = acquire(&mut pool, tls, &BackendProto::Tls("b.test".into())).await;
             assert!(!reused, "a conn opened for a.test served b.test");
-            let (_, reused) = pool
-                .acquire(tls, Proto::Tls("a.test"), &keepalive)
-                .await
-                .unwrap();
+            let (_, reused) = acquire(&mut pool, tls, &BackendProto::Tls("a.test".into())).await;
             assert!(reused, "a.test lost its pooled conn");
 
             // One address, both protocols: neither kind serves the other.
-            let (conn, _) = pool.acquire(tls, Proto::Plain, &keepalive).await.unwrap();
-            pool.release(tls, Proto::Plain, conn);
-            let (mut conn, reused) = pool
-                .acquire(tls, Proto::Tls("a.test"), &keepalive)
-                .await
-                .unwrap();
+            let (conn, _) = acquire(&mut pool, tls, &BackendProto::Plain).await;
+            pool.release(tls, &BackendProto::Plain, conn);
+            let (mut conn, reused) =
+                acquire(&mut pool, tls, &BackendProto::Tls("a.test".into())).await;
             assert!(!reused, "a plain conn served a TLS request");
             conn.read_exact(&mut [0u8; 1]).await.unwrap();
-            pool.release(tls, Proto::Tls("a.test"), conn);
-            let (_, reused) = pool.acquire(tls, Proto::Plain, &keepalive).await.unwrap();
+            pool.release(tls, &BackendProto::Tls("a.test".into()), conn);
+            let (_, reused) = acquire(&mut pool, tls, &BackendProto::Plain).await;
             assert!(reused, "the plain conn was lost");
-            let (_, reused) = pool.acquire(tls, Proto::Plain, &keepalive).await.unwrap();
+            let (_, reused) = acquire(&mut pool, tls, &BackendProto::Plain).await;
             assert!(!reused, "a TLS conn served a plain request");
 
-            let (conn, _) = pool
-                .acquire(plain_addr, Proto::Plain, &keepalive)
-                .await
-                .unwrap();
-            pool.release(plain_addr, Proto::Plain, conn);
-            let (_, reused) = pool
-                .acquire(plain_addr, Proto::Plain, &keepalive)
-                .await
-                .unwrap();
+            let (conn, _) = acquire(&mut pool, plain_addr, &BackendProto::Plain).await;
+            pool.release(plain_addr, &BackendProto::Plain, conn);
+            let (_, reused) = acquire(&mut pool, plain_addr, &BackendProto::Plain).await;
             assert!(reused, "a plain conn was keyed by server name");
         }
     }
@@ -940,38 +791,36 @@ mod tests {
             Verify::of(&tls, &bundles).unwrap()
         };
         let (a, b) = (policy("a.test"), policy("b.test"));
-        let keepalive = TcpKeepalive::new();
-        let timeout = Duration::from_secs(2);
         for mut pool in [
-            PoolHandle::PerConn(BackendPool::new(4, timeout)),
-            PoolHandle::Shared(Arc::new(SharedBackendPool::new(4, timeout))),
+            PoolHandle::PerConn(BackendPool::default()),
+            PoolHandle::Shared(Arc::default()),
         ] {
-            let reused = async |pool: &mut PoolHandle, proto: Proto<'_>, keep: bool| {
+            let reused = async |pool: &mut PoolHandle, proto: BackendProto, keep: bool| {
                 use tokio::io::AsyncReadExt;
-                let (mut conn, reused) = pool.acquire(backend, proto, &keepalive).await.unwrap();
+                let (mut conn, reused) = acquire(pool, backend, &proto).await;
                 if keep {
                     // As a conn comes back in use: an exchange done, and
                     // with it the session tickets read.
                     conn.write_all(GET).await.unwrap();
                     conn.read_exact(&mut [0u8; OK.len()]).await.unwrap();
-                    pool.release(backend, proto, conn);
+                    pool.release(backend, &proto, conn);
                 }
                 reused
             };
-            assert!(!reused(&mut pool, Proto::Verified(&a), true).await);
+            assert!(!reused(&mut pool, BackendProto::Verified(a.clone()), true).await);
             for other in [
-                Proto::Verified(&b),
-                Proto::Tls("a.test"),
-                Proto::Tls(a.key()),
-                Proto::Plain,
+                BackendProto::Verified(b.clone()),
+                BackendProto::Tls("a.test".into()),
+                BackendProto::Tls(a.key().into()),
+                BackendProto::Plain,
             ] {
                 assert!(!reused(&mut pool, other, false).await);
             }
-            assert!(reused(&mut pool, Proto::Verified(&a), false).await);
+            assert!(reused(&mut pool, BackendProto::Verified(a.clone()), false).await);
 
-            assert!(!reused(&mut pool, Proto::Tls(a.key()), true).await);
-            assert!(!reused(&mut pool, Proto::Verified(&a), false).await);
-            assert!(reused(&mut pool, Proto::Tls(a.key()), false).await);
+            assert!(!reused(&mut pool, BackendProto::Tls(a.key().into()), true).await);
+            assert!(!reused(&mut pool, BackendProto::Verified(a.clone()), false).await);
+            assert!(reused(&mut pool, BackendProto::Tls(a.key().into()), false).await);
         }
     }
 }
