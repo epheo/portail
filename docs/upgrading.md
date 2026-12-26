@@ -25,7 +25,8 @@
 - An error a backend answers before it has the whole request body goes to the client at once, and the upload stops there. It waited for the upload's end. A backend that sends an error's head and still reads the rest before its body is cut short. HTTP/1 closes the connection after it, HTTP/2 the stream.
 - A warning a request sets off is logged once per 10 s, with the count of those left out, whichever backend they met. An alert that counts log lines must add those counts. Connect and send errors have metrics; other warnings have none.
 - The line for a backend marked UNHEALTHY ends with its last error.
-- A `Host` that a filter sets on a gRPC call becomes its `:authority`. It went out beside the client's, which backends read instead. A value that is no authority, such as one with a space, is refused: the route is `Accepted=False`, and a config file with one does not load.
+- A `Host` that a filter sets on a gRPC call becomes its `:authority`. It went out beside the client's, which backends read instead. A value that is no authority, such as one with a space, is refused with its rule, and a config file with one does not load.
+- A rule portail cannot apply, but for its matches, no longer takes its whole route down: the others are served, and `PartiallyInvalid=True` names it. Its requests get a 500 (`UNAVAILABLE` over gRPC) where they went by a broader route or got a 404. The same goes for a route with no other rule, which stays `Accepted=False`.
 - A failed gRPC connect counts in `portail_upstream_connect_errors_total`, as an HTTP/1 one does.
 - A backendRef's `weight` is its share of the traffic. Each of its addresses had all of it: a headless Service of three pods drew three times its share.
 

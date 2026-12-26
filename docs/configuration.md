@@ -347,7 +347,10 @@ Filters:
 
 A route that breaks one of these rules:
 
-- Kubernetes: it is rejected alone, `Accepted=False`, and every other route keeps serving.
+- Kubernetes: every other route keeps serving.
+- A match that cannot be read rejects the whole route, `Accepted=False`: no request can be told to be that rule's.
+- Anything else, a filter, a `retry` or `sessionPersistence`, fails its rule alone: its requests get a 500, and never go by a broader rule.
+- The route stays `Accepted=True` while another of its rules is served. `PartiallyInvalid=True` names the failed rules and why. With none left it is `Accepted=False`, and still answers 500.
 - The reason is `UnsupportedValue` for a value portail cannot apply, `IncompatibleFilters` for filters that cannot share a rule.
 - Standalone: the config fails to load; a SIGHUP reload keeps the running routes.
 
@@ -390,7 +393,7 @@ filters:
 - portail's own answers for the rule carry them too: a redirect, a 500, a 502, a 503, a 504. A browser then reports that answer, not a CORS failure.
 - `exposeHeaders: ["*"]` is sent as `*` without `allowCredentials`. With it nothing is exposed: browsers refuse the wildcard then.
 - One `CORS` filter per rule, none on a backendRef.
-- A value that cannot be a header (an origin that is no `<scheme>://<host>[:<port>]`, a method or header name that is no token) rejects the route, as any filter value portail cannot apply.
+- A value that cannot be a header (an origin that is no `<scheme>://<host>[:<port>]`, a method or header name that is no token) fails the rule, as any filter value portail cannot apply.
 
 ## Retries
 
@@ -409,7 +412,7 @@ rules:
 
 - A request is attempted again when its backend refuses or resets the connection, or answers one of `codes`.
 - A connect or an answer that takes the whole budget is tried again only when the rule sets `timeouts.backendRequest`, as the API asks. Without it each attempt has the 30 s default, and a backend that never answers gets one.
-- `attempts` counts the tries after the first: one when not written, none at 0, at most 100. The API sets no ceiling; each attempt is a connect a client can ask for, so portail sets one, and a rule above it rejects its route.
+- `attempts` counts the tries after the first: one when not written, none at 0, at most 100. The API sets no ceiling; each attempt is a connect a client can ask for, so portail sets one, and refuses a rule above it.
 - `codes` are 400 to 599. With none, only a refused connect, or a backend timeout under `backendRequest`, is tried again.
 - Only a request that is whole in portail's hands is tried again: its body arrived with its head, in the connection's read buffer. A request whose body is still arriving, and an upgrade, are never tried again: the first answer is the client's. Nothing is buffered for the sake of a retry.
 - Each attempt chooses its backend again among the rule's healthy ones.
@@ -550,7 +553,7 @@ Calls:
 - Each client connection has its own connection to each gRPC backend: a client that stops reading stalls only its own streams.
 - No timeout of the proxy's bounds a call: gRPC's deadlines are the client's. `backendTimeout` bounds the connect and the TLS and h2 handshakes.
 
-Refused, the route `Accepted=False` with reason `UnsupportedValue`:
+Refused, with reason `UnsupportedValue`, as an [HTTPRoute rule](#httproute-rules) is. The rule's calls get `UNAVAILABLE`, but for the match, which rejects the route:
 
 - a `RequestMirror` filter, or any filter but the two header modifiers;
 - a Gateway backend: it is reached over HTTP/1 behind a PROXY header;

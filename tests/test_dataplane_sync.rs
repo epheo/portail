@@ -203,6 +203,36 @@ fn serves_a_snapshot_and_reports_its_binds() {
     );
 }
 
+/// How the controller sends a rule it refused: its matches alone. Its
+/// requests get a 500, and never go by the broader rule.
+#[test]
+fn a_rule_of_matches_alone_answers_500() {
+    let backend = TestBackend::spawn("broader rule");
+    let port = free_port();
+    let served = snapshot(serde_json::json!({
+        "gateway": {"name": "gw", "listeners": [
+            {"name": "http", "protocol": "HTTP", "port": port},
+        ]},
+        "httpRoutes": [{
+            "parentRefs": [{"name": "gw", "sectionName": "http"}],
+            "rules": [
+                {"matches": [{"path": {"type": "PathPrefix", "value": "/admin"}}],
+                 "backendRefs": []},
+                {"backendRefs": [{
+                    "name": backend.addr.ip().to_string(),
+                    "port": backend.addr.port(),
+                }]},
+            ],
+        }],
+    }));
+    let stub = ControllerStub::start(SHORT_HOLD, Mode::Serve(Some(served)));
+    let dp = start_dataplane(&stub, &[]);
+
+    wait_serving(&dp, port, "broader rule");
+    let (status, _) = get(port, "/admin/users").unwrap();
+    assert_eq!(status, 500, "{}", dp.process.output());
+}
+
 /// An HTTPS backend answering every request with `body`, its certificate
 /// for `svc.test` from a CA of its own: its address and that CA.
 fn tls_backend(body: &'static str) -> (SocketAddr, String) {

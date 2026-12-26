@@ -3312,10 +3312,8 @@ mod tests {
             let refused = format!("{:#}", config.to_route_table_strict().unwrap_err());
             assert!(refused.contains(why), "{refused}");
             let route = &config.grpc_routes[0];
-            assert!(
-                super::super::compile::compile_grpc_route(route).is_err(),
-                "{why}"
-            );
+            let failed = super::super::compile::judge_grpc_route(route);
+            assert!(failed.map_or(true, |rules| rules.len() == 1), "{why}");
         }
     }
 

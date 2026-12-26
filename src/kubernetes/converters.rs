@@ -20,6 +20,7 @@ use gateway_api::gateways::{
     Gateway, GatewayListeners, GatewayListenersTlsCertificateRefs, GatewayListenersTlsMode,
 };
 
+use crate::config::compile::FailedRules;
 use crate::config::*;
 use crate::logging::warn;
 
@@ -170,13 +171,13 @@ fn convert_listener(
 // HTTP route conversion
 // ---------------------------------------------------------------------------
 
-/// `Err` names the first part the proxy cannot represent: a filter type it
+/// A failed rule has a part the proxy cannot represent: a filter type it
 /// does not support, or one missing its config. That part is left out and
 /// the rest converted, so the config keeps every backendRef for the
-/// ResolvedRefs check. The route itself is not served.
-pub(crate) fn convert_http_route(route: &HttpRoute) -> (HttpRouteConfig, Result<(), RouteError>) {
+/// ResolvedRefs check. The rule itself must not be served as it stands.
+pub(crate) fn convert_http_route(route: &HttpRoute) -> (HttpRouteConfig, FailedRules) {
     let ns = route_namespace(&route.metadata);
-    let mut first = None;
+    let mut failed = FailedRules::new();
     let rules = route
         .spec
         .rules
@@ -186,7 +187,7 @@ pub(crate) fn convert_http_route(route: &HttpRoute) -> (HttpRouteConfig, Result<
         .map(|(i, r)| {
             let (rule, err) = convert_http_rule(r, ns);
             if let Some(e) = err {
-                first.get_or_insert(e.at(format_args!("rule {}", i)));
+                failed.push((i, e.at(format_args!("rule {}", i))));
             }
             rule
         })
@@ -197,7 +198,7 @@ pub(crate) fn convert_http_route(route: &HttpRoute) -> (HttpRouteConfig, Result<
         hostnames: route.spec.hostnames.clone().unwrap_or_default(),
         rules,
     };
-    (config, first.map_or(Ok(()), Err))
+    (config, failed)
 }
 
 fn convert_http_rule(rule: &HttpRouteRules, ns: &str) -> (HttpRouteRule, Option<RouteError>) {
@@ -207,8 +208,8 @@ fn convert_http_rule(rule: &HttpRouteRules, ns: &str) -> (HttpRouteRule, Option<
         .map(|m| m.iter().map(convert_http_match).collect::<Vec<_>>())
         .unwrap_or_default();
 
-    // A filter this proxy cannot represent fails the route, never dropped
-    // while the route serves without it.
+    // A filter this proxy cannot represent fails the rule, never dropped
+    // while the rule serves without it.
     let mut first = None;
     if rule.session_persistence.is_some() {
         first = Some(RouteError::unsupported(
@@ -251,7 +252,7 @@ fn convert_http_rule(rule: &HttpRouteRules, ns: &str) -> (HttpRouteRule, Option<
         .collect();
 
     let timeouts = rule.timeouts.as_ref().map(convert_timeouts);
-    // Like a filter: a retry this proxy cannot follow fails the route.
+    // Like a filter: a retry this proxy cannot follow fails the rule.
     let retry = rule.retry.as_ref().and_then(|r| match convert_retry(r) {
         Ok(retry) => Some(retry),
         Err(e) => {
@@ -596,7 +597,7 @@ fn convert_http_backend_ref(
 
 /// Per-backend filters (e.g. BackendRequestHeaderModifier). The data plane
 /// applies only header modifiers per backend: any other type fails the
-/// route like an unsupported rule filter, instead of serving without it.
+/// rule like an unsupported rule filter, instead of serving without it.
 fn convert_backend_ref_filter(
     f: &HttpRouteRulesBackendRefsFilters,
 ) -> Result<HttpRouteFilter, RouteError> {
@@ -687,11 +688,10 @@ fn convert_retry(r: &HttpRouteRulesRetry) -> Result<crate::config::HttpRouteRetr
 // GRPC route conversion
 // ---------------------------------------------------------------------------
 
-/// As [`convert_http_route`]: `Err` names the first part the proxy cannot
-/// represent, left out of a config that keeps every backendRef.
-pub(crate) fn convert_grpc_route(route: &GrpcRoute) -> (GrpcRouteConfig, Result<(), RouteError>) {
+/// As [`convert_http_route`].
+pub(crate) fn convert_grpc_route(route: &GrpcRoute) -> (GrpcRouteConfig, FailedRules) {
     let ns = route_namespace(&route.metadata);
-    let mut first = None;
+    let mut failed = FailedRules::new();
     let rules = route
         .spec
         .rules
@@ -701,7 +701,7 @@ pub(crate) fn convert_grpc_route(route: &GrpcRoute) -> (GrpcRouteConfig, Result<
         .map(|(i, r)| {
             let (rule, err) = convert_grpc_rule(r, ns);
             if let Some(e) = err {
-                first.get_or_insert(e.at(format_args!("rule {}", i)));
+                failed.push((i, e.at(format_args!("rule {}", i))));
             }
             rule
         })
@@ -711,7 +711,7 @@ pub(crate) fn convert_grpc_route(route: &GrpcRoute) -> (GrpcRouteConfig, Result<
         hostnames: route.spec.hostnames.clone().unwrap_or_default(),
         rules,
     };
-    (config, first.map_or(Ok(()), Err))
+    (config, failed)
 }
 
 fn convert_grpc_rule(rule: &GrpcRouteRules, ns: &str) -> (GrpcRouteRule, Option<RouteError>) {
@@ -955,7 +955,7 @@ fn convert_l4_backend_refs<B: L4BackendRefAccess>(
         .collect()
 }
 
-pub(crate) fn convert_tcp_route(route: &TcpRoute) -> (TcpRouteConfig, Result<(), RouteError>) {
+pub(crate) fn convert_tcp_route(route: &TcpRoute) -> (TcpRouteConfig, FailedRules) {
     let ns = route_namespace(&route.metadata);
     let rules = route
         .spec
@@ -969,10 +969,10 @@ pub(crate) fn convert_tcp_route(route: &TcpRoute) -> (TcpRouteConfig, Result<(),
         parent_refs: Vec::new(),
         rules,
     };
-    (config, Ok(()))
+    (config, FailedRules::new())
 }
 
-pub(crate) fn convert_tls_route(route: &TlsRoute) -> (TlsRouteConfig, Result<(), RouteError>) {
+pub(crate) fn convert_tls_route(route: &TlsRoute) -> (TlsRouteConfig, FailedRules) {
     let ns = route_namespace(&route.metadata);
     let hostnames = route.spec.hostnames.clone();
     let rules = route
@@ -988,10 +988,10 @@ pub(crate) fn convert_tls_route(route: &TlsRoute) -> (TlsRouteConfig, Result<(),
         hostnames,
         rules,
     };
-    (config, Ok(()))
+    (config, FailedRules::new())
 }
 
-pub(crate) fn convert_udp_route(route: &UdpRoute) -> (UdpRouteConfig, Result<(), RouteError>) {
+pub(crate) fn convert_udp_route(route: &UdpRoute) -> (UdpRouteConfig, FailedRules) {
     let ns = route_namespace(&route.metadata);
     let rules = route
         .spec
@@ -1005,7 +1005,7 @@ pub(crate) fn convert_udp_route(route: &UdpRoute) -> (UdpRouteConfig, Result<(),
         parent_refs: Vec::new(),
         rules,
     };
-    (config, Ok(()))
+    (config, FailedRules::new())
 }
 
 // ---------------------------------------------------------------------------
@@ -1177,7 +1177,7 @@ mod tests {
 
         for (route, part) in [(auth, "ExternalAuth"), (sticky, "sessionPersistence")] {
             let route: HttpRoute = serde_json::from_value(route).unwrap();
-            let err = convert_http_route(&route).1.unwrap_err();
+            let (_, err) = &convert_http_route(&route).1[0];
             assert_eq!(err.reason.as_str(), "UnsupportedValue", "{err}");
             assert!(err.to_string().contains(part), "{err}");
         }
@@ -1186,7 +1186,7 @@ mod tests {
     /// A GRPCRoute reaches the config as the API writes it: service and
     /// method matches, one left out matching any, headers, its three
     /// filters, backendRefs with their header modifiers. ExtensionRef and
-    /// a mirror on a backendRef fail the route, naming the part.
+    /// a mirror on a backendRef fail the rule, naming the part.
     #[test]
     fn a_grpc_route_converts_as_written() {
         let route: GrpcRoute = serde_json::from_value(serde_json::json!({
@@ -1214,8 +1214,8 @@ mod tests {
             },
         }))
         .unwrap();
-        let (config, result) = convert_grpc_route(&route);
-        result.unwrap();
+        let (config, failed) = convert_grpc_route(&route);
+        assert!(failed.is_empty(), "{failed:?}");
         assert_eq!(config.hostnames, ["grpc.test"]);
         let rule = &config.rules[0];
         let exact = rule.matches[0].method.as_ref().unwrap();
@@ -1271,7 +1271,7 @@ mod tests {
                 "metadata": {"name": "g", "namespace": "apps"}, "spec": spec,
             }))
             .unwrap();
-            let err = convert_grpc_route(&route).1.unwrap_err();
+            let (_, err) = &convert_grpc_route(&route).1[0];
             assert_eq!(err.reason.as_str(), "UnsupportedValue");
             assert!(err.to_string().contains(part), "{err}");
         }

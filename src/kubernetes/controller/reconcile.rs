@@ -112,6 +112,7 @@ async fn write_route_statuses(
                 accepted: ra.accepted,
                 accepted_reason: ra.accepted_reason,
                 message: ra.message.clone(),
+                partially_invalid: ra.partially_invalid.clone(),
                 refs_resolved: ra.refs_resolved,
                 refs_reason: ra.refs_reason,
                 refs_message: ra.refs_message.clone(),
@@ -1286,9 +1287,10 @@ mod tests {
         );
     }
 
-    /// A served route edited to ask for what the proxy does not do is no
-    /// longer served, and says why. With the standard types its edit did not
-    /// decode, and the last version went on being served.
+    /// A served route edited to ask for what the proxy does not do forwards
+    /// no more, and says why. With the standard types its edit did not
+    /// decode, and the last version went on being served. PartiallyInvalid
+    /// is there while a rule fails beside a good one, and gone after.
     #[tokio::test]
     async fn a_route_edited_to_ask_the_unsupported_stops_being_served() {
         let mut p = Pipeline::new();
@@ -1311,23 +1313,49 @@ mod tests {
                 "protocol": "HTTP", "backendRef": {"name": "auth", "port": 8080}}}),
         )
         .unwrap()]);
-        apply(&mut p.cluster.http_routes, edited);
+        apply(&mut p.cluster.http_routes, edited.clone());
         p.api.clear();
         p.pass(&gw).await.unwrap();
         let patch = p
             .api
             .status_patch("httproutes", "r")
             .expect("the route's status");
-        let accepted = patch["status"]["parents"][0]["conditions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["type"] == "Accepted")
-            .unwrap()
-            .clone();
-        assert_eq!(accepted["status"], "False", "{accepted}");
-        assert_eq!(accepted["reason"], "UnsupportedValue", "{accepted}");
-        assert!(p.served(&gw).unwrap().config.http_routes.is_empty());
+        let condition = |patch: &serde_json::Value, kind: &str| {
+            let conditions = patch["status"]["parents"][0]["conditions"].as_array();
+            let found = conditions.unwrap().iter().find(|c| c["type"] == kind);
+            found.map(|c| (c["status"].clone(), c["reason"].clone()))
+        };
+        let is = |status: &str, reason: &str| Some((status.into(), reason.into()));
+        assert_eq!(
+            condition(&patch, "Accepted"),
+            is("False", "UnsupportedValue")
+        );
+        assert_eq!(condition(&patch, "PartiallyInvalid"), None);
+        let rules = p.served(&gw).unwrap().config.http_routes[0].rules.clone();
+        assert!(rules[0].backend_refs.is_empty() && rules[0].filters.is_empty());
+
+        let good = testkit::with_backend(testkit::http_route("r", &["gw"], 3), "web", 80);
+        let mut mixed = good.clone();
+        let rules = mixed.spec.rules.as_mut().unwrap();
+        rules.extend(edited.spec.rules.unwrap());
+        apply(&mut p.cluster.http_routes, mixed);
+        p.api.clear();
+        p.pass(&gw).await.unwrap();
+        let patch = p.api.status_patch("httproutes", "r").expect("the status");
+        assert_eq!(condition(&patch, "Accepted"), is("True", "Accepted"));
+        assert_eq!(
+            condition(&patch, "PartiallyInvalid"),
+            is("True", "UnsupportedValue")
+        );
+
+        let mut good = good;
+        good.metadata.generation = Some(4);
+        apply(&mut p.cluster.http_routes, good);
+        p.api.clear();
+        p.pass(&gw).await.unwrap();
+        let patch = p.api.status_patch("httproutes", "r").expect("the status");
+        assert_eq!(condition(&patch, "Accepted"), is("True", "Accepted"));
+        assert_eq!(condition(&patch, "PartiallyInvalid"), None);
     }
 
     /// A ListenerSet the Gateway admits adds its listeners to what is
@@ -3553,6 +3581,7 @@ mod tests {
             accepted: true,
             accepted_reason: "Accepted",
             message: "Accepted".to_string(),
+            partially_invalid: None,
             refs_resolved: true,
             refs_reason: "ResolvedRefs",
             refs_message: "ok".to_string(),

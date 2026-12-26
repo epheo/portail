@@ -511,6 +511,7 @@ mod tests {
             accepted: true,
             accepted_reason: "Accepted",
             message: "Accepted".into(),
+            partially_invalid: None,
             refs_resolved: true,
             refs_reason: "ResolvedRefs",
             refs_message: "All references resolved".into(),
