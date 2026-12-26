@@ -44,6 +44,7 @@ pub(crate) struct Plan {
 }
 
 /// Status from translation alone; Programmed comes from reports.
+#[derive(Default)]
 pub(crate) struct Statuses {
     pub accepted: status::GatewayCondition,
     pub listeners: HashMap<String, status::ListenerStatus>,
@@ -61,26 +62,6 @@ pub(crate) struct Statuses {
     /// The ListenerSets naming the Gateway: route entries for them are this
     /// pass's to write.
     pub listener_sets: Vec<(String, String)>,
-}
-
-impl Statuses {
-    /// What a pass that failed past validation still says.
-    fn translation_only(
-        accepted: status::GatewayCondition,
-        listeners: HashMap<String, status::ListenerStatus>,
-    ) -> Self {
-        Statuses {
-            accepted,
-            listeners,
-            routes: Vec::new(),
-            policies: Vec::new(),
-            observed_routes: Vec::new(),
-            observed_policies: Vec::new(),
-            backend_tls: Vec::new(),
-            observed_backend_tls: Vec::new(),
-            listener_sets: Vec::new(),
-        }
-    }
 }
 
 /// Translation failed: nothing new to serve, the snapshot served stays.
@@ -101,7 +82,17 @@ pub(crate) enum Unplanned {
 }
 
 impl Unplanned {
-    fn rejected(statuses: Statuses, error: String) -> Self {
+    /// What a pass that failed past validation still says.
+    fn rejected(
+        accepted: status::GatewayCondition,
+        listeners: HashMap<String, status::ListenerStatus>,
+        error: String,
+    ) -> Self {
+        let statuses = Statuses {
+            accepted,
+            listeners,
+            ..Default::default()
+        };
         Unplanned::Rejected(Box::new(Rejected { statuses, error }))
     }
 }
@@ -311,10 +302,7 @@ pub(crate) async fn translate(
             // What it would have read is unknown: anything wakes it.
             crate::kubernetes::reads::record_everything();
             error!("Failed to translate Gateway {}/{}: {}", gw_ns, gw_name, e);
-            return Err(Unplanned::rejected(
-                Statuses::translation_only(accepted, listeners),
-                e.to_string(),
-            ));
+            return Err(Unplanned::rejected(accepted, listeners, e.to_string()));
         }
     };
 
@@ -353,10 +341,7 @@ pub(crate) async fn translate(
                     "Failed to translate Gateway {}/{}: {}",
                     gw_ns, gw_name, e.message
                 );
-                return Err(Unplanned::rejected(
-                    Statuses::translation_only(accepted, listeners),
-                    e.message,
-                ));
+                return Err(Unplanned::rejected(accepted, listeners, e.message));
             }
         };
     let me = GatewayKey::new(gw_ns.clone(), gw_name.clone());
@@ -376,10 +361,7 @@ pub(crate) async fn translate(
                 return Err(Unplanned::Retry(why));
             }
             error!("Failed to translate Gateway {}/{}: {}", gw_ns, gw_name, why);
-            return Err(Unplanned::rejected(
-                Statuses::translation_only(accepted, listeners),
-                why,
-            ));
+            return Err(Unplanned::rejected(accepted, listeners, why));
         }
     };
     let backend_tls = backend_tls::for_backends(&https, services, policies, |ns, name| {

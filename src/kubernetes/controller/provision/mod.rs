@@ -45,7 +45,9 @@ use crate::sync::{sha256_hex, Transport};
 
 pub(crate) use render::ControllerEndpoint;
 
-/// What provisioning left for the snapshot and the status.
+/// What provisioning left for the snapshot and the status. By default
+/// nothing is provisioned: listeners bind their published ports.
+#[derive(Default)]
 pub(crate) struct Provisioned {
     /// The port bound per (transport, published port) where a Service maps
     /// one onto the other: the snapshot listener's `targetPort`.
@@ -56,14 +58,6 @@ pub(crate) struct Provisioned {
 }
 
 impl Provisioned {
-    /// Nothing provisioned: listeners bind their published ports.
-    pub(crate) fn unmanaged() -> Self {
-        Self {
-            bound_ports: BTreeMap::new(),
-            problem: None,
-        }
-    }
-
     /// Give `config`'s listeners their bound ports.
     pub(crate) fn stamp(&self, config: &mut PortailConfig) {
         for l in &mut config.gateway.listeners {
@@ -650,7 +644,7 @@ pub(crate) async fn reconcile(
     let result = if unmanaged {
         delete_all_but(ctx, gateway, &[])
             .await
-            .map(|()| Provisioned::unmanaged())
+            .map(|()| Provisioned::default())
     } else {
         provision(ctx, gateway, params).await
     };

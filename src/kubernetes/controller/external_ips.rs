@@ -22,6 +22,7 @@ use kube::ResourceExt;
 use super::params::{self, Params};
 use super::provision;
 use super::reconcile::{class_owner, ClassOwner};
+use super::wakes::Wakes;
 use super::ControllerCtx;
 use crate::kubernetes::crds::{Provisioning, ServiceType};
 use crate::sync::GatewayKey;
@@ -174,21 +175,10 @@ pub(crate) fn assign(
 }
 
 /// What each Gateway's last pass asked for and was allowed.
+#[derive(Default)]
 pub(crate) struct Claims {
     asked: Mutex<HashMap<GatewayKey, BTreeSet<IpAddr>>>,
-    wakes: mpsc::UnboundedSender<GatewayKey>,
-    receiver: Mutex<Option<mpsc::UnboundedReceiver<GatewayKey>>>,
-}
-
-impl Default for Claims {
-    fn default() -> Self {
-        let (wakes, receiver) = mpsc::unbounded();
-        Self {
-            asked: Mutex::default(),
-            wakes,
-            receiver: Mutex::new(Some(receiver)),
-        }
-    }
+    wakes: Wakes<GatewayKey>,
 }
 
 impl Claims {
@@ -236,17 +226,14 @@ impl Claims {
         }
         for (other, ips) in asked {
             if other != gateway && !ips.is_disjoint(moved) {
-                let _ = self.wakes.unbounded_send(other.clone());
+                self.wakes.send(other.clone());
             }
         }
     }
 
     /// Every Gateway to reconcile again for its addresses. Taken once.
     pub(crate) fn wakes(&self) -> Option<mpsc::UnboundedReceiver<GatewayKey>> {
-        self.receiver
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
+        self.wakes.take()
     }
 }
 

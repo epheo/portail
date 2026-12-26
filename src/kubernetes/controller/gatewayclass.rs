@@ -157,11 +157,7 @@ async fn pass(ctx: &ControllerCtx) -> bool {
 fn accepted(ctx: &ControllerCtx, class: &GatewayClass) -> GatewayCondition {
     match params::check_class(ctx, class) {
         Ok(()) => GatewayCondition::ok("Accepted", "GatewayClass accepted by portail controller"),
-        Err(why) => GatewayCondition {
-            ok: false,
-            reason: "InvalidParameters".into(),
-            message: why,
-        },
+        Err(why) => GatewayCondition::failed("InvalidParameters", why),
     }
 }
 

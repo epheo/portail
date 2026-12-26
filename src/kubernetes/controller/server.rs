@@ -69,7 +69,7 @@ const MAX_HEAD: usize = 32 * 1024;
 /// replaces its poll: room for 512 data-plane pods per controller, each
 /// connection at most its read buffer and a TLS record or two, about
 /// 64 MiB in all.
-const MAX_CONNECTIONS: usize = 1024;
+pub(super) const MAX_CONNECTIONS: usize = 1024;
 /// The TLS handshake, the request head and the body each, and a response
 /// write that makes no progress: in-cluster they take milliseconds; 5s
 /// absorbs a loaded node and frees a stalled peer's connection in a sixth
@@ -99,29 +99,8 @@ impl SyncServer {
     /// `per_peer`: the open connections one peer IP may hold
     /// (`--sync-peer-connections`); `per_gateway`: the polls each Gateway's
     /// data planes are sure of (`--sync-gateway-polls`).
-    pub(crate) fn new(
-        ctx: Arc<ControllerCtx>,
-        auth: Authenticator,
-        signer: ServingKey,
-        lapses: Arc<Lapses>,
-        shutdown: CancellationToken,
-        per_peer: usize,
-        per_gateway: usize,
-    ) -> Arc<Self> {
-        Self::with_connections(
-            ctx,
-            auth,
-            signer,
-            lapses,
-            shutdown,
-            MAX_CONNECTIONS,
-            per_peer,
-            per_gateway,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
-    fn with_connections(
+    pub(crate) fn new(
         ctx: Arc<ControllerCtx>,
         auth: Authenticator,
         signer: ServingKey,
@@ -998,6 +977,7 @@ mod tests {
             ca.serving_key(),
             lapses,
             shutdown.clone(),
+            MAX_CONNECTIONS,
             DEFAULT_SYNC_PEER_CONNECTIONS,
             per_gateway,
         );
@@ -1306,6 +1286,7 @@ mod tests {
             ca.serving_key(),
             Lapses::new().0,
             CancellationToken::new(),
+            MAX_CONNECTIONS,
             DEFAULT_SYNC_PEER_CONNECTIONS,
             DEFAULT_SYNC_GATEWAY_POLLS,
         );
@@ -1938,6 +1919,7 @@ mod tests {
             signer(),
             lapses,
             CancellationToken::new(),
+            MAX_CONNECTIONS,
             DEFAULT_SYNC_PEER_CONNECTIONS,
             DEFAULT_SYNC_GATEWAY_POLLS,
         );
@@ -2042,6 +2024,7 @@ mod tests {
             signer(),
             Lapses::new().0,
             CancellationToken::new(),
+            MAX_CONNECTIONS,
             DEFAULT_SYNC_PEER_CONNECTIONS,
             DEFAULT_SYNC_GATEWAY_POLLS,
         );
@@ -2338,7 +2321,7 @@ mod tests {
     async fn connections_over_the_cap_wait_to_be_accepted() {
         let (ca, connector, name) = tls_client();
         let f = fixture().await;
-        let server = SyncServer::with_connections(
+        let server = SyncServer::new(
             f.ctx.clone(),
             authenticator(f.api.client(), &f.serial),
             signer(),
@@ -2446,7 +2429,7 @@ mod tests {
     async fn one_peer_holds_its_share_of_connections() {
         let (ca, connector, name) = tls_client();
         let f = fixture().await;
-        let server = SyncServer::with_connections(
+        let server = SyncServer::new(
             f.ctx.clone(),
             authenticator(f.api.client(), &f.serial),
             signer(),
@@ -2527,7 +2510,7 @@ mod tests {
         });
         snapshot.version = "big".into();
         assert!(f.ctx.hub.publish(snapshot));
-        let server = SyncServer::with_connections(
+        let server = SyncServer::new(
             f.ctx.clone(),
             authenticator(f.api.client(), &f.serial),
             signer(),

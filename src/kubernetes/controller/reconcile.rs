@@ -577,7 +577,7 @@ pub(super) async fn publish(gateway: &Gateway, ctx: &ControllerCtx) -> Step {
             ctx.backends.refresh(&key, &ctx.hub, &ctx.reports);
             (provisioned, published)
         }
-        _ => (Provisioned::unmanaged(), drop_gone_gateways(ctx, &key)),
+        _ => (Provisioned::default(), drop_gone_gateways(ctx, &key)),
     };
     // A delete in the meantime already ran its forget: a slot published
     // now would serve a deleted Gateway until the next delete event, or,
@@ -3344,7 +3344,7 @@ mod tests {
                 Err(Unplanned::Rejected(rejected)) => Err(rejected),
                 Err(Unplanned::Retry(why)) => panic!("{why}"),
             },
-            provisioned: Provisioned::unmanaged(),
+            provisioned: Provisioned::default(),
             invalid_parameters: Some("GatewayParameters default/missing not found".into()),
             published: false,
             pending_until: None,
