@@ -237,66 +237,33 @@ pub struct PortailConfig {
 }
 
 impl PortailConfig {
-    /// Every backend name a route or a mirror names.
-    pub fn backend_names(&self) -> impl Iterator<Item = &str> {
-        self.http_backend_refs()
-            .chain(self.l4_backend_refs())
-            .map(|br| br.name.as_str())
-    }
-
-    /// The backendRefs of HTTP rules and of their mirrors.
-    pub(crate) fn http_backend_refs(&self) -> impl Iterator<Item = &BackendRef> {
-        self.http_routes
-            .iter()
-            .flat_map(|r| &r.rules)
-            .flat_map(|rule| {
-                let mirrors = rule.filters.iter().filter_map(|f| match f {
+    /// The backendRefs of HTTP and gRPC rules, and of their mirrors.
+    pub(crate) fn rule_backend_refs(&self) -> impl Iterator<Item = &BackendRef> {
+        let http = self.http_routes.iter().flat_map(|r| &r.rules);
+        let grpc = self.grpc_routes.iter().flat_map(|r| &r.rules);
+        http.map(|r| (&r.backend_refs, &r.filters))
+            .chain(grpc.map(|r| (&r.backend_refs, &r.filters)))
+            .flat_map(|(refs, filters)| {
+                let mirrors = filters.iter().filter_map(|f| match f {
                     HttpRouteFilter::RequestMirror { config } => Some(&config.backend_ref),
                     _ => None,
                 });
-                rule.backend_refs.iter().chain(mirrors)
+                refs.iter().chain(mirrors)
             })
     }
 
-    /// The backendRefs of HTTP rules and of their mirrors, to change.
-    pub(crate) fn http_backend_refs_mut(&mut self) -> impl Iterator<Item = &mut BackendRef> {
-        self.http_routes
-            .iter_mut()
-            .flat_map(|r| &mut r.rules)
-            .flat_map(|rule| {
-                let mirrors = rule.filters.iter_mut().filter_map(|f| match f {
+    /// [`Self::rule_backend_refs`], to change.
+    pub(crate) fn rule_backend_refs_mut(&mut self) -> impl Iterator<Item = &mut BackendRef> {
+        let http = self.http_routes.iter_mut().flat_map(|r| &mut r.rules);
+        let grpc = self.grpc_routes.iter_mut().flat_map(|r| &mut r.rules);
+        http.map(|r| (&mut r.backend_refs, &mut r.filters))
+            .chain(grpc.map(|r| (&mut r.backend_refs, &mut r.filters)))
+            .flat_map(|(refs, filters)| {
+                let mirrors = filters.iter_mut().filter_map(|f| match f {
                     HttpRouteFilter::RequestMirror { config } => Some(&mut config.backend_ref),
                     _ => None,
                 });
-                rule.backend_refs.iter_mut().chain(mirrors)
-            })
-    }
-
-    /// The backendRefs of gRPC rules and of their mirrors.
-    pub(crate) fn grpc_backend_refs(&self) -> impl Iterator<Item = &BackendRef> {
-        self.grpc_routes
-            .iter()
-            .flat_map(|r| &r.rules)
-            .flat_map(|rule| {
-                let mirrors = rule.filters.iter().filter_map(|f| match f {
-                    HttpRouteFilter::RequestMirror { config } => Some(&config.backend_ref),
-                    _ => None,
-                });
-                rule.backend_refs.iter().chain(mirrors)
-            })
-    }
-
-    /// The backendRefs of gRPC rules and of their mirrors, to change.
-    pub(crate) fn grpc_backend_refs_mut(&mut self) -> impl Iterator<Item = &mut BackendRef> {
-        self.grpc_routes
-            .iter_mut()
-            .flat_map(|r| &mut r.rules)
-            .flat_map(|rule| {
-                let mirrors = rule.filters.iter_mut().filter_map(|f| match f {
-                    HttpRouteFilter::RequestMirror { config } => Some(&mut config.backend_ref),
-                    _ => None,
-                });
-                rule.backend_refs.iter_mut().chain(mirrors)
+                refs.iter_mut().chain(mirrors)
             })
     }
 

@@ -432,45 +432,13 @@ impl PortailConfig {
                 http_route.rules.len()
             );
 
-            // Each route alone: one that fails is left out (lenient) and the
-            // rest still goes live.
-            let compiled = match super::compile::compile_http_route(http_route) {
-                Ok(compiled) => compiled,
-                Err(e) if policy == BuildPolicy::Strict => {
-                    return Err(anyhow!("HTTP route {}: {}", route_idx, e));
-                }
+            let rules = match super::compile::compile_http_route(http_route) {
+                Ok(compiled) => self.table_rules(&compiled, &mut resolver)?,
                 Err(e) => {
-                    tracing::warn!(
-                        "Skipping HTTP route {} {:?} ({}): {}",
-                        route_idx,
-                        http_route.hostnames,
-                        e.reason.as_str(),
-                        e
-                    );
+                    refuse_route(policy, "HTTP", route_idx, &http_route.hostnames, e)?;
                     continue;
                 }
             };
-
-            // Per-rule work once, however many listeners and hostnames.
-            let mut rules = Vec::new();
-            for (rule_idx, rule) in compiled.rules.iter().enumerate() {
-                tracing::debug!(
-                    "    Processing rule {}: {} matches, {} backend_refs",
-                    rule_idx,
-                    rule.matches.len(),
-                    rule.source.backend_refs.len()
-                );
-                let backends = self.rule_backends(rule, &mut resolver)?;
-                let filters = rule_filters(&rule.filters, &mut resolver)?;
-                let timeouts = rule.source.timeouts.as_ref();
-                let retry = rule.retry.as_ref();
-                rules.extend(
-                    rule.matches
-                        .iter()
-                        .map(|m| m.to_rule(&filters, &backends, timeouts, retry)),
-                );
-            }
-
             self.place_rules(&mut route_table.http, http_route, route_idx, "HTTP", &rules);
         }
         route_table.sort_http_routes();
@@ -479,20 +447,7 @@ impl PortailConfig {
         // `/{service}/{method}` path, in their own scopes: a request goes to
         // them or to the HTTP ones by its content-type, never to both.
         for (route_idx, grpc_route) in self.grpc_routes.iter().enumerate() {
-            // One that fails is left out (lenient) and the rest goes live.
-            let refuse = |e: super::compile::RouteError| -> Result<()> {
-                if policy == BuildPolicy::Strict {
-                    return Err(anyhow!("gRPC route {}: {}", route_idx, e));
-                }
-                tracing::warn!(
-                    "Skipping gRPC route {} {:?} ({}): {}",
-                    route_idx,
-                    grpc_route.hostnames,
-                    e.reason.as_str(),
-                    e
-                );
-                Ok(())
-            };
+            let refuse = |e| refuse_route(policy, "gRPC", route_idx, &grpc_route.hostnames, e);
             let (http, ranks) = match super::compile::grpc_as_http(grpc_route) {
                 Ok(translated) => translated,
                 Err(e) => {
@@ -500,22 +455,15 @@ impl PortailConfig {
                     continue;
                 }
             };
-            let compiled = match super::compile::compile_http_route(&http) {
-                Ok(compiled) => compiled,
+            let mut rules = match super::compile::compile_http_route(&http) {
+                Ok(compiled) => self.table_rules(&compiled, &mut resolver)?,
                 Err(e) => {
                     refuse(e)?;
                     continue;
                 }
             };
-            let mut rules = Vec::new();
-            for (rule, rule_ranks) in compiled.rules.iter().zip(&ranks) {
-                let backends = self.rule_backends(rule, &mut resolver)?;
-                let filters = rule_filters(&rule.filters, &mut resolver)?;
-                for (m, rank) in rule.matches.iter().zip(rule_ranks) {
-                    let mut routing_rule = m.to_rule(&filters, &backends, None, None);
-                    routing_rule.grpc_rank = *rank;
-                    rules.push(routing_rule);
-                }
+            for (rule, rank) in rules.iter_mut().zip(ranks) {
+                rule.grpc_rank = rank;
             }
             self.place_rules(&mut route_table.grpc, &http, route_idx, "gRPC", &rules);
         }
@@ -677,6 +625,29 @@ pub(crate) fn takes_http_routes(listener: &ListenerConfig) -> bool {
     matches!(listener.protocol, Protocol::HTTP | Protocol::HTTPS)
 }
 
+/// A route that does not compile: fatal, or left out alone (lenient) and
+/// the rest still goes live.
+fn refuse_route(
+    policy: BuildPolicy,
+    kind: &str,
+    route_idx: usize,
+    hostnames: &[String],
+    e: super::compile::RouteError,
+) -> Result<()> {
+    if policy == BuildPolicy::Strict {
+        return Err(anyhow!("{} route {}: {}", kind, route_idx, e));
+    }
+    tracing::warn!(
+        "Skipping {} route {} {:?} ({}): {}",
+        kind,
+        route_idx,
+        hostnames,
+        e.reason.as_str(),
+        e
+    );
+    Ok(())
+}
+
 /// Listeners a route's parentRefs select, for every route kind in both
 /// modes. In Kubernetes mode each ref names one listener the reconciler
 /// accepted the route on; in a file config an unset sectionName or port
@@ -685,10 +656,6 @@ fn find_listeners_for_route<'a>(
     parent_refs: &[ParentRef],
     gateway: &'a GatewayConfig,
 ) -> Vec<&'a ListenerConfig> {
-    if parent_refs.is_empty() {
-        return Vec::new();
-    }
-
     let mut matched = Vec::new();
     for pr in parent_refs {
         let candidates = gateway.listeners.iter().filter(|l| pr.selects(l));
@@ -804,6 +771,26 @@ impl PortailConfig {
                 }
             }
         }
+    }
+
+    /// The table's rules for one route, one per match: the work of each
+    /// rule once, however many listeners and hostnames they go to.
+    fn table_rules(
+        &self,
+        compiled: &[CompiledRule],
+        resolver: &mut Resolver,
+    ) -> Result<Vec<crate::routing::HttpRouteRule>> {
+        let mut rules = Vec::new();
+        for rule in compiled {
+            let backends = self.rule_backends(rule, resolver)?;
+            let filters = rule_filters(&rule.filters, resolver)?;
+            rules.extend(
+                rule.matches
+                    .iter()
+                    .map(|m| m.to_rule(rule, &filters, &backends)),
+            );
+        }
+        Ok(rules)
     }
 
     /// Backends of one compiled rule, resolved through `resolver`.

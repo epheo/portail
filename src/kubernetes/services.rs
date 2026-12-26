@@ -121,7 +121,7 @@ impl NamedPortCache {
 /// reads the Services it routes to, and no other.
 ///
 /// Headless pod IPs are not special-cased: their per-pod A-records are resolved
-/// at the data plane via STRICT_DNS ([`crate::routing::Backend::all_with_weight`])
+/// at the data plane via STRICT_DNS ([`crate::dns`])
 /// and refreshed by the DNS-refresh task, so no cluster-wide EndpointSlice watch
 /// is needed. The one thing the Service spec cannot give us is a *named*
 /// targetPort's numeric value; those are returned as [`NamedTargetPortReq`]s for
@@ -264,8 +264,7 @@ impl NamedTargetPortReq {
 /// not read.
 pub(crate) fn referenced_backends(config: &PortailConfig) -> HashSet<(String, u16)> {
     config
-        .http_backend_refs()
-        .chain(config.grpc_backend_refs())
+        .rule_backend_refs()
         .chain(config.l4_backend_refs())
         .filter(|b| !b.invalid)
         .map(|b| (b.name.clone(), b.port))
@@ -277,8 +276,7 @@ pub(crate) fn referenced_backends(config: &PortailConfig) -> HashSet<(String, u1
 /// Passthrough only, where the client's TLS reaches the backend.
 pub(crate) fn verifiable_backends(config: &PortailConfig) -> BTreeSet<(String, u16)> {
     config
-        .http_backend_refs()
-        .chain(config.grpc_backend_refs())
+        .rule_backend_refs()
         .filter(|b| !b.invalid)
         .map(|b| (b.name.clone(), b.port))
         .collect()

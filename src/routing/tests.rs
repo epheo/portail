@@ -53,16 +53,6 @@ fn resolve_socket_addrs_ip_literal_is_single_and_resolver_free() {
 }
 
 #[test]
-fn all_with_weight_ip_literal_yields_one_weighted_backend() {
-    let backends = Backend::all_with_weight("10.0.0.5".to_string(), 8080, 3).unwrap();
-    assert_eq!(backends.len(), 1);
-    assert_eq!(backends[0].socket_addr, "10.0.0.5:8080".parse().unwrap());
-    assert_eq!(backends[0].weight, 3);
-    // Original address is retained for TLS SNI.
-    assert_eq!(backends[0].server_name, "10.0.0.5");
-}
-
-#[test]
 fn dials_as_compares_each_rules_addresses_whatever_their_order() {
     let table = |a: &[u16], b: &[u16]| {
         let mut t = RouteTable::new();

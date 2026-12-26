@@ -244,8 +244,7 @@ pub(crate) fn emit(config: &mut PortailConfig, decisions: &HashMap<(String, u16)
             Some(Some(verify)) => r.tls = Some(verify.clone()),
         }
     };
-    config.http_backend_refs_mut().for_each(decide);
-    config.grpc_backend_refs_mut().for_each(decide);
+    config.rule_backend_refs_mut().for_each(decide);
     config.backend_cas = bundles;
 }
 

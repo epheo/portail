@@ -24,7 +24,7 @@ use crate::config::compile::FailedRules;
 use crate::config::*;
 use crate::logging::warn;
 
-use super::parent_ref::L4BackendRefAccess;
+use super::parent_ref::BackendRefAccess;
 
 // ---------------------------------------------------------------------------
 // Type alias for TLS certificate data
@@ -171,6 +171,110 @@ fn convert_listener(
 // HTTP route conversion
 // ---------------------------------------------------------------------------
 
+/// Convert any K8s header modifier struct with add/set/remove fields into HeaderModifierConfig.
+macro_rules! convert_header_mod {
+    ($hm:expr) => {
+        HeaderModifierConfig {
+            add: $hm
+                .add
+                .as_ref()
+                .map(|v| {
+                    v.iter()
+                        .map(|h| HttpHeader {
+                            name: h.name.clone(),
+                            value: h.value.clone(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            set: $hm
+                .set
+                .as_ref()
+                .map(|v| {
+                    v.iter()
+                        .map(|h| HttpHeader {
+                            name: h.name.clone(),
+                            value: h.value.clone(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            remove: $hm.remove.clone().unwrap_or_default(),
+        }
+    };
+}
+
+/// A RequestMirror filter, HTTPRoute's or GRPCRoute's: the two generated
+/// types differ in name only.
+macro_rules! convert_mirror {
+    ($rm:expr, $ns:expr) => {{
+        let rm = $rm;
+        let fraction = rm.fraction.as_ref().map(|f| crate::config::MirrorFraction {
+            numerator: f.numerator.max(0) as u32,
+            denominator: f.denominator.map(|d| d.max(1) as u32).unwrap_or(100),
+        });
+        let percent = rm.percent.map(|p| p.clamp(0, 100) as u32);
+        RequestMirrorConfig {
+            backend_ref: BackendRef {
+                name: backend_ref_name(
+                    &rm.backend_ref.name,
+                    rm.backend_ref.namespace.as_deref(),
+                    $ns,
+                    rm.backend_ref.group.as_deref(),
+                    rm.backend_ref.kind.as_deref(),
+                ),
+                port: rm.backend_ref.port.unwrap_or(80) as u16,
+                weight: 1,
+                group: rm.backend_ref.group.clone().unwrap_or_default(),
+                kind: rm
+                    .backend_ref
+                    .kind
+                    .clone()
+                    .unwrap_or_else(|| "Service".to_string()),
+                filters: vec![],
+                app_protocol: None,
+                invalid: false,
+                tls: None,
+            },
+            percent,
+            fraction,
+        }
+    }};
+}
+
+/// A backendRef of a rule and its own filters, HTTPRoute's or GRPCRoute's:
+/// the two generated types differ in name only. The data plane applies only
+/// header modifiers per backend: any other type is left out and named, as
+/// `convert_http_rule` does.
+macro_rules! convert_backend_ref {
+    ($br:expr, $ns:expr, $type:ident) => {{
+        let (br, mut first) = ($br, None);
+        let filters = convert_filters(&br.filters, &mut first, |f| match f.r#type {
+            $type::RequestHeaderModifier => {
+                let hm = f.request_header_modifier.as_ref();
+                hm.map(|hm| HttpRouteFilter::RequestHeaderModifier {
+                    config: convert_header_mod!(hm),
+                })
+                .ok_or_else(|| missing("RequestHeaderModifier"))
+            }
+            $type::ResponseHeaderModifier => {
+                let hm = f.response_header_modifier.as_ref();
+                hm.map(|hm| HttpRouteFilter::ResponseHeaderModifier {
+                    config: convert_header_mod!(hm),
+                })
+                .ok_or_else(|| missing("ResponseHeaderModifier"))
+            }
+            ref other => Err(RouteError::unsupported(format!(
+                "{:?} is not supported on a backendRef",
+                other
+            ))),
+        });
+        let mut backend = backend_ref(br, $ns, br.port.unwrap_or(80) as u16);
+        backend.filters = filters;
+        (backend, first)
+    }};
+}
+
 /// A failed rule has a part the proxy cannot represent: a filter type it
 /// does not support, or one missing its config. That part is left out and
 /// the rest converted, so the config keeps every backendRef for the
@@ -216,19 +320,7 @@ fn convert_http_rule(rule: &HttpRouteRules, ns: &str) -> (HttpRouteRule, Option<
             "sessionPersistence is not supported",
         ));
     }
-    let filters: Vec<HttpRouteFilter> = rule
-        .filters
-        .iter()
-        .flatten()
-        .enumerate()
-        .filter_map(|(i, f)| match convert_http_filter(f, ns) {
-            Ok(filter) => Some(filter),
-            Err(e) => {
-                first.get_or_insert(e.at(format_args!("filter {}", i)));
-                None
-            }
-        })
-        .collect();
+    let filters = convert_filters(&rule.filters, &mut first, |f| convert_http_filter(f, ns));
 
     // The CRD refuses backendRefs beside a redirect; a cluster that skips
     // CEL can send them. Unused, they are left out: never checked for
@@ -243,7 +335,7 @@ fn convert_http_rule(rule: &HttpRouteRules, ns: &str) -> (HttpRouteRule, Option<
         .filter(|_| !redirects)
         .enumerate()
         .map(|(i, br)| {
-            let (backend, err) = convert_http_backend_ref(br, ns);
+            let (backend, err) = convert_backend_ref!(br, ns, HttpRouteRulesBackendRefsFiltersType);
             if let Some(e) = err {
                 first.get_or_insert(e.at(format_args!("backendRef {}", i)));
             }
@@ -353,43 +445,9 @@ fn convert_query_param_match(q: &HttpRouteRulesMatchesQueryParams) -> HttpQueryP
 // HTTP filters
 // ---------------------------------------------------------------------------
 
-/// Convert any K8s header modifier struct with add/set/remove fields into HeaderModifierConfig.
-macro_rules! convert_header_mod {
-    ($hm:expr) => {
-        HeaderModifierConfig {
-            add: $hm
-                .add
-                .as_ref()
-                .map(|v| {
-                    v.iter()
-                        .map(|h| HttpHeader {
-                            name: h.name.clone(),
-                            value: h.value.clone(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
-            set: $hm
-                .set
-                .as_ref()
-                .map(|v| {
-                    v.iter()
-                        .map(|h| HttpHeader {
-                            name: h.name.clone(),
-                            value: h.value.clone(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
-            remove: $hm.remove.clone().unwrap_or_default(),
-        }
-    };
-}
-
 /// Gateway API: a filter type the implementation does not support sets
 /// Accepted=False with reason UnsupportedValue.
 fn convert_http_filter(f: &HttpRouteRulesFilters, ns: &str) -> Result<HttpRouteFilter, RouteError> {
-    let missing = |what: &str| RouteError::unsupported(format!("{} filter missing config", what));
     Ok(match f.r#type {
         HttpRouteRulesFiltersType::RequestHeaderModifier => {
             let hm = f
@@ -433,7 +491,7 @@ fn convert_http_filter(f: &HttpRouteRulesFilters, ns: &str) -> Result<HttpRouteF
                 .as_ref()
                 .ok_or_else(|| missing("RequestMirror"))?;
             HttpRouteFilter::RequestMirror {
-                config: convert_mirror_config(rm, ns),
+                config: convert_mirror!(rm, ns),
             }
         }
         HttpRouteRulesFiltersType::Cors => {
@@ -509,125 +567,30 @@ fn convert_url_rewrite_config(ur: &HttpRouteRulesFiltersUrlRewrite) -> URLRewrit
     }
 }
 
-/// A RequestMirror filter, HTTPRoute's or GRPCRoute's: the two generated
-/// types differ in name only.
-macro_rules! convert_mirror {
-    ($rm:expr, $ns:expr) => {{
-        let rm = $rm;
-        let fraction = rm.fraction.as_ref().map(|f| crate::config::MirrorFraction {
-            numerator: f.numerator.max(0) as u32,
-            denominator: f.denominator.map(|d| d.max(1) as u32).unwrap_or(100),
-        });
-        let percent = rm.percent.map(|p| p.clamp(0, 100) as u32);
-        RequestMirrorConfig {
-            backend_ref: BackendRef {
-                name: backend_ref_name(
-                    &rm.backend_ref.name,
-                    rm.backend_ref.namespace.as_deref(),
-                    $ns,
-                    rm.backend_ref.group.as_deref(),
-                    rm.backend_ref.kind.as_deref(),
-                ),
-                port: rm.backend_ref.port.unwrap_or(80) as u16,
-                weight: 1,
-                group: rm.backend_ref.group.clone().unwrap_or_default(),
-                kind: rm
-                    .backend_ref
-                    .kind
-                    .clone()
-                    .unwrap_or_else(|| "Service".to_string()),
-                filters: vec![],
-                app_protocol: None,
-                invalid: false,
-                tls: None,
-            },
-            percent,
-            fraction,
-        }
-    }};
-}
-
-fn convert_mirror_config(rm: &HttpRouteRulesFiltersRequestMirror, ns: &str) -> RequestMirrorConfig {
-    convert_mirror!(rm, ns)
-}
-
 // ---------------------------------------------------------------------------
-// HTTP backend refs
+// Filters of either kind
 // ---------------------------------------------------------------------------
 
-/// Like `convert_http_rule`: a filter that cannot be represented is left
-/// out and named.
-fn convert_http_backend_ref(
-    br: &HttpRouteRulesBackendRefs,
-    ns: &str,
-) -> (BackendRef, Option<RouteError>) {
-    let mut first = None;
-    let filters = br
-        .filters
-        .iter()
-        .flatten()
-        .enumerate()
-        .filter_map(|(i, f)| match convert_backend_ref_filter(f) {
-            Ok(filter) => Some(filter),
+fn missing(what: &str) -> RouteError {
+    RouteError::unsupported(format!("{} filter missing config", what))
+}
+
+/// The filters that convert; the first that does not is named in `first`.
+fn convert_filters<F>(
+    filters: &Option<Vec<F>>,
+    first: &mut Option<RouteError>,
+    convert: impl Fn(&F) -> Result<HttpRouteFilter, RouteError>,
+) -> Vec<HttpRouteFilter> {
+    let mut converted = Vec::new();
+    for (i, filter) in filters.iter().flatten().enumerate() {
+        match convert(filter) {
+            Ok(filter) => converted.push(filter),
             Err(e) => {
                 first.get_or_insert(e.at(format_args!("filter {}", i)));
-                None
-            }
-        })
-        .collect();
-    let backend = BackendRef {
-        name: backend_ref_name(
-            &br.name,
-            br.namespace.as_deref(),
-            ns,
-            br.group.as_deref(),
-            br.kind.as_deref(),
-        ),
-        port: br.port.unwrap_or(80) as u16,
-        weight: br.weight.unwrap_or(1) as u32,
-        group: br.group.clone().unwrap_or_default(),
-        kind: br.kind.clone().unwrap_or_else(|| "Service".to_string()),
-        filters,
-        app_protocol: None,
-        invalid: false,
-        tls: None,
-    };
-    (backend, first)
-}
-
-/// Per-backend filters (e.g. BackendRequestHeaderModifier). The data plane
-/// applies only header modifiers per backend: any other type fails the
-/// rule like an unsupported rule filter, instead of serving without it.
-fn convert_backend_ref_filter(
-    f: &HttpRouteRulesBackendRefsFilters,
-) -> Result<HttpRouteFilter, RouteError> {
-    let missing = |what: &str| RouteError::unsupported(format!("{} filter missing config", what));
-    Ok(match f.r#type {
-        HttpRouteRulesBackendRefsFiltersType::RequestHeaderModifier => {
-            let hm = f
-                .request_header_modifier
-                .as_ref()
-                .ok_or_else(|| missing("RequestHeaderModifier"))?;
-            HttpRouteFilter::RequestHeaderModifier {
-                config: convert_header_mod!(hm),
             }
         }
-        HttpRouteRulesBackendRefsFiltersType::ResponseHeaderModifier => {
-            let hm = f
-                .response_header_modifier
-                .as_ref()
-                .ok_or_else(|| missing("ResponseHeaderModifier"))?;
-            HttpRouteFilter::ResponseHeaderModifier {
-                config: convert_header_mod!(hm),
-            }
-        }
-        ref other => {
-            return Err(RouteError::unsupported(format!(
-                "{:?} is not supported on a backendRef",
-                other
-            )))
-        }
-    })
+    }
+    converted
 }
 
 // ---------------------------------------------------------------------------
@@ -753,26 +716,14 @@ fn convert_grpc_rule(rule: &GrpcRouteRules, ns: &str) -> (GrpcRouteRule, Option<
                 .collect(),
         })
         .collect();
-    let filters = rule
-        .filters
-        .iter()
-        .flatten()
-        .enumerate()
-        .filter_map(|(i, f)| match convert_grpc_filter(f, ns) {
-            Ok(filter) => Some(filter),
-            Err(e) => {
-                first.get_or_insert(e.at(format_args!("filter {}", i)));
-                None
-            }
-        })
-        .collect();
+    let filters = convert_filters(&rule.filters, &mut first, |f| convert_grpc_filter(f, ns));
     let backend_refs = rule
         .backend_refs
         .iter()
         .flatten()
         .enumerate()
         .map(|(i, br)| {
-            let (backend, err) = convert_grpc_backend_ref(br, ns);
+            let (backend, err) = convert_backend_ref!(br, ns, GrpcRouteRulesBackendRefsFiltersType);
             if let Some(e) = err {
                 first.get_or_insert(e.at(format_args!("backendRef {}", i)));
             }
@@ -788,7 +739,6 @@ fn convert_grpc_rule(rule: &GrpcRouteRules, ns: &str) -> (GrpcRouteRule, Option<
 }
 
 fn convert_grpc_filter(f: &GrpcRouteRulesFilters, ns: &str) -> Result<HttpRouteFilter, RouteError> {
-    let missing = |what: &str| RouteError::unsupported(format!("{} filter missing config", what));
     Ok(match f.r#type {
         GrpcRouteRulesFiltersType::RequestHeaderModifier => {
             let hm = f
@@ -825,134 +775,55 @@ fn convert_grpc_filter(f: &GrpcRouteRulesFilters, ns: &str) -> Result<HttpRouteF
     })
 }
 
-/// A backendRef's own filters are header modifiers only, as HTTPRoute's.
-fn convert_grpc_backend_ref(
-    br: &GrpcRouteRulesBackendRefs,
-    ns: &str,
-) -> (BackendRef, Option<RouteError>) {
-    let mut first = None;
-    let missing = |what: &str| RouteError::unsupported(format!("{} filter missing config", what));
-    let filters = br
-        .filters
-        .iter()
-        .flatten()
-        .enumerate()
-        .filter_map(|(i, f)| {
-            let converted = match f.r#type {
-                GrpcRouteRulesBackendRefsFiltersType::RequestHeaderModifier => f
-                    .request_header_modifier
-                    .as_ref()
-                    .map(|hm| HttpRouteFilter::RequestHeaderModifier {
-                        config: convert_header_mod!(hm),
-                    })
-                    .ok_or_else(|| missing("RequestHeaderModifier")),
-                GrpcRouteRulesBackendRefsFiltersType::ResponseHeaderModifier => f
-                    .response_header_modifier
-                    .as_ref()
-                    .map(|hm| HttpRouteFilter::ResponseHeaderModifier {
-                        config: convert_header_mod!(hm),
-                    })
-                    .ok_or_else(|| missing("ResponseHeaderModifier")),
-                ref other => Err(RouteError::unsupported(format!(
-                    "{:?} is not supported on a backendRef",
-                    other
-                ))),
-            };
-            match converted {
-                Ok(filter) => Some(filter),
-                Err(e) => {
-                    first.get_or_insert(e.at(format_args!("filter {}", i)));
-                    None
-                }
-            }
-        })
-        .collect();
-    let backend = BackendRef {
-        name: backend_ref_name(
-            &br.name,
-            br.namespace.as_deref(),
-            ns,
-            br.group.as_deref(),
-            br.kind.as_deref(),
-        ),
-        port: br.port.unwrap_or(80) as u16,
-        weight: br.weight.unwrap_or(1) as u32,
-        group: br.group.clone().unwrap_or_default(),
-        kind: br.kind.clone().unwrap_or_else(|| "Service".to_string()),
-        filters,
-        app_protocol: None,
-        invalid: false,
-        tls: None,
-    };
-    (backend, first)
-}
-
 // ---------------------------------------------------------------------------
 // L4 route conversion (TCP, TLS, UDP)
 // ---------------------------------------------------------------------------
 
-/// Shared conversion for L4 backend refs (TCP/TLS/UDP all have the same fields).
 /// `default_port`: protocol-implied default (TCP=80, TLS=443) or `None` if port is required (UDP).
-pub(crate) fn convert_l4_backend_ref<B: L4BackendRefAccess>(
-    br: &B,
+fn convert_l4_backend_refs<B: BackendRefAccess>(
+    refs: &[B],
     ns: &str,
     protocol: &str,
-    default_port: Option<i32>,
-) -> BackendRef {
-    let port = match br.br_port() {
-        Some(p) => p as u16,
-        None => match default_port {
-            Some(dp) => {
-                warn!(
-                    "{} backend ref '{}' missing port, defaulting to {}",
-                    protocol,
-                    br.br_name(),
-                    dp
-                );
-                dp as u16
-            }
-            None => {
-                warn!(
-                    "{} backend ref '{}' missing required port, using 0",
-                    protocol,
-                    br.br_name()
-                );
-                0
-            }
-        },
+    default_port: Option<u16>,
+) -> Vec<BackendRef> {
+    let port_of = |br: &B| match (br.br_port(), default_port) {
+        (Some(port), _) => port as u16,
+        (None, Some(port)) => {
+            warn!(
+                "{} backend ref '{}' missing port, defaulting to {}",
+                protocol,
+                br.br_name(),
+                port
+            );
+            port
+        }
+        (None, None) => {
+            warn!(
+                "{} backend ref '{}' missing required port, using 0",
+                protocol,
+                br.br_name()
+            );
+            0
+        }
     };
+    refs.iter()
+        .map(|br| backend_ref(br, ns, port_of(br)))
+        .collect()
+}
+
+fn backend_ref<B: BackendRefAccess>(br: &B, ns: &str, port: u16) -> BackendRef {
+    let (group, kind) = (br.br_group(), br.br_kind());
     BackendRef {
-        name: backend_ref_name(
-            br.br_name(),
-            br.br_namespace(),
-            ns,
-            br.br_group(),
-            br.br_kind(),
-        ),
+        name: backend_ref_name(br.br_name(), br.br_namespace(), ns, group, kind),
         port,
         weight: br.br_weight().unwrap_or(1) as u32,
-        group: br.br_group().unwrap_or_default().to_string(),
-        kind: br
-            .br_kind()
-            .map(String::from)
-            .unwrap_or_else(|| "Service".to_string()),
+        group: group.unwrap_or_default().to_string(),
+        kind: kind.unwrap_or("Service").to_string(),
         filters: vec![],
         app_protocol: None,
         invalid: false,
         tls: None,
     }
-}
-
-/// Convert a slice of L4 backend refs (TCP/TLS/UDP) to internal `BackendRef`s.
-fn convert_l4_backend_refs<B: L4BackendRefAccess>(
-    refs: &[B],
-    ns: &str,
-    proto: &str,
-    default_port: Option<i32>,
-) -> Vec<BackendRef> {
-    refs.iter()
-        .map(|br| convert_l4_backend_ref(br, ns, proto, default_port))
-        .collect()
 }
 
 pub(crate) fn convert_tcp_route(route: &TcpRoute) -> (TcpRouteConfig, FailedRules) {

@@ -6,9 +6,8 @@ use super::*;
 impl ListenerScope {
     /// `listener_hostname` is normalized to lowercase at construction so the
     /// per-request match never allocates.
-    pub fn new(port: u16, listener_hostname: Option<String>) -> Self {
+    pub fn new(listener_hostname: Option<String>) -> Self {
         Self {
-            port,
             listener_hostname: listener_hostname.map(|h| h.to_ascii_lowercase()),
             http_routes: FnvHashMap::with_capacity_and_hasher(32, Default::default()),
             wildcard_http_routes: FnvHashMap::with_capacity_and_hasher(8, Default::default()),
@@ -127,7 +126,7 @@ impl RuleScopes {
         {
             Some(i) => &mut scopes[i],
             None => {
-                scopes.push(ListenerScope::new(listener_port, normalized));
+                scopes.push(ListenerScope::new(normalized));
                 scopes.last_mut().unwrap()
             }
         }
@@ -217,21 +216,6 @@ impl RouteTable {
             .http
             .push(listener_port, listener_hostname, route_host, rule);
         host_entry.sort_by(match_precedence);
-    }
-
-    /// [`Self::add_http_route_for_listener`] for a batch: entries stay
-    /// unordered until [`Self::sort_http_routes`] runs once after the last
-    /// push.
-    #[cfg(test)]
-    pub(crate) fn push_http_route_for_listener(
-        &mut self,
-        listener_port: u16,
-        listener_hostname: Option<&str>,
-        route_host: &str,
-        rule: HttpRouteRule,
-    ) {
-        self.http
-            .push(listener_port, listener_hostname, route_host, rule);
     }
 
     /// Order every HTTP host entry by match precedence.
@@ -404,9 +388,6 @@ impl Backend {
     }
 
     /// Resolve to a single backend, taking the first resolved address.
-    /// Used where exactly one target is wanted (request mirroring, ExternalName
-    /// overrides). For DNS-based load balancing across all records, use
-    /// [`Backend::all_with_weight`].
     pub fn with_weight(address: String, port: u16, weight: u32) -> Result<Self> {
         let socket_addr = resolve_socket_addrs(&address, port)?[0];
         Ok(Self {
@@ -439,29 +420,6 @@ impl Backend {
             server_name: String::new(),
             action: BackendAction::Reject,
         }
-    }
-
-    /// Resolve to one backend per resolved address (STRICT_DNS-style multi-A).
-    ///
-    /// A headless Service FQDN expands to N pod backends that the existing
-    /// weighted selection load-balances across; a ClusterIP FQDN yields one.
-    /// Each backend carries the same `weight` and the original DNS name as
-    /// `server_name` (for TLS SNI). No "is this headless?" branch — the data
-    /// plane treats every resolved address as an ordinary fixed-`socket_addr`
-    /// backend, so health and pooling are unchanged.
-    pub fn all_with_weight(address: String, port: u16, weight: u32) -> Result<Vec<Self>> {
-        let addrs = resolve_socket_addrs(&address, port)?;
-        Ok(addrs
-            .into_iter()
-            .map(|socket_addr| Self {
-                socket_addr,
-                weight,
-                filters: vec![],
-                proto: crate::proxy::backend_pool::BackendProto::Plain,
-                server_name: address.clone(),
-                action: BackendAction::Forward,
-            })
-            .collect())
     }
 }
 
@@ -510,7 +468,7 @@ mod tests {
                 );
                 rule.request_timeout = Some(Duration::from_secs(tag as u64));
                 ordered.add_http_route_for_listener(80, None, host, rule.clone());
-                batch.push_http_route_for_listener(80, None, host, rule);
+                batch.http.push(80, None, host, rule);
             }
         }
         batch.sort_http_routes();

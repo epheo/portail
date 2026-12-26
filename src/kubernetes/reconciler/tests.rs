@@ -1080,10 +1080,16 @@ fn test_mirror_cross_ns_without_grant_dropped() {
 fn test_mirror_cross_ns_with_grant_kept() {
     let gw = test_gateway();
     let ns_labels = default_ns_labels();
+    let mut route = mirror_route_to_db();
+    let filters = route.spec.rules.as_mut().unwrap()[0].filters.as_mut();
+    let mut unknown_kind = filters.as_ref().unwrap()[0].clone();
+    let mirror = unknown_kind.request_mirror.as_mut().unwrap();
+    mirror.backend_ref.kind = Some("Foo".to_string());
+    filters.unwrap().push(unknown_kind);
     let result = reconcile_to_config(
         &gw,
         &test_snapshot(
-            vec![mirror_route_to_db()],
+            vec![route],
             vec![],
             vec![],
             vec![],
@@ -1096,8 +1102,8 @@ fn test_mirror_cross_ns_with_grant_kept() {
     .unwrap();
 
     let rule = &result.config.http_routes[0].rules[0];
-    assert_eq!(rule.filters.len(), 1, "granted mirror is kept");
-    assert!(result.route_status[0].refs_resolved);
+    assert_eq!(rule.filters.len(), 1, "only the granted mirror is kept");
+    assert_eq!(result.route_status[0].refs_reason, "InvalidKind");
 }
 
 #[test]

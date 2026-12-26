@@ -64,11 +64,7 @@ impl fmt::Display for RouteError {
 
 impl std::error::Error for RouteError {}
 
-/// A route in the table's form, but for what DNS decides at build time.
-pub(crate) struct CompiledRoute<'a> {
-    pub rules: Vec<CompiledRule<'a>>,
-}
-
+/// A rule in the table's form, but for what DNS decides at build time.
 pub(crate) struct CompiledRule<'a> {
     pub source: &'a HttpRouteRule,
     pub matches: Vec<CompiledMatch>,
@@ -97,15 +93,14 @@ pub(crate) struct CompiledMatch {
 }
 
 impl CompiledMatch {
-    /// The table rule for this match. Clones share the compiled regexes.
+    /// The table rule for this match of `rule`. Clones share the compiled regexes.
     pub(crate) fn to_rule(
         &self,
+        rule: &CompiledRule,
         filters: &[routing::HttpFilter],
         backends: &[routing::Backend],
-        timeouts: Option<&HttpRouteTimeouts>,
-        retry: Option<&routing::Retry>,
     ) -> routing::HttpRouteRule {
-        let mut rule = routing::HttpRouteRule::new(
+        let mut out = routing::HttpRouteRule::new(
             self.path_match_type.clone(),
             self.path.clone(),
             self.headers.clone(),
@@ -114,26 +109,27 @@ impl CompiledMatch {
             backends.to_vec(),
         )
         .with_method(self.method.clone());
-        rule.path_regex = self.path_regex.clone();
-        if let Some(timeouts) = timeouts {
-            rule.request_timeout = timeouts.request;
-            rule.backend_request_timeout = timeouts.backend_request;
+        out.path_regex = self.path_regex.clone();
+        if let Some(timeouts) = &rule.source.timeouts {
+            out.request_timeout = timeouts.request;
+            out.backend_request_timeout = timeouts.backend_request;
         }
-        rule.retry = retry.cloned();
-        rule
+        out.retry = rule.retry.clone();
+        out
     }
 }
 
 /// Check every rule of `route` and compile its matches and filters. The
 /// first failure rejects the whole route.
-pub(crate) fn compile_http_route(route: &HttpRouteConfig) -> Result<CompiledRoute<'_>, RouteError> {
-    let rules = route
+pub(crate) fn compile_http_route(
+    route: &HttpRouteConfig,
+) -> Result<Vec<CompiledRule<'_>>, RouteError> {
+    route
         .rules
         .iter()
         .enumerate()
         .map(|(i, rule)| compile_rule(rule).map_err(|e| e.at(format_args!("rule {}", i))))
-        .collect::<Result<_, _>>()?;
-    Ok(CompiledRoute { rules })
+        .collect()
 }
 
 /// The characters of a gRPC match's service and method: what orders a
@@ -142,10 +138,10 @@ pub(crate) type GrpcRank = (u16, u16);
 
 /// A GRPCRoute as the HTTP route it is matched as: each method match a
 /// match on the request's `/{service}/{method}` path. With it, each
-/// match's rank, rule by rule; a rule without matches has one, the lowest.
+/// match's rank, in order; a rule without matches has one, the lowest.
 pub(crate) fn grpc_as_http(
     route: &GrpcRouteConfig,
-) -> Result<(HttpRouteConfig, Vec<Vec<GrpcRank>>), RouteError> {
+) -> Result<(HttpRouteConfig, Vec<GrpcRank>), RouteError> {
     let mut ranks = Vec::with_capacity(route.rules.len());
     let rules = route
         .rules
@@ -155,7 +151,7 @@ pub(crate) fn grpc_as_http(
             let (http, rule_ranks) = check_grpc_rule(rule)
                 .and_then(|()| grpc_rule_as_http(rule))
                 .map_err(|e| e.at(format_args!("rule {}", i)))?;
-            ranks.push(rule_ranks);
+            ranks.extend(rule_ranks);
             Ok(http)
         })
         .collect::<Result<_, RouteError>>()?;

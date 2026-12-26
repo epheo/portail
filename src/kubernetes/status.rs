@@ -133,35 +133,18 @@ pub(super) fn stamp_conditions(entry: &mut Value, observed: &[Value], now: &str)
         return;
     };
     for c in conditions {
-        let time = transition_time_json(
-            observed,
-            str_at(c, "type"),
-            str_at(c, "status"),
-            str_at(c, "reason"),
-            now,
-        );
+        let same = |o: &&Value| {
+            ["type", "status", "reason"]
+                .iter()
+                .all(|key| str_at(o, key) == str_at(c, key))
+        };
+        let time = observed
+            .iter()
+            .filter(same)
+            .find_map(|o| o.get("lastTransitionTime")?.as_str())
+            .unwrap_or(now);
         c["lastTransitionTime"] = json!(time);
     }
-}
-
-fn transition_time_json(
-    existing: &[serde_json::Value],
-    type_: &str,
-    new_status: &str,
-    new_reason: &str,
-    now: &str,
-) -> String {
-    for c in existing {
-        if c.get("type").and_then(|v| v.as_str()) == Some(type_)
-            && c.get("status").and_then(|v| v.as_str()) == Some(new_status)
-            && c.get("reason").and_then(|v| v.as_str()) == Some(new_reason)
-        {
-            if let Some(t) = c.get("lastTransitionTime").and_then(|v| v.as_str()) {
-                return t.to_string();
-            }
-        }
-    }
-    now.to_string()
 }
 
 /// `value` without any lastTransitionTime.
