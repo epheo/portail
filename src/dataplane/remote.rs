@@ -926,7 +926,6 @@ mod tests {
         const SNAPSHOT: &[u8] = br#"{"version":"v1"}"#;
         const OK: StatusCode = StatusCode::OK;
         const GONE: StatusCode = StatusCode::NOT_FOUND;
-        const EARLIER: &str = "an earlier poll";
         let cases: [(&str, Reply, fn(&Answer) -> bool); 15] = [
             (
                 "signed snapshot",
@@ -957,7 +956,7 @@ mod tests {
             ),
             (
                 "a snapshot replayed from another poll",
-                |key, _| answer(OK, SNAPSHOT, Some((key, Signed::Snapshot, EARLIER))),
+                |key, _| answer(OK, SNAPSHOT, Some((key, Signed::Snapshot, &new_nonce()))),
                 unverified,
             ),
             (
@@ -992,7 +991,13 @@ mod tests {
             ),
             (
                 "a gone replayed from another poll",
-                |key, _| answer(GONE, &gone_body("gw"), Some((key, Signed::Gone, EARLIER))),
+                |key, _| {
+                    answer(
+                        GONE,
+                        &gone_body("gw"),
+                        Some((key, Signed::Gone, &new_nonce())),
+                    )
+                },
                 unverified,
             ),
             (
