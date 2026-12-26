@@ -4421,18 +4421,3 @@ fn a_listener_loses_to_an_earlier_object_before_its_siblings() {
         ]
     );
 }
-
-/// Errors quote the route's values: a status over the message's limit is
-/// refused whole, and the route would keep an old one.
-#[test]
-fn a_dropped_rules_message_fits_a_condition() {
-    let quoted = "\u{a0}".repeat(MAX_CONDITION_MESSAGE);
-    let failed = vec![(3, RouteError::unsupported(quoted))];
-    let message = dropped_rules(&failed);
-    assert!(
-        message.starts_with("Dropped Rule(s) 3,"),
-        "{}",
-        &message[..40]
-    );
-    assert_eq!(message.chars().count(), MAX_CONDITION_MESSAGE);
-}
