@@ -85,19 +85,6 @@ fn expired(
     }
 }
 
-/// Clamp a phase budget by an optional absolute deadline.
-/// Returns `min(budget, deadline - now)` if a deadline exists, else the budget.
-#[inline]
-pub(super) fn clamp_to_deadline(
-    budget: Duration,
-    deadline: Option<std::time::Instant>,
-) -> Duration {
-    match deadline {
-        Some(d) => budget.min(d.saturating_duration_since(std::time::Instant::now())),
-        None => budget,
-    }
-}
-
 /// `budget` after `start`, or `deadline` when sooner. `None`, no bound, when
 /// past the clock's range, as tokio's `timeout` takes such a budget.
 pub(super) fn deadline_after(

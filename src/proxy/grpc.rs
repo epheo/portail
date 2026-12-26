@@ -497,8 +497,7 @@ async fn open(
     let handshakes = async {
         let conn = backend
             .proto
-            .as_ref()
-            .over_h2(tcp)
+            .over(tcp, true)
             .await
             .map_err(|e| failed(&e))?;
         handshake(conn, key, ctx).await.map_err(|e| failed(&e))
@@ -552,7 +551,6 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use crate::metrics::ListenerStats;
-    use crate::proxy::backend_pool::SharedBackendPool;
     use crate::proxy::listener::ServeConfig;
     use crate::routing::BackendSelector;
 
@@ -707,7 +705,6 @@ mod tests {
         let stats = Arc::new(ListenerStats::default());
         let (io, server_io) = tokio::io::duplex(64 * 1024);
         let cfg = ServeConfig {
-            max_idle_per_backend: 4,
             connect_timeout: Duration::from_secs(2),
             client_header_timeout: Duration::from_secs(5),
             tcp_keepalive_time: Duration::from_secs(60),
@@ -719,7 +716,7 @@ mod tests {
             routes: Arc::new(ArcSwap::from_pointee(routes)),
             selector: Arc::new(BackendSelector::new()),
             health: Arc::new(HealthRegistry::new()),
-            pool: Arc::new(SharedBackendPool::new(4, cfg.connect_timeout)),
+            pool: Arc::default(),
             cfg,
             listener_stats: stats.clone(),
             peer: "10.1.2.3:40000".parse().unwrap(),

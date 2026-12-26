@@ -9,18 +9,18 @@ use std::time::Duration;
 use anyhow::Result;
 use tokio::io::AsyncWriteExt;
 
-use super::backend::{connect_to_backend, fail_connect, fail_send, refuse_locally};
+use super::backend::{connect_to_backend, fail_send};
 use super::body::{
-    ended_with_head, forward_response_body, relay_request_body, request_all_in, request_sent,
-    reset_on_drop, BodyEnd, RequestBody,
+    ended_with_head, forward_response_body, relay_request_body, request_sent, reset_on_drop,
+    BodyEnd, RequestBody,
 };
 use super::reply::send_error_response;
 use super::{keep_open, ConnectionState, DrainWatch};
 use crate::logging::debug;
 use crate::metrics::METRICS;
-use crate::proxy::backend_pool::{warn_throttled, ConnectError};
+use crate::proxy::backend_pool::warn_throttled;
 use crate::proxy::chunked::ChunkedStream;
-use crate::proxy::deadline::{clamp_to_deadline, deadline_after, within};
+use crate::proxy::deadline::{deadline_after, within};
 use crate::proxy::http_filters::{
     apply_header_mods, assemble_forward_headers, assemble_forward_headers_slow, dispatch_mirrors,
     extract_header_mods, extract_url_rewrite, response_header_mods, sanitize_response_headers,
@@ -302,11 +302,12 @@ pub(super) async fn proxy_http_request(
             client,
             state,
             backend_ref,
+            false,
             timer.as_mut(),
             backend_deadline,
             again,
         );
-        let (backend, from_pool) = match connect.await? {
+        let connected = match connect.await? {
             Some(b) => b,
             None if again.asked => continue 'attempts,
             None => return Ok((false, None, backend_addr)),
@@ -330,12 +331,10 @@ pub(super) async fn proxy_http_request(
             client,
             state,
             backend_ref,
-            backend,
-            from_pool,
+            Some(connected),
             &buf[req_header_end..request_end],
-            backend_budget,
-            backend_phase_start,
-            total_deadline,
+            timer.as_mut(),
+            backend_deadline,
             again,
         )
         .await?
@@ -369,9 +368,6 @@ pub(super) async fn proxy_http_request(
         // Any bytes read past the body end (pipelined next request) come back as
         // leftover; mutually exclusive with the initial-read leftover above.
         state.header_buf.clear();
-        let in_initial = request_end.saturating_sub(req_header_end);
-        let all_in =
-            !has_mirrors && request_all_in(in_initial, meta.content_length, req_chunked.as_ref());
         let relay_fut = || {
             relay_request_body(
                 client,
@@ -388,7 +384,9 @@ pub(super) async fn proxy_http_request(
             )
         };
         let relay = match total_deadline {
-            _ if all_in => RequestBody::Complete {
+            // Asked before the relay is built: most requests have no body, and
+            // its future is not free.
+            _ if body_held && !has_mirrors => RequestBody::Complete {
                 mirror: None,
                 leftover: None,
             },
@@ -500,19 +498,19 @@ pub(super) async fn proxy_http_request(
                         "Backend {} pool conn closed unanswered; replaying on a fresh conn",
                         backend_addr
                     );
-                    backend = match resend_on_fresh(
+                    backend = match send_request_with_retry(
                         client,
                         state,
                         backend_ref,
+                        None,
                         &buf[req_header_end..request_end],
-                        backend_budget,
-                        backend_phase_start,
-                        total_deadline,
+                        timer.as_mut(),
+                        backend_deadline,
                         again,
                     )
                     .await?
                     {
-                        Some(b) => b,
+                        Some((fresh, _)) => fresh,
                         None if again.asked => continue 'attempts,
                         None => return Ok((false, None, backend_addr)),
                     };
@@ -659,7 +657,7 @@ pub(super) async fn proxy_http_request(
             if let Some(backend) = backend {
                 state
                     .pool
-                    .release(backend_addr, backend_ref.proto.as_ref(), backend);
+                    .release(backend_addr, &backend_ref.proto, backend);
             }
         } else if framing_clean {
             debug!(
@@ -763,9 +761,8 @@ fn build_outgoing_headers(
 const COMBINE_MAX: usize = 16 * 1024;
 
 /// Write `scratch` plus `tail`. Small tails are appended to the
-/// scratch so the common case stays one write; the scratch is truncated back
-/// afterwards — on error too — so callers can reuse the kept
-/// prefix (pool-retry resend, response scratch).
+/// scratch so the common case stays one write; the scratch is truncated
+/// back, on error too, so callers can reuse the kept prefix.
 async fn write_with_tail(conn: &mut Connection, scratch: &mut Vec<u8>, tail: &[u8]) -> Result<()> {
     if tail.len() <= COMBINE_MAX {
         let keep_len = scratch.len();
@@ -785,13 +782,13 @@ async fn write_with_tail(conn: &mut Connection, scratch: &mut Vec<u8>, tail: &[u
 /// bytes beyond it belong to a pipelined next request and never reach the
 /// backend).
 ///
-/// Retry contract: if the conn came from the pool AND the send errors, we
-/// retry once on a fresh conn. SAFE — `relay_request_body` hasn't been
-/// called, so no client body bytes have been consumed yet, and no client
-/// write has happened either. The scratch and `body` still hold exactly
-/// what must be sent; the original send's bytes went into a dead pipe, so
-/// no backend observed them. The retry is unconditionally safe regardless
-/// of HTTP method.
+/// A send that fails on a pooled connection is made again, once, on a fresh
+/// one, whatever the method: the bytes went into a dead pipe, no backend saw
+/// them, and the scratch and `body` still hold them all. A failure on the
+/// fresh one is the backend's.
+///
+/// `held` is the connection to send on and whether the pool gave it; without
+/// one the request goes out on a fresh connection.
 ///
 /// `Ok(Some((conn, reused)))` hands back the connection that accepted the
 /// request, `reused` when it is still the pooled one; `Ok(None)` means the
@@ -801,114 +798,45 @@ async fn send_request_with_retry(
     client: &mut Connection,
     state: &mut ConnectionState,
     backend_ref: &crate::routing::Backend,
-    mut backend: Connection,
-    from_pool: bool,
+    mut held: Option<(Connection, bool)>,
     body: &[u8],
-    backend_budget: Duration,
-    backend_phase_start: std::time::Instant,
-    total_deadline: Option<std::time::Instant>,
+    mut timer: Pin<&mut tokio::time::Sleep>,
+    deadline: Option<tokio::time::Instant>,
     again: &mut Again<'_>,
 ) -> Result<Option<(Connection, bool)>> {
     let backend_addr = backend_ref.socket_addr;
-    match write_with_tail(&mut backend, &mut state.scratch_buf, body).await {
-        Ok(()) => return Ok(Some((backend, from_pool))),
-        Err(e) if from_pool => {
-            // Pool entry died between probe and write. Reconnect once and
-            // replay. Do NOT record_failure here: a stale pool entry is
-            // expected churn, not a backend problem.
-            METRICS.pool_stale_retries_total.inc();
-            debug!(
-                "Backend {} pool conn died on send ({}); retrying with fresh conn",
-                backend_addr, e
-            );
-        }
-        Err(e) => {
-            warn_throttled!("Backend {} send failed: {}", backend_addr, e);
-            fail_send(state, backend_ref, client, &e).await?;
-            return Ok(None);
+    loop {
+        let (mut backend, from_pool) = match held.take() {
+            Some(held) => held,
+            None => {
+                let timer = timer.as_mut();
+                let connect =
+                    connect_to_backend(client, state, backend_ref, true, timer, deadline, again);
+                match connect.await? {
+                    Some(fresh) => fresh,
+                    None => return Ok(None),
+                }
+            }
+        };
+        match write_with_tail(&mut backend, &mut state.scratch_buf, body).await {
+            Ok(()) => return Ok(Some((backend, from_pool))),
+            Err(e) if from_pool => {
+                // Pool entry died between probe and write. Reconnect once and
+                // replay. Do NOT record_failure here: a stale pool entry is
+                // expected churn, not a backend problem.
+                METRICS.pool_stale_retries_total.inc();
+                debug!(
+                    "Backend {} pool conn died on send ({}); retrying with fresh conn",
+                    backend_addr, e
+                );
+            }
+            Err(e) => {
+                warn_throttled!("Backend {} send failed: {}", backend_addr, e);
+                fail_send(state, backend_ref, client, &e).await?;
+                return Ok(None);
+            }
         }
     }
-    drop(backend);
-    let fresh = resend_on_fresh(
-        client,
-        state,
-        backend_ref,
-        body,
-        backend_budget,
-        backend_phase_start,
-        total_deadline,
-        again,
-    )
-    .await?;
-    Ok(fresh.map(|backend| (backend, false)))
-}
-
-/// Send the assembled request again on a brand-new connection, in place of
-/// a pooled one found dead. Unlike that stale entry, a failure here is the
-/// backend's, unless the proxy is out of resources: answered to the client
-/// either way (`Ok(None)`).
-#[allow(clippy::too_many_arguments)]
-async fn resend_on_fresh(
-    client: &mut Connection,
-    state: &mut ConnectionState,
-    backend_ref: &crate::routing::Backend,
-    body: &[u8],
-    backend_budget: Duration,
-    backend_phase_start: std::time::Instant,
-    total_deadline: Option<std::time::Instant>,
-    again: &mut Again<'_>,
-) -> Result<Option<Connection>> {
-    let backend_addr = backend_ref.socket_addr;
-    let fresh_budget = clamp_to_deadline(
-        backend_budget.saturating_sub(backend_phase_start.elapsed()),
-        total_deadline,
-    );
-    let mut backend = match tokio::time::timeout(
-        fresh_budget,
-        state.pool.acquire_fresh(
-            backend_addr,
-            backend_ref.proto.as_ref(),
-            &state.backend_keepalive,
-        ),
-    )
-    .await
-    {
-        Ok(Ok(c)) => {
-            state.health.record_success(backend_addr);
-            c
-        }
-        Ok(Err(ConnectError::Local(e))) => {
-            refuse_locally(state, client, backend_addr, &e).await?;
-            return Ok(None);
-        }
-        Ok(Err(e2)) => {
-            warn_throttled!(
-                "Backend {} fresh-conn acquire failed after pool retry: {}",
-                backend_addr,
-                e2
-            );
-            fail_connect(state, backend_ref, client, 502, &e2, again).await?;
-            return Ok(None);
-        }
-        Err(_) => {
-            warn_throttled!(
-                "Backend {} fresh-conn acquire timeout after pool retry",
-                backend_addr
-            );
-            fail_connect(state, backend_ref, client, 504, &"connect timeout", again).await?;
-            return Ok(None);
-        }
-    };
-    if let Err(e2) = write_with_tail(&mut backend, &mut state.scratch_buf, body).await {
-        warn_throttled!(
-            "Backend {} send failed on fresh conn after pool retry: {}",
-            backend_addr,
-            e2
-        );
-        fail_send(state, backend_ref, client, &e2).await?;
-        return Ok(None);
-    }
-    Ok(Some(backend))
 }
 
 /// Outcome of the response-header phase: the framing to stream the body
@@ -1871,12 +1799,10 @@ mod tests {
                 &mut engine,
                 &mut state,
                 &backend_ref,
-                dead,
-                from_pool,
+                Some((dead, from_pool)),
                 body,
-                Duration::from_secs(5),
-                std::time::Instant::now(),
-                None,
+                std::pin::pin!(tokio::time::sleep(Duration::ZERO)),
+                Some(tokio::time::Instant::now() + Duration::from_secs(5)),
                 &mut Again {
                     codes: None,
                     after_timeouts: false,

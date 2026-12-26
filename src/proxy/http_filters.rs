@@ -641,7 +641,7 @@ pub(crate) fn dispatch_mirrors(filters: &[HttpFilter], head: &[u8], body: &[u8])
             let result = tokio::time::timeout(Duration::from_secs(5), async {
                 // A copy that cannot go out as its backend is spoken to
                 // does not go out: never in the clear to a TLS port.
-                let connect = async { proto.as_ref().over(TcpStream::connect(addr).await?).await };
+                let connect = async { proto.over(TcpStream::connect(addr).await?, false).await };
                 if let Ok(Ok(mut conn)) =
                     tokio::time::timeout(Duration::from_secs(2), connect).await
                 {
@@ -661,19 +661,29 @@ pub(crate) fn dispatch_mirrors(filters: &[HttpFilter], head: &[u8], body: &[u8])
     }
 }
 
-/// Core header modification engine shared by request and response paths.
-///
-/// Iterates raw header bytes line-by-line, applying set/add/remove operations.
-/// The first line (request-line or status-line) is written to `out` by the caller
-/// before invoking this function — this only processes header lines that follow.
-///
-/// `rewrite_hostname`: if Some, replaces the Host header value (request path only).
-fn apply_header_mods_inner(
-    raw: &[u8],
+/// The first line of `head`, its target's path as `rewrite` has it, then its
+/// header lines as `mods` and the rewrite's hostname have them, into `out`
+/// (cleared first), the blank line included. `out` is a caller-owned reusable
+/// buffer so the filter path allocates nothing after warmup.
+pub(crate) fn apply_header_mods(
+    head: &[u8],
     mods: Option<&HeaderModifications<'_>>,
-    rewrite_hostname: Option<&str>,
+    rewrite: Option<&URLRewrite<'_>>,
     out: &mut Vec<u8>,
 ) {
+    out.clear();
+    out.reserve(head.len() + 256);
+    let (first_line, raw) =
+        head.split_at(memchr::memchr(b'\n', head).map_or(head.len(), |p| p + 1));
+    let first_line = first_line.strip_suffix(b"\n").unwrap_or(first_line);
+    let first_line = first_line.strip_suffix(b"\r").unwrap_or(first_line);
+    match rewrite.and_then(|r| r.path.as_ref()) {
+        Some(p) => put_request_line(first_line, p.path.as_bytes(), p.query, out),
+        None => out.extend_from_slice(first_line),
+    }
+    out.extend_from_slice(b"\r\n");
+    let rewrite_hostname = rewrite.and_then(|r| r.hostname);
+
     // Track which "set" headers were applied (matched existing headers)
     let mut set_applied: Vec<bool> = mods.map(|m| vec![false; m.set.len()]).unwrap_or_default();
     // Like `set`, a hostname rewrite adds the Host it finds no line for.
@@ -747,35 +757,6 @@ fn apply_header_mods_inner(
     }
 
     out.extend_from_slice(b"\r\n");
-}
-
-/// Split raw header bytes into (first_line, rest) at the first CRLF boundary.
-/// Returns (first_line_bytes, remaining_bytes_after_crlf).
-fn split_first_line(raw: &[u8]) -> (&[u8], &[u8]) {
-    let nl = memchr::memchr(b'\n', raw).map_or(raw.len(), |p| p + 1);
-    let line = raw[..nl].strip_suffix(b"\n").unwrap_or(&raw[..nl]);
-    (line.strip_suffix(b"\r").unwrap_or(line), &raw[nl..])
-}
-
-/// The first line of `head`, its target's path as `rewrite` has it, then its
-/// header lines through `apply_header_mods_inner`, into `out` (cleared
-/// first), the blank line included. `out` is a caller-owned reusable buffer
-/// so the filter path allocates nothing after warmup.
-pub(crate) fn apply_header_mods(
-    head: &[u8],
-    mods: Option<&HeaderModifications<'_>>,
-    rewrite: Option<&URLRewrite<'_>>,
-    out: &mut Vec<u8>,
-) {
-    out.clear();
-    out.reserve(head.len() + 256);
-    let (first_line, rest) = split_first_line(head);
-    match rewrite.and_then(|r| r.path.as_ref()) {
-        Some(p) => put_request_line(first_line, p.path.as_bytes(), p.query, out),
-        None => out.extend_from_slice(first_line),
-    }
-    out.extend_from_slice(b"\r\n");
-    apply_header_mods_inner(rest, mods, rewrite.and_then(|r| r.hostname), out);
 }
 
 /// Request line `line` (no CRLF) into `out`, with `path` in place of all

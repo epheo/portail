@@ -282,20 +282,6 @@ pub(super) fn request_sent(mut backend: Connection, idle: Option<Duration>) -> O
     }
 }
 
-/// Whether all of the request's body came with its head. Asked before the
-/// relay is built: most requests have none, and its future is not free.
-pub(super) fn request_all_in(
-    in_initial: usize,
-    content_length: Option<usize>,
-    chunked: Option<&ChunkedStream>,
-) -> bool {
-    match (content_length, chunked) {
-        (Some(length), _) => length <= in_initial,
-        (None, Some(stream)) => stream.is_terminated(),
-        (None, None) => true,
-    }
-}
-
 /// How the response's body ended if it did with the bytes that came with its
 /// head, `None` with more to read: for [`forward_response_body`], then.
 pub(super) fn ended_with_head(framing: &ResponseFraming) -> Option<BodyEnd> {
@@ -523,7 +509,7 @@ mod tests {
             acceptor.accept(sock).await.unwrap()
         };
         let proto = crate::proxy::backend_pool::BackendProto::Tls("b.test".into());
-        let (conn, server) = tokio::join!(proto.as_ref().over(tcp), accepted);
+        let (conn, server) = tokio::join!(proto.over(tcp, false), accepted);
         let mut conn = conn.unwrap();
         let sent = fill(&mut conn);
         (conn, server, sent)

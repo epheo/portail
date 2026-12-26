@@ -178,7 +178,7 @@ impl HealthRegistry {
         }
     }
 
-    /// Called on successful `pool.acquire()` to reset failure state.
+    /// Called on a successful connect to reset failure state.
     /// No-op (zero allocation, no DashMap access) while no backend is tracked.
     pub fn record_success(&self, addr: SocketAddr) {
         if !self.tracked.load(Ordering::Relaxed) {
@@ -198,7 +198,7 @@ impl HealthRegistry {
         // Not registered = was always healthy, nothing to reset.
     }
 
-    /// Called on `pool.acquire()` failure or timeout.
+    /// Called on a connect failure or timeout.
     ///
     /// Returns `true` if the caller should spawn a recovery probe via
     /// [`HealthRegistry::spawn_probe`]. Separating the decision from the
@@ -323,11 +323,7 @@ impl HealthRegistry {
             // its share failed again until the next ejection.
             let reach = async {
                 let tcp = TcpStream::connect(addr).await?;
-                let mut conn = if h2 {
-                    proto.as_ref().over_h2(tcp).await?
-                } else {
-                    proto.as_ref().over(tcp).await?
-                };
+                let mut conn = proto.over(tcp, h2).await?;
                 // Told the session ends, not left to log a truncation.
                 let _ = conn.shutdown().await;
                 std::io::Result::Ok(())

@@ -172,7 +172,7 @@ fn a_churned_connection_allocates_a_fixed_few_times() {
         let ctx = ListenerCtx {
             server_port: 80,
             routes: Arc::new(ArcSwap::from_pointee(table_to(backend))),
-            cfg: ServeConfig::from_perf(&PerformanceConfig::default(), 64),
+            cfg: ServeConfig::from_perf(&PerformanceConfig::default()),
             plan: Default::default(),
             health: Arc::new(HealthRegistry::new()),
             selector: Arc::new(BackendSelector::new()),
@@ -243,7 +243,7 @@ async fn proxy(
     let ctx = ListenerCtx {
         server_port: 80,
         routes: Arc::new(ArcSwap::from_pointee(table_to(backend))),
-        cfg: ServeConfig::from_perf(&perf, 64),
+        cfg: ServeConfig::from_perf(&perf),
         plan: Arc::new(ArcSwapOption::from_pointee(plan)),
         health: Arc::new(HealthRegistry::new()),
         selector: Arc::new(BackendSelector::new()),
@@ -605,7 +605,7 @@ fn a_relay_under_many_paced_tunnels_does_not_allocate_per_read() {
         let ctx = ListenerCtx {
             server_port: 80,
             routes: Arc::new(ArcSwap::from_pointee(table)),
-            cfg: ServeConfig::from_perf(&PerformanceConfig::default(), 64),
+            cfg: ServeConfig::from_perf(&PerformanceConfig::default()),
             plan: Default::default(),
             health: Arc::new(HealthRegistry::new()),
             selector: Arc::new(BackendSelector::new()),

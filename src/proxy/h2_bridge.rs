@@ -1321,7 +1321,6 @@ mod tests {
             ),
         );
         let cfg = ServeConfig {
-            max_idle_per_backend: 4,
             connect_timeout: Duration::from_secs(2),
             client_header_timeout: budget,
             tcp_keepalive_time: Duration::from_secs(60),
@@ -1333,7 +1332,7 @@ mod tests {
             routes: Arc::new(ArcSwap::from_pointee(routes)),
             selector: Arc::new(BackendSelector::new()),
             health: Arc::new(HealthRegistry::new()),
-            pool: Arc::new(SharedBackendPool::new(4, cfg.connect_timeout)),
+            pool: Arc::default(),
             cfg,
             listener_stats: Arc::new(ListenerStats::default()),
             peer: "127.0.0.1:40000".parse().unwrap(),
