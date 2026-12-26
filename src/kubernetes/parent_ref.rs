@@ -54,7 +54,7 @@ impl_parent_ref_access!(TlsRouteParentRefs);
 impl_parent_ref_access!(UdpRouteParentRefs);
 
 // ---------------------------------------------------------------------------
-// BackendRefAccess — abstracts over the backend ref types of every route kind
+// BackendRefAccess: abstracts over the backend ref types of every route kind
 // ---------------------------------------------------------------------------
 
 pub(crate) trait BackendRefAccess {

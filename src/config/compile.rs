@@ -96,11 +96,11 @@ impl CompiledMatch {
     /// The table rule for this match of `rule`. Clones share the compiled regexes.
     pub(crate) fn to_rule(
         &self,
-        source: &CompiledRule,
+        rule: &CompiledRule,
         filters: &[routing::HttpFilter],
         backends: &[routing::Backend],
     ) -> routing::HttpRouteRule {
-        let mut rule = routing::HttpRouteRule::new(
+        let mut out = routing::HttpRouteRule::new(
             self.path_match_type.clone(),
             self.path.clone(),
             self.headers.clone(),
@@ -109,13 +109,13 @@ impl CompiledMatch {
             backends.to_vec(),
         )
         .with_method(self.method.clone());
-        rule.path_regex = self.path_regex.clone();
-        if let Some(timeouts) = &source.source.timeouts {
-            rule.request_timeout = timeouts.request;
-            rule.backend_request_timeout = timeouts.backend_request;
+        out.path_regex = self.path_regex.clone();
+        if let Some(timeouts) = &rule.source.timeouts {
+            out.request_timeout = timeouts.request;
+            out.backend_request_timeout = timeouts.backend_request;
         }
-        rule.retry = source.retry.clone();
-        rule
+        out.retry = rule.retry.clone();
+        out
     }
 }
 

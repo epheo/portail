@@ -388,8 +388,6 @@ impl Backend {
     }
 
     /// Resolve to a single backend, taking the first resolved address.
-    /// Used where exactly one target is wanted (request mirroring, ExternalName
-    /// overrides).
     pub fn with_weight(address: String, port: u16, weight: u32) -> Result<Self> {
         let socket_addr = resolve_socket_addrs(&address, port)?[0];
         Ok(Self {
