@@ -150,9 +150,11 @@ fn host_line(raw: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-fn put_host(authority: &[u8], out: &mut Vec<u8>) {
-    out.extend_from_slice(b"Host: ");
-    out.extend_from_slice(authority);
+#[inline]
+pub(crate) fn put_header(name: &str, value: &[u8], out: &mut Vec<u8>) {
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(b": ");
+    out.extend_from_slice(value);
     out.extend_from_slice(b"\r\n");
 }
 
@@ -192,7 +194,7 @@ pub(crate) fn assemble_forward_headers(
     let cut = |cursor: usize, (s, e): (usize, usize), out: &mut Vec<u8>| {
         out.extend_from_slice(&raw[cursor..s]);
         if let Some(origin) = origin.filter(|_| Some((s, e)) == host_line) {
-            put_host(origin.authority, out);
+            put_header("Host", origin.authority, out);
         }
         e
     };
@@ -275,7 +277,7 @@ pub(crate) fn assemble_forward_headers_slow(
         };
         let name = &line[..name_end];
         if let Some(origin) = origin.filter(|_| name.eq_ignore_ascii_case(b"host")) {
-            put_host(origin.authority, out);
+            put_header("Host", origin.authority, out);
             continue;
         }
         // A real upgrade nominates Upgrade in its own Connection header;
@@ -313,7 +315,7 @@ fn append_forward_headers(
         host_line: None,
     }) = origin
     {
-        put_host(authority, out);
+        put_header("Host", authority, out);
     }
 }
 
@@ -692,9 +694,7 @@ fn apply_header_mods_inner(
         // Replace Host header if hostname rewrite is active
         if let Some(new_host) = rewrite_hostname {
             if name.eq_ignore_ascii_case(b"host") {
-                out.extend_from_slice(b"Host: ");
-                out.extend_from_slice(new_host.as_bytes());
-                out.extend_from_slice(b"\r\n");
+                put_header("Host", new_host.as_bytes(), out);
                 host_missing = None;
                 continue;
             }
@@ -720,10 +720,7 @@ fn apply_header_mods_inner(
                 if std::mem::replace(&mut set_applied[idx], true) {
                     continue;
                 }
-                out.extend_from_slice(set_header.name.as_bytes());
-                out.extend_from_slice(b": ");
-                out.extend_from_slice(set_header.value.as_bytes());
-                out.extend_from_slice(b"\r\n");
+                put_header(&set_header.name, set_header.value.as_bytes(), out);
                 continue;
             }
         }
@@ -733,27 +730,19 @@ fn apply_header_mods_inner(
     }
 
     if let Some(new_host) = host_missing {
-        out.extend_from_slice(b"Host: ");
-        out.extend_from_slice(new_host.as_bytes());
-        out.extend_from_slice(b"\r\n");
+        put_header("Host", new_host.as_bytes(), out);
     }
 
     // Add "set" headers that didn't match any existing header (set = replace OR add)
     if let Some(mods) = mods {
         for (idx, h) in mods.set.iter().enumerate() {
             if !set_applied[idx] {
-                out.extend_from_slice(h.name.as_bytes());
-                out.extend_from_slice(b": ");
-                out.extend_from_slice(h.value.as_bytes());
-                out.extend_from_slice(b"\r\n");
+                put_header(&h.name, h.value.as_bytes(), out);
             }
         }
         // Add headers (always appended)
         for h in mods.add.iter() {
-            out.extend_from_slice(h.name.as_bytes());
-            out.extend_from_slice(b": ");
-            out.extend_from_slice(h.value.as_bytes());
-            out.extend_from_slice(b"\r\n");
+            put_header(&h.name, h.value.as_bytes(), out);
         }
     }
 
@@ -768,43 +757,25 @@ fn split_first_line(raw: &[u8]) -> (&[u8], &[u8]) {
     (line.strip_suffix(b"\r").unwrap_or(line), &raw[nl..])
 }
 
-/// Apply request header modifications into `out` (cleared first), including
-/// the trailing \r\n\r\n. Body bytes are NOT included; the caller sends them
-/// separately from the original buffer. `out` is a caller-owned reusable
-/// buffer so the filter path allocates nothing after warmup.
-pub(crate) fn apply_request_header_modifications(
-    header_region: &[u8],
-    header_mods: Option<&HeaderModifications<'_>>,
-    url_rewrite: Option<&URLRewrite<'_>>,
-    out: &mut Vec<u8>,
-) {
-    let path = url_rewrite
-        .and_then(|r| r.path.as_ref())
-        .map(|p| (p.path.as_bytes(), p.query));
-    let rewrite_hostname = url_rewrite.and_then(|r| r.hostname);
-    rewrite_request_head(header_region, path, header_mods, rewrite_hostname, out);
-}
-
-/// The request line with `path` in place of its target's path, then the
+/// The first line of `head`, its target's path as `rewrite` has it, then its
 /// header lines through `apply_header_mods_inner`, into `out` (cleared
-/// first). Shared by URLRewrite paths and the origin-form rewrite. `path`
-/// carries the query of the value it came from, if any.
-fn rewrite_request_head(
-    header_region: &[u8],
-    path: Option<(&[u8], Option<&str>)>,
-    header_mods: Option<&HeaderModifications<'_>>,
-    rewrite_hostname: Option<&str>,
+/// first), the blank line included. `out` is a caller-owned reusable buffer
+/// so the filter path allocates nothing after warmup.
+pub(crate) fn apply_header_mods(
+    head: &[u8],
+    mods: Option<&HeaderModifications<'_>>,
+    rewrite: Option<&URLRewrite<'_>>,
     out: &mut Vec<u8>,
 ) {
     out.clear();
-    out.reserve(header_region.len() + 256);
-    let (first_line, rest) = split_first_line(header_region);
-    match path {
-        Some((path, value_query)) => put_request_line(first_line, path, value_query, out),
+    out.reserve(head.len() + 256);
+    let (first_line, rest) = split_first_line(head);
+    match rewrite.and_then(|r| r.path.as_ref()) {
+        Some(p) => put_request_line(first_line, p.path.as_bytes(), p.query, out),
         None => out.extend_from_slice(first_line),
     }
     out.extend_from_slice(b"\r\n");
-    apply_header_mods_inner(rest, header_mods, rewrite_hostname, out);
+    apply_header_mods_inner(rest, mods, rewrite.and_then(|r| r.hostname), out);
 }
 
 /// Request line `line` (no CRLF) into `out`, with `path` in place of all
@@ -846,26 +817,6 @@ pub(crate) fn query_glue(value_query: &str) -> &'static str {
     } else {
         "&"
     }
-}
-
-/// Apply response header modifications into `out` (cleared first), including
-/// the trailing \r\n\r\n. Operates on raw bytes — no intermediate String
-/// allocations.
-pub(crate) fn apply_response_header_mods(
-    headers: &[u8],
-    mods: &HeaderModifications<'_>,
-    out: &mut Vec<u8>,
-) {
-    out.clear();
-    out.reserve(headers.len() + 256);
-
-    let (status_line, rest) = split_first_line(headers);
-
-    // Status line: pass through unchanged
-    out.extend_from_slice(status_line);
-    out.extend_from_slice(b"\r\n");
-
-    apply_header_mods_inner(rest, Some(mods), None, out);
 }
 
 #[cfg(test)]
@@ -1097,7 +1048,7 @@ mod tests {
             path: None,
         };
         let mut out = Vec::new();
-        apply_request_header_modifications(
+        apply_header_mods(
             b"GET /x HTTP/1.0\r\nAccept: */*\r\n\r\n",
             None,
             Some(&rewrite),
@@ -1266,7 +1217,7 @@ mod tests {
             path: Some(RewrittenPath::from_value("/new/path")),
         };
         let mut result = Vec::new();
-        apply_request_header_modifications(headers, None, Some(&rewrite), &mut result);
+        apply_header_mods(headers, None, Some(&rewrite), &mut result);
         let result_str = std::str::from_utf8(&result).unwrap();
 
         assert!(result_str.starts_with("GET /new/path HTTP/1.1\r\n"));
@@ -1304,7 +1255,7 @@ mod tests {
                 hostname: None,
                 path: Some(path),
             };
-            apply_request_header_modifications(head, None, Some(&rewrite), &mut out);
+            apply_header_mods(head, None, Some(&rewrite), &mut out);
             let s = std::str::from_utf8(&out).unwrap();
             assert!(s.starts_with(line), "{s}");
         }
@@ -1360,7 +1311,7 @@ mod tests {
             }];
             let rewrite = extract_url_rewrite(&filters, "/old", prefix_of.unwrap_or("/old"));
             let head = format!("GET {target} HTTP/1.1\r\nHost: h\r\n\r\n");
-            apply_request_header_modifications(head.as_bytes(), None, rewrite.as_ref(), &mut out);
+            apply_header_mods(head.as_bytes(), None, rewrite.as_ref(), &mut out);
             let s = std::str::from_utf8(&out).unwrap();
             assert!(s.starts_with(&format!("GET {want} HTTP/1.1\r\n")), "{s}");
         }
@@ -1374,7 +1325,7 @@ mod tests {
             path: None,
         };
         let mut result = Vec::new();
-        apply_request_header_modifications(headers, None, Some(&rewrite), &mut result);
+        apply_header_mods(headers, None, Some(&rewrite), &mut result);
         let result_str = std::str::from_utf8(&result).unwrap();
 
         assert!(result_str.contains("Host: rewritten.example.com"));
@@ -1397,7 +1348,7 @@ mod tests {
             remove: &["User-Agent".to_string()],
         };
         let mut result = Vec::new();
-        apply_request_header_modifications(headers, Some(&mods), Some(&rewrite), &mut result);
+        apply_header_mods(headers, Some(&mods), Some(&rewrite), &mut result);
         let result_str = std::str::from_utf8(&result).unwrap();
 
         assert!(result_str.starts_with("GET /new HTTP/1.1\r\n"));
@@ -1410,7 +1361,7 @@ mod tests {
     fn test_apply_modifications_no_mods_passthrough() {
         let headers = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
         let mut result = Vec::new();
-        apply_request_header_modifications(headers, None, None, &mut result);
+        apply_header_mods(headers, None, None, &mut result);
         let result_str = std::str::from_utf8(&result).unwrap();
         assert!(result_str.starts_with("GET / HTTP/1.1\r\n"));
         assert!(result_str.contains("Host: example.com"));
@@ -1428,7 +1379,7 @@ mod tests {
             remove: &[],
         };
         let mut result = Vec::new();
-        apply_response_header_mods(headers, &mods, &mut result);
+        apply_header_mods(headers, Some(&mods), None, &mut result);
         let result_str = std::str::from_utf8(&result).unwrap();
         assert!(result_str.contains("X-Custom: added"));
     }
@@ -1442,7 +1393,7 @@ mod tests {
             remove: &["X-Internal".to_string()],
         };
         let mut result = Vec::new();
-        apply_response_header_mods(headers, &mods, &mut result);
+        apply_header_mods(headers, Some(&mods), None, &mut result);
         let result_str = std::str::from_utf8(&result).unwrap();
         assert!(!result_str.contains("X-Internal"));
         assert!(result_str.contains("Content-Length: 5"));
@@ -1459,7 +1410,12 @@ mod tests {
             remove: &["X\u{ff}".to_string()],
         };
         let mut out = Vec::new();
-        apply_response_header_mods(b"HTTP/1.1 200 OK\r\nX\xff: 1\r\n\r\n", &mods, &mut out);
+        apply_header_mods(
+            b"HTTP/1.1 200 OK\r\nX\xff: 1\r\n\r\n",
+            Some(&mods),
+            None,
+            &mut out,
+        );
         assert_eq!(out, b"HTTP/1.1 200 OK\r\nX\xff: 1\r\nX\xc3\xbf: v\r\n\r\n");
     }
 
@@ -1475,7 +1431,7 @@ mod tests {
             remove: &[],
         };
         let mut result = Vec::new();
-        apply_response_header_mods(headers, &mods, &mut result);
+        apply_header_mods(headers, Some(&mods), None, &mut result);
         let result_str = std::str::from_utf8(&result).unwrap();
         assert!(result_str.contains("Server: portail"));
         assert!(!result_str.contains("old-server"));
@@ -1496,7 +1452,7 @@ mod tests {
             remove: &[],
         };
         let mut out = Vec::new();
-        apply_response_header_mods(headers, &mods, &mut out);
+        apply_header_mods(headers, Some(&mods), None, &mut out);
         assert_eq!(
             std::str::from_utf8(&out).unwrap(),
             "HTTP/1.1 200 OK\r\nVary: set\r\nX: 2\r\nVary: added\r\n\r\n"

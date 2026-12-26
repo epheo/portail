@@ -56,10 +56,10 @@ impl Idle<'_> {
     /// Give the buffers to the thread, their bytes dropped. They are
     /// empty after it, with no room: [`Idle::unpark`] knows them so.
     pub(super) fn park(&mut self) {
-        let parked = SPARE.try_with(|spare| {
+        let _ = SPARE.try_with(|spare| {
             let spare = &mut *spare.borrow_mut();
             let Some(set) = spare.sets.get_mut(spare.held) else {
-                return false;
+                return;
             };
             let mut kept = false;
             for ((buf, slot), (_, most)) in self.each().into_iter().zip(set).zip(SIZES) {
@@ -70,15 +70,9 @@ impl Idle<'_> {
                 }
             }
             spare.held += usize::from(kept);
-            true
         });
-        // A full thread, or one exiting: the buffers are freed.
-        if parked != Ok(true) {
-            for buf in self.each() {
-                *buf = Vec::new();
-            }
-        }
-        // A buffer past its kind's most was left out of the set.
+        // Freed: a buffer past its kind's most, or all of them when the
+        // thread is full or exiting.
         for buf in self.each() {
             if buf.capacity() > 0 {
                 *buf = Vec::new();

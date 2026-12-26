@@ -30,7 +30,9 @@ use crate::proxy::backend_pool::{
 };
 use crate::proxy::h2_bridge::{unless_reset, H2Ctx};
 use crate::proxy::health::HealthRegistry;
-use crate::proxy::http_filters::{extract_header_mods, response_header_mods, HeaderModifications};
+use crate::proxy::http_filters::{
+    extract_header_mods, put_header, response_header_mods, HeaderModifications,
+};
 use crate::proxy::http_parser::is_forwarding_claim;
 use crate::proxy::upstream::connect::backend_metric_label;
 use crate::routing::{Backend, BackendAction, HttpRouteRule, RouteTable};
@@ -209,10 +211,7 @@ fn route<'a>(
     // Header matches read header lines, as the HTTP table's do.
     let mut lines = Vec::new();
     for (name, value) in &parts.headers {
-        lines.extend_from_slice(name.as_str().as_bytes());
-        lines.extend_from_slice(b": ");
-        lines.extend_from_slice(value.as_bytes());
-        lines.extend_from_slice(b"\r\n");
+        put_header(name.as_str(), value.as_bytes(), &mut lines);
     }
     routes.find_grpc_route(host, parts.uri.path(), &lines, server_port)
 }
