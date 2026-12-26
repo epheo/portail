@@ -25,8 +25,10 @@
 - A request mirror's backend now does its work: its connection closed as soon as the copy was sent, and many servers cancel a request then. Expect more load on it, and its answers' bytes, dropped, on the data plane's network.
 - An HTTP/1.0 client asking for keep-alive gets `Connection: close` and the close: a connection per request. It was left open without being told.
 - An error a backend answers before it has the whole request body goes to the client at once, and the upload stops there. It waited for the upload's end. A backend that sends an error's head and still reads the rest before its body is cut short. HTTP/1 closes the connection after it, HTTP/2 the stream.
-- A warning a request sets off is logged once per 10 s, with the count of those left out, whichever backend they met. An alert that counts log lines must add those counts. Connect and send errors have metrics; other warnings have none.
-- The line for a backend marked UNHEALTHY ends with its last error.
+- A warning a request sets off is logged once per 10 s, with the count of those left out, whichever backend they met. An alert that counts log lines must add those counts. Connect and send errors have metrics; other warnings have none. `Backend ... failure #N` is a debug line now: alert on `UNHEALTHY` or `portail_backends_marked_unhealthy_total`.
+- While DNS does not answer, a backend keeps its last addresses. Its requests got a 500 after the next refresh.
+- A RateLimitPolicy now limits gRPC calls too, with `RESOURCE_EXHAUSTED`. It was reported in force and never applied to them.
+- A gRPC client's own `Forwarded` and `X-Forwarded-Host`, `-Port`, `-Proto`, `-Scheme` and `-Ssl` are dropped, as over HTTP/1. A filter that sets `X-Forwarded-For` now replaces the list, the proxy's entry included.
 - A `Host` that a filter sets on a gRPC call becomes its `:authority`. It went out beside the client's, which backends read instead. A value that is no authority, such as one with a space, is refused with its rule, and a config file with one does not load.
 - A rule portail cannot apply, but for its matches, no longer takes its whole route down: the others are served, and `PartiallyInvalid=True` names it. Its requests get a 500 (`UNAVAILABLE` over gRPC) where they went by a broader route, by a newer one with the same match, or got a 404. The same goes for a route with no other rule, which stays `Accepted=False`.
 - A failed gRPC connect counts in `portail_upstream_connect_errors_total`, as an HTTP/1 one does.
@@ -49,7 +51,6 @@
 - GRPCRoute is served: one naming a portail Gateway, ignored until now, attaches and gets its status.
 - It needs data planes of this release too: an older one refuses a configuration carrying one and keeps serving its last. Upgrade Unmanaged data planes before writing a GRPCRoute.
 - On a hostname with gRPC routes, TLS clients are offered h2 whatever `--http2`, and the hostname's HTTP requests then ride the h2 bridge. A plain port with gRPC routes takes h2c. Ports without gRPC routes are unchanged.
-- ListenerSet is served: a Gateway admits none until its `allowedListeners` says so.
 - A `Conflicted` listener's `Programmed=False` reason is its conflict, `HostnameConflict` or `ProtocolConflict`, instead of `Invalid`.
 
 ## From 0.2.1
@@ -88,7 +89,6 @@ Plan a short outage per Gateway.
 - The controller writes every status, as field manager `portail-controller`, GatewayClass status included (`Accepted`, `supportedFeatures`).
 - New CRD GatewayParameters: replicas, image, resources, Service type, Multus networks, and `provisioning: Unmanaged` for pods you write yourself.
 - The RateLimitPolicy CRD moved from `examples/kubernetes/crds/` to `deploy/crds/`; `deploy/install` installs both CRDs.
-- `examples/kubernetes/base/`, the DaemonSet example and the hand-written Deployments are gone: `deploy/install` installs the controller; see `examples/kubernetes/` for Gateways and GatewayParameters.
 - `--http2` and `--access-log` are data-plane flags: Managed data planes do not set them yet, Unmanaged ones can.
 
 ### Durations
