@@ -691,6 +691,27 @@ mod tests {
         }
     }
 
+    fn https_redirect() -> HttpRouteFilter {
+        HttpRouteFilter::RequestRedirect {
+            config: RequestRedirectConfig {
+                scheme: Some("https".to_string()),
+                hostname: None,
+                port: None,
+                path: None,
+                status_code: 301,
+            },
+        }
+    }
+
+    fn rewrite(hostname: Option<&str>, path: Option<HttpURLRewritePath>) -> HttpRouteFilter {
+        HttpRouteFilter::URLRewrite {
+            config: URLRewriteConfig {
+                hostname: hostname.map(str::to_string),
+                path,
+            },
+        }
+    }
+
     /// Everything validate() runs on a rule: the file-only checks and the
     /// route check both paths share.
     fn check(rule: &HttpRouteRule) -> Result<()> {
@@ -719,14 +740,12 @@ mod tests {
     #[test]
     fn test_replace_prefix_match_requires_path_prefix() {
         let mut rule = make_rule(
-            vec![HttpRouteFilter::URLRewrite {
-                config: URLRewriteConfig {
-                    hostname: None,
-                    path: Some(HttpURLRewritePath::ReplacePrefixMatch {
-                        value: "/new".to_string(),
-                    }),
-                },
-            }],
+            vec![rewrite(
+                None,
+                Some(HttpURLRewritePath::ReplacePrefixMatch {
+                    value: "/new".to_string(),
+                }),
+            )],
             vec![default_backend()],
         );
         rule.matches = vec![HttpRouteMatch {
@@ -747,29 +766,19 @@ mod tests {
 
     #[test]
     fn test_url_rewrite_requires_at_least_one_field() {
-        let rule = make_rule(
-            vec![HttpRouteFilter::URLRewrite {
-                config: URLRewriteConfig {
-                    hostname: None,
-                    path: None,
-                },
-            }],
-            vec![default_backend()],
-        );
+        let rule = make_rule(vec![rewrite(None, None)], vec![default_backend()]);
         assert!(check(&rule).is_err());
     }
 
     #[test]
     fn test_url_rewrite_path_must_start_with_slash() {
         let rule = make_rule(
-            vec![HttpRouteFilter::URLRewrite {
-                config: URLRewriteConfig {
-                    hostname: None,
-                    path: Some(HttpURLRewritePath::ReplaceFullPath {
-                        value: "foo".to_string(),
-                    }),
-                },
-            }],
+            vec![rewrite(
+                None,
+                Some(HttpURLRewritePath::ReplaceFullPath {
+                    value: "foo".to_string(),
+                }),
+            )],
             vec![default_backend()],
         );
         assert!(check(&rule).is_err());
@@ -778,23 +787,7 @@ mod tests {
     #[test]
     fn test_url_rewrite_and_redirect_mutually_exclusive() {
         let rule = make_rule(
-            vec![
-                HttpRouteFilter::URLRewrite {
-                    config: URLRewriteConfig {
-                        hostname: Some("new.com".to_string()),
-                        path: None,
-                    },
-                },
-                HttpRouteFilter::RequestRedirect {
-                    config: RequestRedirectConfig {
-                        scheme: Some("https".to_string()),
-                        hostname: None,
-                        port: None,
-                        path: None,
-                        status_code: 301,
-                    },
-                },
-            ],
+            vec![rewrite(Some("new.com"), None), https_redirect()],
             vec![default_backend()],
         );
         assert!(check(&rule).is_err());
@@ -807,14 +800,7 @@ mod tests {
                 config: RequestMirrorConfig {
                     backend_ref: BackendRef {
                         name: "".to_string(),
-                        port: 8080,
-                        weight: 1,
-                        group: String::new(),
-                        kind: "Service".to_string(),
-                        filters: vec![],
-                        app_protocol: None,
-                        invalid: false,
-                        tls: None,
+                        ..default_backend()
                     },
                     percent: None,
                     fraction: None,
@@ -828,14 +814,12 @@ mod tests {
     #[test]
     fn test_url_rewrite_valid_full_path() {
         let rule = make_rule(
-            vec![HttpRouteFilter::URLRewrite {
-                config: URLRewriteConfig {
-                    hostname: None,
-                    path: Some(HttpURLRewritePath::ReplaceFullPath {
-                        value: "/new".to_string(),
-                    }),
-                },
-            }],
+            vec![rewrite(
+                None,
+                Some(HttpURLRewritePath::ReplaceFullPath {
+                    value: "/new".to_string(),
+                }),
+            )],
             vec![default_backend()],
         );
         assert!(check(&rule).is_ok());
@@ -844,14 +828,12 @@ mod tests {
     #[test]
     fn test_url_rewrite_valid_prefix_match() {
         let rule = make_rule(
-            vec![HttpRouteFilter::URLRewrite {
-                config: URLRewriteConfig {
-                    hostname: None,
-                    path: Some(HttpURLRewritePath::ReplacePrefixMatch {
-                        value: "/v2".to_string(),
-                    }),
-                },
-            }],
+            vec![rewrite(
+                None,
+                Some(HttpURLRewritePath::ReplacePrefixMatch {
+                    value: "/v2".to_string(),
+                }),
+            )],
             vec![default_backend()],
         );
         assert!(check(&rule).is_ok());
@@ -860,15 +842,7 @@ mod tests {
     #[test]
     fn test_redirect_without_backends_ok() {
         let rule = make_rule(
-            vec![HttpRouteFilter::RequestRedirect {
-                config: RequestRedirectConfig {
-                    scheme: Some("https".to_string()),
-                    hostname: None,
-                    port: None,
-                    path: None,
-                    status_code: 301,
-                },
-            }],
+            vec![https_redirect()],
             vec![], // no backends
         );
         assert!(check(&rule).is_ok());
@@ -877,12 +851,7 @@ mod tests {
     #[test]
     fn test_rewrite_requires_backends() {
         let rule = make_rule(
-            vec![HttpRouteFilter::URLRewrite {
-                config: URLRewriteConfig {
-                    hostname: Some("new.com".to_string()),
-                    path: None,
-                },
-            }],
+            vec![rewrite(Some("new.com"), None)],
             vec![], // no backends — rewrite needs a backend to forward to
         );
         assert!(check(&rule).is_err());
@@ -904,6 +873,17 @@ mod tests {
         }
     }
 
+    fn tls(mode: TlsMode, cert: Option<&str>) -> Option<TlsConfig> {
+        let cert_ref = |name: &str| CertificateRef {
+            name: name.to_string(),
+            ..Default::default()
+        };
+        Some(TlsConfig {
+            mode,
+            certificate_refs: cert.map(cert_ref).into_iter().collect(),
+        })
+    }
+
     #[test]
     fn test_https_requires_tls_config() {
         let listener = make_listener(Protocol::HTTPS, None);
@@ -912,70 +892,31 @@ mod tests {
 
     #[test]
     fn test_https_requires_terminate_mode() {
-        let listener = make_listener(
-            Protocol::HTTPS,
-            Some(TlsConfig {
-                mode: TlsMode::Passthrough,
-                certificate_refs: vec![CertificateRef {
-                    name: "cert".to_string(),
-                    ..Default::default()
-                }],
-            }),
-        );
+        let listener = make_listener(Protocol::HTTPS, tls(TlsMode::Passthrough, Some("cert")));
         assert!(listener.validate().is_err());
     }
 
     #[test]
     fn test_https_requires_certificate_refs() {
-        let listener = make_listener(
-            Protocol::HTTPS,
-            Some(TlsConfig {
-                mode: TlsMode::Terminate,
-                certificate_refs: vec![],
-            }),
-        );
+        let listener = make_listener(Protocol::HTTPS, tls(TlsMode::Terminate, None));
         assert!(listener.validate().is_err());
     }
 
     #[test]
     fn test_https_valid_tls_config() {
-        let listener = make_listener(
-            Protocol::HTTPS,
-            Some(TlsConfig {
-                mode: TlsMode::Terminate,
-                certificate_refs: vec![CertificateRef {
-                    name: "my-cert".to_string(),
-                    ..Default::default()
-                }],
-            }),
-        );
+        let listener = make_listener(Protocol::HTTPS, tls(TlsMode::Terminate, Some("my-cert")));
         assert!(listener.validate().is_ok());
     }
 
     #[test]
     fn test_tls_requires_passthrough_mode() {
-        let listener = make_listener(
-            Protocol::TLS,
-            Some(TlsConfig {
-                mode: TlsMode::Terminate,
-                certificate_refs: vec![CertificateRef {
-                    name: "cert".to_string(),
-                    ..Default::default()
-                }],
-            }),
-        );
+        let listener = make_listener(Protocol::TLS, tls(TlsMode::Terminate, Some("cert")));
         assert!(listener.validate().is_err());
     }
 
     #[test]
     fn test_tls_passthrough_valid() {
-        let listener = make_listener(
-            Protocol::TLS,
-            Some(TlsConfig {
-                mode: TlsMode::Passthrough,
-                certificate_refs: vec![],
-            }),
-        );
+        let listener = make_listener(Protocol::TLS, tls(TlsMode::Passthrough, None));
         assert!(listener.validate().is_ok());
     }
 
@@ -987,44 +928,20 @@ mod tests {
 
     #[test]
     fn test_http_rejects_tls_config() {
-        let listener = make_listener(
-            Protocol::HTTP,
-            Some(TlsConfig {
-                mode: TlsMode::Terminate,
-                certificate_refs: vec![CertificateRef {
-                    name: "cert".to_string(),
-                    ..Default::default()
-                }],
-            }),
-        );
+        let listener = make_listener(Protocol::HTTP, tls(TlsMode::Terminate, Some("cert")));
         assert!(listener.validate().is_err());
     }
 
     #[test]
     fn test_tcp_rejects_tls_config() {
-        let mut listener = make_listener(
-            Protocol::TCP,
-            Some(TlsConfig {
-                mode: TlsMode::Passthrough,
-                certificate_refs: vec![],
-            }),
-        );
+        let mut listener = make_listener(Protocol::TCP, tls(TlsMode::Passthrough, None));
         listener.port = 2222;
         assert!(listener.validate().is_err());
     }
 
     #[test]
     fn test_https_empty_cert_name_rejected() {
-        let listener = make_listener(
-            Protocol::HTTPS,
-            Some(TlsConfig {
-                mode: TlsMode::Terminate,
-                certificate_refs: vec![CertificateRef {
-                    name: "".to_string(),
-                    ..Default::default()
-                }],
-            }),
-        );
+        let listener = make_listener(Protocol::HTTPS, tls(TlsMode::Terminate, Some("")));
         assert!(listener.validate().is_err());
     }
 
@@ -1090,17 +1007,8 @@ mod tests {
     fn listeners_on_one_port_share_a_protocol_family() {
         let on = |name: &str, protocol: Protocol, address: &str| {
             let tls = match protocol {
-                Protocol::HTTPS => Some(TlsConfig {
-                    mode: TlsMode::Terminate,
-                    certificate_refs: vec![CertificateRef {
-                        name: "c".to_string(),
-                        ..Default::default()
-                    }],
-                }),
-                Protocol::TLS => Some(TlsConfig {
-                    mode: TlsMode::Passthrough,
-                    certificate_refs: vec![],
-                }),
+                Protocol::HTTPS => tls(TlsMode::Terminate, Some("c")),
+                Protocol::TLS => tls(TlsMode::Passthrough, None),
                 _ => None,
             };
             ListenerConfig {
@@ -1148,32 +1056,8 @@ mod tests {
 
     #[test]
     fn test_parent_ref_with_unknown_section_name_rejected() {
-        let mut cfg = config_with_listeners(vec![listener_on("http", 8080, None, None)]);
-        cfg.http_routes.push(HttpRouteConfig {
-            parent_refs: vec![ParentRef {
-                name: "gw".to_string(),
-                section_name: Some("no-such-listener".to_string()),
-                port: None,
-            }],
-            hostnames: vec!["example.com".to_string()],
-            rules: vec![HttpRouteRule {
-                matches: vec![HttpRouteMatch::path_prefix("/")],
-                filters: vec![],
-                backend_refs: vec![BackendRef {
-                    name: "127.0.0.1".to_string(),
-                    port: 9000,
-                    weight: 1,
-                    group: String::new(),
-                    kind: "Service".to_string(),
-                    filters: vec![],
-                    app_protocol: None,
-                    invalid: false,
-                    tls: None,
-                }],
-                timeouts: None,
-                retry: None,
-            }],
-        });
+        let mut cfg = config_with_rule(make_rule(vec![], vec![default_backend()]));
+        cfg.http_routes[0].parent_refs[0].section_name = Some("no-such-listener".to_string());
         let err = cfg.validate().unwrap_err().to_string();
         assert!(
             err.contains("does not match any Gateway listener"),
@@ -1184,32 +1068,7 @@ mod tests {
 
     #[test]
     fn test_parent_ref_matching_section_name_accepted() {
-        let mut cfg = config_with_listeners(vec![listener_on("http", 8080, None, None)]);
-        cfg.http_routes.push(HttpRouteConfig {
-            parent_refs: vec![ParentRef {
-                name: "gw".to_string(),
-                section_name: Some("http".to_string()),
-                port: None,
-            }],
-            hostnames: vec!["example.com".to_string()],
-            rules: vec![HttpRouteRule {
-                matches: vec![HttpRouteMatch::path_prefix("/")],
-                filters: vec![],
-                backend_refs: vec![BackendRef {
-                    name: "127.0.0.1".to_string(),
-                    port: 9000,
-                    weight: 1,
-                    group: String::new(),
-                    kind: "Service".to_string(),
-                    filters: vec![],
-                    app_protocol: None,
-                    invalid: false,
-                    tls: None,
-                }],
-                timeouts: None,
-                retry: None,
-            }],
-        });
+        let cfg = config_with_rule(make_rule(vec![], vec![default_backend()]));
         assert!(cfg.validate().is_ok());
     }
 
@@ -1272,14 +1131,12 @@ mod tests {
                 "filter 0: RequestRedirect hostname",
             ),
             (
-                HttpRouteFilter::URLRewrite {
-                    config: URLRewriteConfig {
-                        hostname: None,
-                        path: Some(HttpURLRewritePath::ReplaceFullPath {
-                            value: "/a HTTP/1.1\r\n\r\nGET /admin".to_string(),
-                        }),
-                    },
-                },
+                rewrite(
+                    None,
+                    Some(HttpURLRewritePath::ReplaceFullPath {
+                        value: "/a HTTP/1.1\r\n\r\nGET /admin".to_string(),
+                    }),
+                ),
                 "filter 0: URLRewrite path.replaceFullPath",
             ),
         ];
@@ -1312,12 +1169,7 @@ mod tests {
         );
 
         // Accepted before, then never run by the data plane.
-        backend.filters = vec![HttpRouteFilter::URLRewrite {
-            config: URLRewriteConfig {
-                hostname: Some("ok.example.com".to_string()),
-                path: None,
-            },
-        }];
+        backend.filters = vec![rewrite(Some("ok.example.com"), None)];
         let err = config_with_rule(make_rule(vec![], vec![backend.clone()]))
             .validate()
             .unwrap_err()
@@ -1410,16 +1262,7 @@ mod tests {
             return;
         }
         use crate::proxy::request_processor::{analyze_request, LocalReply, RoutingResult};
-        let redirect = HttpRouteFilter::RequestRedirect {
-            config: RequestRedirectConfig {
-                scheme: Some("https".to_string()),
-                hostname: None,
-                port: None,
-                path: None,
-                status_code: 301,
-            },
-        };
-        let cfg = config_with_rule(make_rule(vec![redirect], vec![default_backend()]));
+        let cfg = config_with_rule(make_rule(vec![https_redirect()], vec![default_backend()]));
         let (log, _guard) = crate::proxy::test_util::Captured::warnings();
         cfg.validate().unwrap();
         assert!(
@@ -1459,22 +1302,13 @@ mod tests {
     /// it found malformed, and with it the whole file.
     #[test]
     fn a_redirect_rules_backend_refs_go_unchecked() {
-        let redirect = HttpRouteFilter::RequestRedirect {
-            config: RequestRedirectConfig {
-                scheme: Some("https".to_string()),
-                hostname: None,
-                port: None,
-                path: None,
-                status_code: 301,
-            },
-        };
         let malformed = BackendRef {
             name: String::new(),
             port: 0,
             weight: 2_000_000,
             ..default_backend()
         };
-        let cfg = config_with_rule(make_rule(vec![redirect], vec![malformed.clone()]));
+        let cfg = config_with_rule(make_rule(vec![https_redirect()], vec![malformed.clone()]));
         cfg.validate().unwrap();
         cfg.to_route_table_strict().unwrap();
 

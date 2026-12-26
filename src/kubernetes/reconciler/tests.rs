@@ -224,114 +224,49 @@ fn test_http_route() -> HttpRoute {
 
 #[test]
 fn test_reconcile_basic() {
-    let gw = test_gateway();
-    let route = test_http_route();
-    let ns_labels = default_ns_labels();
-
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![route], vec![], vec![], vec![], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
+    let result = reconcile_http(vec![test_http_route()]);
 
     assert_eq!(result.config.gateway.name, "test-gw");
     assert_eq!(result.config.gateway.listeners.len(), 1);
     assert_eq!(result.config.gateway.listeners[0].port, 8080);
+    assert_eq!(result.config.gateway.listeners[0].protocol, Protocol::HTTP);
     assert_eq!(result.config.http_routes.len(), 1);
     assert_eq!(
         result.config.http_routes[0].hostnames,
         vec!["api.example.com"]
     );
-    assert_eq!(
-        result.config.http_routes[0].rules[0].backend_refs[0].name,
-        "api-svc.default.svc"
-    );
-    assert_eq!(
-        result.config.http_routes[0].rules[0].backend_refs[0].port,
-        3000
-    );
-    assert!(result.route_status.iter().all(|r| r.accepted));
+    assert_eq!(result.config.http_routes[0].rules.len(), 1);
+    let rule = &result.config.http_routes[0].rules[0];
+    assert_eq!(rule.matches.len(), 1);
+    let path = rule.matches[0].path.as_ref().unwrap();
+    assert_eq!(path.match_type, HttpPathMatchType::PathPrefix);
+    assert_eq!(path.value, "/v1");
+    assert_eq!(rule.backend_refs[0].name, "api-svc.default.svc");
+    assert_eq!(rule.backend_refs[0].port, 3000);
+
+    assert_eq!(result.route_status.len(), 1);
+    assert!(result.route_status[0].accepted);
+    assert_eq!(result.route_status[0].kind, "HTTPRoute");
+    assert_eq!(result.route_status[0].name, "test-route");
+    assert_eq!(result.route_status[0].namespace, "default");
 }
 
 #[test]
 fn test_reconcile_filters_routes_by_gateway() {
-    let gw = test_gateway();
-    let matching_route = test_http_route();
-    let ns_labels = default_ns_labels();
+    let mut other_route = route_with_rule(
+        "other-route",
+        serde_json::json!({"backendRefs": [{"name": "other-svc", "port": 80}]}),
+    );
+    other_route.spec.parent_refs.as_mut().unwrap()[0].name = "other-gw".to_string();
+    other_route.spec.hostnames = Some(vec!["other.com".to_string()]);
 
-    let other_route = HttpRoute {
-        metadata: ObjectMeta {
-            name: Some("other-route".to_string()),
-            namespace: Some("default".to_string()),
-            ..Default::default()
-        },
-        spec: HttpRouteSpec {
-            use_default_gateways: None,
-            parent_refs: Some(vec![HttpRouteParentRefs {
-                name: "other-gw".to_string(),
-                ..Default::default()
-            }]),
-            hostnames: Some(vec!["other.com".to_string()]),
-            rules: Some(vec![HttpRouteRules {
-                backend_refs: Some(vec![HttpRouteRulesBackendRefs {
-                    name: "other-svc".to_string(),
-                    port: Some(80),
-                    ..Default::default()
-                }]),
-                ..Default::default()
-            }]),
-        },
-        status: None,
-    };
-
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(
-            vec![matching_route, other_route],
-            vec![],
-            vec![],
-            vec![],
-            &ns_labels,
-            vec![],
-        ),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
+    let result = reconcile_http(vec![test_http_route(), other_route]);
 
     assert_eq!(result.config.http_routes.len(), 1);
     assert_eq!(
         result.config.http_routes[0].hostnames,
         vec!["api.example.com"]
     );
-}
-
-#[test]
-fn test_reconcile_produces_valid_config() {
-    let gw = test_gateway();
-    let route = test_http_route();
-    let ns_labels = default_ns_labels();
-
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![route], vec![], vec![], vec![], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
-
-    assert_eq!(result.config.gateway.listeners[0].protocol, Protocol::HTTP);
-    assert_eq!(result.config.http_routes[0].rules.len(), 1);
-    let rule = &result.config.http_routes[0].rules[0];
-    assert_eq!(rule.matches.len(), 1);
-    assert_eq!(
-        rule.matches[0].path.as_ref().unwrap().match_type,
-        HttpPathMatchType::PathPrefix
-    );
-    assert_eq!(rule.matches[0].path.as_ref().unwrap().value, "/v1");
-    assert_eq!(rule.backend_refs[0].name, "api-svc.default.svc");
 }
 
 #[test]
@@ -356,52 +291,18 @@ fn route_from_ns(ns: &str) -> HttpRoute {
 
 #[test]
 fn test_namespace_scoping_same() {
-    let mut gw = test_gateway();
-    gw.metadata.namespace = Some("default".to_string());
-
-    let route = route_from_ns("other-ns");
-
-    let mut ns_labels = default_ns_labels();
-    ns_labels.insert("other-ns".to_string(), BTreeMap::new());
-
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![route], vec![], vec![], vec![], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
+    let result = reconcile_http(vec![route_from_ns("other-ns")]);
     assert_eq!(result.config.http_routes.len(), 0);
     assert!(!result.route_status[0].accepted);
 }
 
 #[test]
 fn test_namespace_scoping_all() {
-    use gateway_api::gateways::{
-        GatewayListenersAllowedRoutes, GatewayListenersAllowedRoutesNamespaces,
-    };
-
     let mut gw = test_gateway();
-    gw.spec.listeners[0].allowed_routes = Some(GatewayListenersAllowedRoutes {
-        namespaces: Some(GatewayListenersAllowedRoutesNamespaces {
-            from: Some(GatewayListenersAllowedRoutesNamespacesFrom::All),
-            selector: None,
-        }),
-        kinds: None,
-    });
+    gw.spec.listeners[0].allowed_routes = from_all_namespaces();
 
     let route = route_from_ns("other-ns");
-
-    let mut ns_labels = default_ns_labels();
-    ns_labels.insert("other-ns".to_string(), BTreeMap::new());
-
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![route], vec![], vec![], vec![], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
+    let result = reconcile_on(&gw, &snapshot_of(vec![route], vec![], vec![]));
     assert_eq!(result.config.http_routes.len(), 1);
     assert!(result.route_status[0].accepted);
 }
@@ -464,15 +365,7 @@ fn test_namespace_scoping_selector() {
 
 #[test]
 fn test_reconcile_no_routes() {
-    let gw = test_gateway();
-    let ns_labels = default_ns_labels();
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![], vec![], vec![], vec![], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
+    let result = reconcile_http(vec![]);
 
     assert_eq!(result.config.gateway.name, "test-gw");
     assert!(result.config.http_routes.is_empty());
@@ -484,36 +377,13 @@ fn test_reconcile_no_routes() {
 
 #[test]
 fn test_route_without_parent_refs_excluded() {
-    let gw = test_gateway();
-    let ns_labels = default_ns_labels();
-    let orphan = HttpRoute {
-        metadata: ObjectMeta {
-            name: Some("orphan".to_string()),
-            namespace: Some("default".to_string()),
-            ..Default::default()
-        },
-        spec: HttpRouteSpec {
-            use_default_gateways: None,
-            parent_refs: None,
-            hostnames: Some(vec!["orphan.example.com".to_string()]),
-            rules: Some(vec![HttpRouteRules {
-                backend_refs: Some(vec![HttpRouteRulesBackendRefs {
-                    name: "orphan-svc".to_string(),
-                    port: Some(80),
-                    ..Default::default()
-                }]),
-                ..Default::default()
-            }]),
-        },
-        status: None,
-    };
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![orphan], vec![], vec![], vec![], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
+    let mut orphan = route_with_rule(
+        "orphan",
+        serde_json::json!({"backendRefs": [{"name": "orphan-svc", "port": 80}]}),
+    );
+    orphan.spec.parent_refs = None;
+    orphan.spec.hostnames = Some(vec!["orphan.example.com".to_string()]);
+    let result = reconcile_http(vec![orphan]);
     assert!(result.config.http_routes.is_empty());
 }
 
@@ -599,14 +469,7 @@ fn multi_listener_gateway() -> Gateway {
 #[test]
 fn test_multiple_listeners() {
     let gw = multi_listener_gateway();
-    let ns_labels = default_ns_labels();
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![], vec![], vec![], vec![], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
+    let result = reconcile_on(&gw, &snapshot_of(vec![], vec![], vec![]));
 
     assert_eq!(result.config.gateway.listeners.len(), 5);
     assert_eq!(result.config.gateway.listeners[0].protocol, Protocol::HTTP);
@@ -619,14 +482,13 @@ fn test_multiple_listeners() {
 #[test]
 fn test_tls_terminate_listener() {
     let gw = multi_listener_gateway();
-    let ns_labels = default_ns_labels();
     let certs = HashMap::from([(
         ("my-cert".to_string(), "default".to_string()),
         (b"cert".to_vec(), b"key".to_vec()),
     )]);
     let result = reconcile_to_config(
         &gw,
-        &test_snapshot(vec![], vec![], vec![], vec![], &ns_labels, vec![]),
+        &snapshot_of(vec![], vec![], vec![]),
         &certs,
         &empty_services(),
     )
@@ -641,14 +503,7 @@ fn test_tls_terminate_listener() {
 #[test]
 fn test_tls_passthrough_listener() {
     let gw = multi_listener_gateway();
-    let ns_labels = default_ns_labels();
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![], vec![], vec![], vec![], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
+    let result = reconcile_on(&gw, &snapshot_of(vec![], vec![], vec![]));
 
     let tls_listener = &result.config.gateway.listeners[3];
     let tls = tls_listener.tls.as_ref().unwrap();
@@ -669,14 +524,7 @@ fn test_unsupported_protocol_listener_isolated() {
         tls: None,
         allowed_routes: None,
     });
-    let ns_labels = default_ns_labels();
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![], vec![], vec![], vec![], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
+    let result = reconcile_on(&gw, &snapshot_of(vec![], vec![], vec![]));
     assert_eq!(result.config.gateway.listeners.len(), 1);
     assert_eq!(result.config.gateway.listeners[0].name, "http");
 }
@@ -802,13 +650,8 @@ fn test_tls_route_conversion() {
         status: None,
     };
 
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![], vec![], vec![tls_route], vec![], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
+    let snapshot = test_snapshot(vec![], vec![], vec![tls_route], vec![], &ns_labels, vec![]);
+    let result = reconcile_on(&gw, &snapshot);
 
     assert_eq!(result.config.tls_routes.len(), 1);
     assert_eq!(
@@ -830,7 +673,6 @@ fn test_tls_route_conversion() {
 #[test]
 fn test_udp_route_conversion() {
     let gw = multi_listener_gateway();
-    let ns_labels = default_ns_labels();
     let udp_route = UdpRoute {
         metadata: ObjectMeta {
             name: Some("dns-route".to_string()),
@@ -856,13 +698,7 @@ fn test_udp_route_conversion() {
         status: None,
     };
 
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![], vec![], vec![], vec![udp_route], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
+    let result = reconcile_on(&gw, &snapshot_of(vec![], vec![], vec![udp_route]));
 
     assert_eq!(result.config.udp_routes.len(), 1);
     assert_eq!(
@@ -879,47 +715,14 @@ fn test_udp_route_conversion() {
 
 #[test]
 fn test_exact_path_match() {
-    let gw = test_gateway();
-    let ns_labels = default_ns_labels();
-    let route = HttpRoute {
-        metadata: ObjectMeta {
-            name: Some("exact-route".to_string()),
-            namespace: Some("default".to_string()),
-            ..Default::default()
-        },
-        spec: HttpRouteSpec {
-            use_default_gateways: None,
-            parent_refs: Some(vec![HttpRouteParentRefs {
-                name: "test-gw".to_string(),
-                ..Default::default()
-            }]),
-            hostnames: Some(vec!["api.example.com".to_string()]),
-            rules: Some(vec![HttpRouteRules {
-                matches: Some(vec![HttpRouteRulesMatches {
-                    path: Some(HttpRouteRulesMatchesPath {
-                        r#type: Some(HttpRouteRulesMatchesPathType::Exact),
-                        value: Some("/health".to_string()),
-                    }),
-                    ..Default::default()
-                }]),
-                backend_refs: Some(vec![HttpRouteRulesBackendRefs {
-                    name: "health-svc".to_string(),
-                    port: Some(80),
-                    ..Default::default()
-                }]),
-                ..Default::default()
-            }]),
-        },
-        status: None,
-    };
-
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![route], vec![], vec![], vec![], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
+    let route = route_with_rule(
+        "exact-route",
+        serde_json::json!({
+            "matches": [{"path": {"type": "Exact", "value": "/health"}}],
+            "backendRefs": [{"name": "health-svc", "port": 80}]
+        }),
+    );
+    let result = reconcile_http(vec![route]);
     let m = &result.config.http_routes[0].rules[0].matches[0];
     assert_eq!(
         m.path.as_ref().unwrap().match_type,
@@ -930,47 +733,14 @@ fn test_exact_path_match() {
 
 #[test]
 fn test_regex_path_match() {
-    let gw = test_gateway();
-    let ns_labels = default_ns_labels();
-    let route = HttpRoute {
-        metadata: ObjectMeta {
-            name: Some("regex-route".to_string()),
-            namespace: Some("default".to_string()),
-            ..Default::default()
-        },
-        spec: HttpRouteSpec {
-            use_default_gateways: None,
-            parent_refs: Some(vec![HttpRouteParentRefs {
-                name: "test-gw".to_string(),
-                ..Default::default()
-            }]),
-            hostnames: Some(vec!["api.example.com".to_string()]),
-            rules: Some(vec![HttpRouteRules {
-                matches: Some(vec![HttpRouteRulesMatches {
-                    path: Some(HttpRouteRulesMatchesPath {
-                        r#type: Some(HttpRouteRulesMatchesPathType::RegularExpression),
-                        value: Some("/users/\\d+".to_string()),
-                    }),
-                    ..Default::default()
-                }]),
-                backend_refs: Some(vec![HttpRouteRulesBackendRefs {
-                    name: "users-svc".to_string(),
-                    port: Some(80),
-                    ..Default::default()
-                }]),
-                ..Default::default()
-            }]),
-        },
-        status: None,
-    };
-
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![route], vec![], vec![], vec![], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
+    let route = route_with_rule(
+        "regex-route",
+        serde_json::json!({
+            "matches": [{"path": {"type": "RegularExpression", "value": "/users/\\d+"}}],
+            "backendRefs": [{"name": "users-svc", "port": 80}]
+        }),
+    );
+    let result = reconcile_http(vec![route]);
     let m = &result.config.http_routes[0].rules[0].matches[0];
     assert_eq!(
         m.path.as_ref().unwrap().match_type,
@@ -983,59 +753,20 @@ fn test_regex_path_match() {
 
 #[test]
 fn test_header_match_exact_and_regex() {
-    let gw = test_gateway();
-    let ns_labels = default_ns_labels();
-    let route = HttpRoute {
-        metadata: ObjectMeta {
-            name: Some("header-route".to_string()),
-            namespace: Some("default".to_string()),
-            ..Default::default()
-        },
-        spec: HttpRouteSpec {
-            use_default_gateways: None,
-            parent_refs: Some(vec![HttpRouteParentRefs {
-                name: "test-gw".to_string(),
-                ..Default::default()
-            }]),
-            hostnames: Some(vec!["api.example.com".to_string()]),
-            rules: Some(vec![HttpRouteRules {
-                matches: Some(vec![HttpRouteRulesMatches {
-                    path: Some(HttpRouteRulesMatchesPath {
-                        r#type: Some(HttpRouteRulesMatchesPathType::PathPrefix),
-                        value: Some("/".to_string()),
-                    }),
-                    headers: Some(vec![
-                        HttpRouteRulesMatchesHeaders {
-                            name: "X-Env".to_string(),
-                            value: "canary".to_string(),
-                            r#type: Some(HttpRouteRulesMatchesHeadersType::Exact),
-                        },
-                        HttpRouteRulesMatchesHeaders {
-                            name: "X-Request-Id".to_string(),
-                            value: "^[a-f0-9-]+$".to_string(),
-                            r#type: Some(HttpRouteRulesMatchesHeadersType::RegularExpression),
-                        },
-                    ]),
-                    ..Default::default()
-                }]),
-                backend_refs: Some(vec![HttpRouteRulesBackendRefs {
-                    name: "canary-svc".to_string(),
-                    port: Some(80),
-                    ..Default::default()
-                }]),
-                ..Default::default()
-            }]),
-        },
-        status: None,
-    };
-
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![route], vec![], vec![], vec![], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
+    let route = route_with_rule(
+        "header-route",
+        serde_json::json!({
+            "matches": [{
+                "path": {"type": "PathPrefix", "value": "/"},
+                "headers": [
+                    {"name": "X-Env", "value": "canary", "type": "Exact"},
+                    {"name": "X-Request-Id", "value": "^[a-f0-9-]+$", "type": "RegularExpression"}
+                ]
+            }],
+            "backendRefs": [{"name": "canary-svc", "port": 80}]
+        }),
+    );
+    let result = reconcile_http(vec![route]);
     let headers = &result.config.http_routes[0].rules[0].matches[0].headers;
     assert_eq!(headers.len(), 2);
     assert_eq!(headers[0].name, "X-Env");
@@ -1046,59 +777,20 @@ fn test_header_match_exact_and_regex() {
 
 #[test]
 fn test_query_param_match() {
-    let gw = test_gateway();
-    let ns_labels = default_ns_labels();
-    let route = HttpRoute {
-        metadata: ObjectMeta {
-            name: Some("qp-route".to_string()),
-            namespace: Some("default".to_string()),
-            ..Default::default()
-        },
-        spec: HttpRouteSpec {
-            use_default_gateways: None,
-            parent_refs: Some(vec![HttpRouteParentRefs {
-                name: "test-gw".to_string(),
-                ..Default::default()
-            }]),
-            hostnames: Some(vec!["api.example.com".to_string()]),
-            rules: Some(vec![HttpRouteRules {
-                matches: Some(vec![HttpRouteRulesMatches {
-                    path: Some(HttpRouteRulesMatchesPath {
-                        r#type: Some(HttpRouteRulesMatchesPathType::PathPrefix),
-                        value: Some("/search".to_string()),
-                    }),
-                    query_params: Some(vec![
-                        HttpRouteRulesMatchesQueryParams {
-                            name: "format".to_string(),
-                            value: "json".to_string(),
-                            r#type: Some(HttpRouteRulesMatchesQueryParamsType::Exact),
-                        },
-                        HttpRouteRulesMatchesQueryParams {
-                            name: "id".to_string(),
-                            value: "^\\d+$".to_string(),
-                            r#type: Some(HttpRouteRulesMatchesQueryParamsType::RegularExpression),
-                        },
-                    ]),
-                    ..Default::default()
-                }]),
-                backend_refs: Some(vec![HttpRouteRulesBackendRefs {
-                    name: "search-svc".to_string(),
-                    port: Some(80),
-                    ..Default::default()
-                }]),
-                ..Default::default()
-            }]),
-        },
-        status: None,
-    };
-
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![route], vec![], vec![], vec![], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
+    let route = route_with_rule(
+        "qp-route",
+        serde_json::json!({
+            "matches": [{
+                "path": {"type": "PathPrefix", "value": "/search"},
+                "queryParams": [
+                    {"name": "format", "value": "json", "type": "Exact"},
+                    {"name": "id", "value": "^\\d+$", "type": "RegularExpression"}
+                ]
+            }],
+            "backendRefs": [{"name": "search-svc", "port": 80}]
+        }),
+    );
+    let result = reconcile_http(vec![route]);
     let qps = &result.config.http_routes[0].rules[0].matches[0].query_params;
     assert_eq!(qps.len(), 2);
     assert_eq!(qps[0].name, "format");
@@ -1111,49 +803,16 @@ fn test_query_param_match() {
 
 #[test]
 fn test_weighted_backends() {
-    let gw = test_gateway();
-    let ns_labels = default_ns_labels();
-    let route = HttpRoute {
-        metadata: ObjectMeta {
-            name: Some("weighted-route".to_string()),
-            namespace: Some("default".to_string()),
-            ..Default::default()
-        },
-        spec: HttpRouteSpec {
-            use_default_gateways: None,
-            parent_refs: Some(vec![HttpRouteParentRefs {
-                name: "test-gw".to_string(),
-                ..Default::default()
-            }]),
-            hostnames: Some(vec!["api.example.com".to_string()]),
-            rules: Some(vec![HttpRouteRules {
-                backend_refs: Some(vec![
-                    HttpRouteRulesBackendRefs {
-                        name: "stable".to_string(),
-                        port: Some(80),
-                        weight: Some(90),
-                        ..Default::default()
-                    },
-                    HttpRouteRulesBackendRefs {
-                        name: "canary".to_string(),
-                        port: Some(80),
-                        weight: Some(10),
-                        ..Default::default()
-                    },
-                ]),
-                ..Default::default()
-            }]),
-        },
-        status: None,
-    };
-
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![route], vec![], vec![], vec![], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
+    let route = route_with_rule(
+        "weighted-route",
+        serde_json::json!({
+            "backendRefs": [
+                {"name": "stable", "port": 80, "weight": 90},
+                {"name": "canary", "port": 80, "weight": 10}
+            ]
+        }),
+    );
+    let result = reconcile_http(vec![route]);
     let backends = &result.config.http_routes[0].rules[0].backend_refs;
     assert_eq!(backends.len(), 2);
     assert_eq!(backends[0].name, "stable.default.svc");
@@ -1164,39 +823,11 @@ fn test_weighted_backends() {
 
 #[test]
 fn test_default_weight_and_port() {
-    let gw = test_gateway();
-    let ns_labels = default_ns_labels();
-    let route = HttpRoute {
-        metadata: ObjectMeta {
-            name: Some("defaults-route".to_string()),
-            namespace: Some("default".to_string()),
-            ..Default::default()
-        },
-        spec: HttpRouteSpec {
-            use_default_gateways: None,
-            parent_refs: Some(vec![HttpRouteParentRefs {
-                name: "test-gw".to_string(),
-                ..Default::default()
-            }]),
-            hostnames: Some(vec!["api.example.com".to_string()]),
-            rules: Some(vec![HttpRouteRules {
-                backend_refs: Some(vec![HttpRouteRulesBackendRefs {
-                    name: "svc".to_string(),
-                    ..Default::default()
-                }]),
-                ..Default::default()
-            }]),
-        },
-        status: None,
-    };
-
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![route], vec![], vec![], vec![], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
+    let route = route_with_rule(
+        "defaults-route",
+        serde_json::json!({"backendRefs": [{"name": "svc"}]}),
+    );
+    let result = reconcile_http(vec![route]);
     let br = &result.config.http_routes[0].rules[0].backend_refs[0];
     assert_eq!(br.port, 80);
     assert_eq!(br.weight, 1);
@@ -1206,64 +837,15 @@ fn test_default_weight_and_port() {
 
 #[test]
 fn test_multiple_rules_per_route() {
-    let gw = test_gateway();
-    let ns_labels = default_ns_labels();
-    let route = HttpRoute {
-        metadata: ObjectMeta {
-            name: Some("multi-rule".to_string()),
-            namespace: Some("default".to_string()),
-            ..Default::default()
-        },
-        spec: HttpRouteSpec {
-            use_default_gateways: None,
-            parent_refs: Some(vec![HttpRouteParentRefs {
-                name: "test-gw".to_string(),
-                ..Default::default()
-            }]),
-            hostnames: Some(vec!["api.example.com".to_string()]),
-            rules: Some(vec![
-                HttpRouteRules {
-                    matches: Some(vec![HttpRouteRulesMatches {
-                        path: Some(HttpRouteRulesMatchesPath {
-                            r#type: Some(HttpRouteRulesMatchesPathType::PathPrefix),
-                            value: Some("/v1".to_string()),
-                        }),
-                        ..Default::default()
-                    }]),
-                    backend_refs: Some(vec![HttpRouteRulesBackendRefs {
-                        name: "v1-svc".to_string(),
-                        port: Some(80),
-                        ..Default::default()
-                    }]),
-                    ..Default::default()
-                },
-                HttpRouteRules {
-                    matches: Some(vec![HttpRouteRulesMatches {
-                        path: Some(HttpRouteRulesMatchesPath {
-                            r#type: Some(HttpRouteRulesMatchesPathType::PathPrefix),
-                            value: Some("/v2".to_string()),
-                        }),
-                        ..Default::default()
-                    }]),
-                    backend_refs: Some(vec![HttpRouteRulesBackendRefs {
-                        name: "v2-svc".to_string(),
-                        port: Some(80),
-                        ..Default::default()
-                    }]),
-                    ..Default::default()
-                },
-            ]),
-        },
-        status: None,
-    };
-
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![route], vec![], vec![], vec![], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
+    let rules = serde_json::json!([
+        {"matches": [{"path": {"type": "PathPrefix", "value": "/v1"}}],
+         "backendRefs": [{"name": "v1-svc", "port": 80}]},
+        {"matches": [{"path": {"type": "PathPrefix", "value": "/v2"}}],
+         "backendRefs": [{"name": "v2-svc", "port": 80}]},
+    ]);
+    let mut route = route_with_rule("multi-rule", rules[0].clone());
+    route.spec.rules = serde_json::from_value(rules).unwrap();
+    let result = reconcile_http(vec![route]);
     assert_eq!(result.config.http_routes[0].rules.len(), 2);
     assert_eq!(
         result.config.http_routes[0].rules[0].backend_refs[0].name,
@@ -1279,55 +861,18 @@ fn test_multiple_rules_per_route() {
 
 #[test]
 fn test_request_header_modifier_filter() {
-    let gw = test_gateway();
-    let ns_labels = default_ns_labels();
-    let route = HttpRoute {
-        metadata: ObjectMeta {
-            name: Some("hdr-mod-route".to_string()),
-            namespace: Some("default".to_string()),
-            ..Default::default()
-        },
-        spec: HttpRouteSpec {
-            use_default_gateways: None,
-            parent_refs: Some(vec![HttpRouteParentRefs {
-                name: "test-gw".to_string(),
-                ..Default::default()
-            }]),
-            hostnames: Some(vec!["api.example.com".to_string()]),
-            rules: Some(vec![HttpRouteRules {
-                filters: Some(vec![HttpRouteRulesFilters {
-                    r#type: HttpRouteRulesFiltersType::RequestHeaderModifier,
-                    request_header_modifier: Some(HttpRouteRulesFiltersRequestHeaderModifier {
-                        add: Some(vec![HttpRouteRulesFiltersRequestHeaderModifierAdd {
-                            name: "X-Added".to_string(),
-                            value: "yes".to_string(),
-                        }]),
-                        set: Some(vec![HttpRouteRulesFiltersRequestHeaderModifierSet {
-                            name: "X-Set".to_string(),
-                            value: "always".to_string(),
-                        }]),
-                        remove: Some(vec!["X-Remove".to_string()]),
-                    }),
-                    ..Default::default()
-                }]),
-                backend_refs: Some(vec![HttpRouteRulesBackendRefs {
-                    name: "svc".to_string(),
-                    port: Some(80),
-                    ..Default::default()
-                }]),
-                ..Default::default()
-            }]),
-        },
-        status: None,
-    };
-
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![route], vec![], vec![], vec![], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
+    let route = route_with_rule(
+        "hdr-mod-route",
+        serde_json::json!({
+            "filters": [{"type": "RequestHeaderModifier", "requestHeaderModifier": {
+                "add": [{"name": "X-Added", "value": "yes"}],
+                "set": [{"name": "X-Set", "value": "always"}],
+                "remove": ["X-Remove"]
+            }}],
+            "backendRefs": [{"name": "svc", "port": 80}]
+        }),
+    );
+    let result = reconcile_http(vec![route]);
     let filters = &result.config.http_routes[0].rules[0].filters;
     assert_eq!(filters.len(), 1);
     match &filters[0] {
@@ -1342,52 +887,17 @@ fn test_request_header_modifier_filter() {
 
 #[test]
 fn test_response_header_modifier_filter() {
-    let gw = test_gateway();
-    let ns_labels = default_ns_labels();
-    let route = HttpRoute {
-        metadata: ObjectMeta {
-            name: Some("resp-hdr-route".to_string()),
-            namespace: Some("default".to_string()),
-            ..Default::default()
-        },
-        spec: HttpRouteSpec {
-            use_default_gateways: None,
-            parent_refs: Some(vec![HttpRouteParentRefs {
-                name: "test-gw".to_string(),
-                ..Default::default()
-            }]),
-            hostnames: Some(vec!["api.example.com".to_string()]),
-            rules: Some(vec![HttpRouteRules {
-                filters: Some(vec![HttpRouteRulesFilters {
-                    r#type: HttpRouteRulesFiltersType::ResponseHeaderModifier,
-                    response_header_modifier: Some(HttpRouteRulesFiltersResponseHeaderModifier {
-                        add: Some(vec![HttpRouteRulesFiltersResponseHeaderModifierAdd {
-                            name: "X-Response".to_string(),
-                            value: "modified".to_string(),
-                        }]),
-                        set: None,
-                        remove: Some(vec!["Server".to_string()]),
-                    }),
-                    ..Default::default()
-                }]),
-                backend_refs: Some(vec![HttpRouteRulesBackendRefs {
-                    name: "svc".to_string(),
-                    port: Some(80),
-                    ..Default::default()
-                }]),
-                ..Default::default()
-            }]),
-        },
-        status: None,
-    };
-
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![route], vec![], vec![], vec![], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
+    let route = route_with_rule(
+        "resp-hdr-route",
+        serde_json::json!({
+            "filters": [{"type": "ResponseHeaderModifier", "responseHeaderModifier": {
+                "add": [{"name": "X-Response", "value": "modified"}],
+                "remove": ["Server"]
+            }}],
+            "backendRefs": [{"name": "svc", "port": 80}]
+        }),
+    );
+    let result = reconcile_http(vec![route]);
     match &result.config.http_routes[0].rules[0].filters[0] {
         HttpRouteFilter::ResponseHeaderModifier { config } => {
             assert_eq!(config.add[0].name, "X-Response");
@@ -1399,51 +909,19 @@ fn test_response_header_modifier_filter() {
 
 #[test]
 fn test_request_redirect_filter() {
-    let gw = test_gateway();
-    let ns_labels = default_ns_labels();
-    let route = HttpRoute {
-        metadata: ObjectMeta {
-            name: Some("redirect-route".to_string()),
-            namespace: Some("default".to_string()),
-            ..Default::default()
-        },
-        spec: HttpRouteSpec {
-            use_default_gateways: None,
-            parent_refs: Some(vec![HttpRouteParentRefs {
-                name: "test-gw".to_string(),
-                ..Default::default()
-            }]),
-            hostnames: Some(vec!["api.example.com".to_string()]),
-            rules: Some(vec![HttpRouteRules {
-                filters: Some(vec![HttpRouteRulesFilters {
-                    r#type: HttpRouteRulesFiltersType::RequestRedirect,
-                    request_redirect: Some(HttpRouteRulesFiltersRequestRedirect {
-                        scheme: Some(HttpRouteRulesFiltersRequestRedirectScheme::Https),
-                        hostname: Some("secure.example.com".to_string()),
-                        port: Some(443),
-                        path: Some(HttpRouteRulesFiltersRequestRedirectPath {
-                            r#type: HttpRouteRulesFiltersRequestRedirectPathType::ReplaceFullPath,
-                            replace_full_path: Some("/new-path".to_string()),
-                            replace_prefix_match: None,
-                        }),
-                        status_code: Some(301),
-                    }),
-                    ..Default::default()
-                }]),
-                backend_refs: None,
-                ..Default::default()
-            }]),
-        },
-        status: None,
-    };
-
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![route], vec![], vec![], vec![], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
+    let route = route_with_rule(
+        "redirect-route",
+        serde_json::json!({
+            "filters": [{"type": "RequestRedirect", "requestRedirect": {
+                "scheme": "https",
+                "hostname": "secure.example.com",
+                "port": 443,
+                "path": {"type": "ReplaceFullPath", "replaceFullPath": "/new-path"},
+                "statusCode": 301
+            }}]
+        }),
+    );
+    let result = reconcile_http(vec![route]);
     match &result.config.http_routes[0].rules[0].filters[0] {
         HttpRouteFilter::RequestRedirect { config } => {
             assert_eq!(config.scheme.as_deref(), Some("https"));
@@ -1460,52 +938,17 @@ fn test_request_redirect_filter() {
 
 #[test]
 fn test_url_rewrite_filter() {
-    let gw = test_gateway();
-    let ns_labels = default_ns_labels();
-    let route = HttpRoute {
-        metadata: ObjectMeta {
-            name: Some("rewrite-route".to_string()),
-            namespace: Some("default".to_string()),
-            ..Default::default()
-        },
-        spec: HttpRouteSpec {
-            use_default_gateways: None,
-            parent_refs: Some(vec![HttpRouteParentRefs {
-                name: "test-gw".to_string(),
-                ..Default::default()
-            }]),
-            hostnames: Some(vec!["api.example.com".to_string()]),
-            rules: Some(vec![HttpRouteRules {
-                filters: Some(vec![HttpRouteRulesFilters {
-                    r#type: HttpRouteRulesFiltersType::UrlRewrite,
-                    url_rewrite: Some(HttpRouteRulesFiltersUrlRewrite {
-                        hostname: Some("internal.example.com".to_string()),
-                        path: Some(HttpRouteRulesFiltersUrlRewritePath {
-                            r#type: HttpRouteRulesFiltersUrlRewritePathType::ReplacePrefixMatch,
-                            replace_prefix_match: Some("/new".to_string()),
-                            replace_full_path: None,
-                        }),
-                    }),
-                    ..Default::default()
-                }]),
-                backend_refs: Some(vec![HttpRouteRulesBackendRefs {
-                    name: "svc".to_string(),
-                    port: Some(80),
-                    ..Default::default()
-                }]),
-                ..Default::default()
-            }]),
-        },
-        status: None,
-    };
-
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![route], vec![], vec![], vec![], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
+    let route = route_with_rule(
+        "rewrite-route",
+        serde_json::json!({
+            "filters": [{"type": "URLRewrite", "urlRewrite": {
+                "hostname": "internal.example.com",
+                "path": {"type": "ReplacePrefixMatch", "replacePrefixMatch": "/new"}
+            }}],
+            "backendRefs": [{"name": "svc", "port": 80}]
+        }),
+    );
+    let result = reconcile_http(vec![route]);
     match &result.config.http_routes[0].rules[0].filters[0] {
         HttpRouteFilter::URLRewrite { config } => {
             assert_eq!(config.hostname.as_deref(), Some("internal.example.com"));
@@ -1519,52 +962,16 @@ fn test_url_rewrite_filter() {
 
 #[test]
 fn test_request_mirror_filter() {
-    let gw = test_gateway();
-    let ns_labels = default_ns_labels();
-    let route = HttpRoute {
-        metadata: ObjectMeta {
-            name: Some("mirror-route".to_string()),
-            namespace: Some("default".to_string()),
-            ..Default::default()
-        },
-        spec: HttpRouteSpec {
-            use_default_gateways: None,
-            parent_refs: Some(vec![HttpRouteParentRefs {
-                name: "test-gw".to_string(),
-                ..Default::default()
-            }]),
-            hostnames: Some(vec!["api.example.com".to_string()]),
-            rules: Some(vec![HttpRouteRules {
-                filters: Some(vec![HttpRouteRulesFilters {
-                    r#type: HttpRouteRulesFiltersType::RequestMirror,
-                    request_mirror: Some(HttpRouteRulesFiltersRequestMirror {
-                        backend_ref: HttpRouteRulesFiltersRequestMirrorBackendRef {
-                            name: "mirror-svc".to_string(),
-                            port: Some(9090),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }]),
-                backend_refs: Some(vec![HttpRouteRulesBackendRefs {
-                    name: "api-svc".to_string(),
-                    port: Some(80),
-                    ..Default::default()
-                }]),
-                ..Default::default()
-            }]),
-        },
-        status: None,
-    };
-
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![route], vec![], vec![], vec![], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
+    let route = route_with_rule(
+        "mirror-route",
+        serde_json::json!({
+            "filters": [{"type": "RequestMirror", "requestMirror": {
+                "backendRef": {"name": "mirror-svc", "port": 9090}
+            }}],
+            "backendRefs": [{"name": "api-svc", "port": 80}]
+        }),
+    );
+    let result = reconcile_http(vec![route]);
     match &result.config.http_routes[0].rules[0].filters[0] {
         HttpRouteFilter::RequestMirror { config } => {
             assert_eq!(config.backend_ref.name, "mirror-svc.default.svc");
@@ -1579,8 +986,6 @@ fn test_request_mirror_filter() {
 /// inherited the route-wide verdict, so the dangling ref read Accepted.
 #[test]
 fn test_multi_parentref_mixed_acceptance() {
-    let gw = test_gateway();
-    let ns_labels = default_ns_labels();
     let mut route = test_http_route();
     route
         .spec
@@ -1593,13 +998,7 @@ fn test_multi_parentref_mixed_acceptance() {
             ..Default::default()
         });
 
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![route], vec![], vec![], vec![], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
+    let result = reconcile_http(vec![route]);
 
     assert_eq!(result.route_status.len(), 2);
     let ok = result
@@ -1626,43 +1025,15 @@ fn test_multi_parentref_mixed_acceptance() {
 /// Cross-namespace mirror ref helper: HTTPRoute in default mirroring to
 /// postgres-replica in db (a known service).
 fn mirror_route_to_db() -> HttpRoute {
-    HttpRoute {
-        metadata: ObjectMeta {
-            name: Some("mirror-route".to_string()),
-            namespace: Some("default".to_string()),
-            ..Default::default()
-        },
-        spec: HttpRouteSpec {
-            use_default_gateways: None,
-            parent_refs: Some(vec![HttpRouteParentRefs {
-                name: "test-gw".to_string(),
-                ..Default::default()
-            }]),
-            hostnames: Some(vec!["api.example.com".to_string()]),
-            rules: Some(vec![HttpRouteRules {
-                filters: Some(vec![HttpRouteRulesFilters {
-                    r#type: HttpRouteRulesFiltersType::RequestMirror,
-                    request_mirror: Some(HttpRouteRulesFiltersRequestMirror {
-                        backend_ref: HttpRouteRulesFiltersRequestMirrorBackendRef {
-                            name: "postgres-replica".to_string(),
-                            port: Some(9090),
-                            namespace: Some("db".to_string()),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }]),
-                backend_refs: Some(vec![HttpRouteRulesBackendRefs {
-                    name: "api-svc".to_string(),
-                    port: Some(80),
-                    ..Default::default()
-                }]),
-                ..Default::default()
-            }]),
-        },
-        status: None,
-    }
+    route_with_rule(
+        "mirror-route",
+        serde_json::json!({
+            "filters": [{"type": "RequestMirror", "requestMirror": {
+                "backendRef": {"name": "postgres-replica", "namespace": "db", "port": 9090}
+            }}],
+            "backendRefs": [{"name": "api-svc", "port": 80}]
+        }),
+    )
 }
 
 fn http_mirror_grant() -> ReferenceGrant {
@@ -1693,22 +1064,7 @@ fn http_mirror_grant() -> ReferenceGrant {
 /// and reported as RefNotPermitted.
 #[test]
 fn test_mirror_cross_ns_without_grant_dropped() {
-    let gw = test_gateway();
-    let ns_labels = default_ns_labels();
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(
-            vec![mirror_route_to_db()],
-            vec![],
-            vec![],
-            vec![],
-            &ns_labels,
-            vec![],
-        ),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
+    let result = reconcile_http(vec![mirror_route_to_db()]);
 
     let rule = &result.config.http_routes[0].rules[0];
     assert!(rule.filters.is_empty(), "ungranted mirror must be dropped");
@@ -1746,8 +1102,6 @@ fn test_mirror_cross_ns_with_grant_kept() {
 
 #[test]
 fn test_mirror_to_unknown_service_dropped() {
-    let gw = test_gateway();
-    let ns_labels = default_ns_labels();
     let mut route = mirror_route_to_db();
     if let Some(rules) = route.spec.rules.as_mut() {
         let f = rules[0].filters.as_mut().unwrap();
@@ -1755,13 +1109,7 @@ fn test_mirror_to_unknown_service_dropped() {
         rm.backend_ref.name = "ghost-svc".to_string();
         rm.backend_ref.namespace = None;
     }
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![route], vec![], vec![], vec![], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
+    let result = reconcile_http(vec![route]);
 
     let rule = &result.config.http_routes[0].rules[0];
     assert!(rule.filters.is_empty());
@@ -1772,14 +1120,7 @@ fn test_mirror_to_unknown_service_dropped() {
 
 /// `test_http_route`'s backend, `api-svc`, as an ExternalName Service.
 fn api_svc_external_name() -> (ClusterSnapshot, TestServices) {
-    let snapshot = test_snapshot(
-        vec![test_http_route()],
-        vec![],
-        vec![],
-        vec![],
-        &default_ns_labels(),
-        vec![],
-    );
+    let snapshot = snapshot_of(vec![test_http_route()], vec![], vec![]);
     let mut services = empty_services();
     services.insert_external_name("api-svc", "default");
     (snapshot, services)
@@ -1863,14 +1204,12 @@ fn route_with_filters(
     }
 }
 
+fn reconcile_on(gw: &Gateway, snapshot: &ClusterSnapshot) -> ReconcileResult {
+    reconcile_to_config(gw, snapshot, &HashMap::new(), &empty_services()).unwrap()
+}
+
 fn reconcile_http(routes: Vec<HttpRoute>) -> ReconcileResult {
-    reconcile_to_config(
-        &test_gateway(),
-        &test_snapshot(routes, vec![], vec![], vec![], &default_ns_labels(), vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap()
+    reconcile_on(&test_gateway(), &snapshot_of(routes, vec![], vec![]))
 }
 
 /// The CRD patterns header names but not values, and nothing on this path
@@ -2557,44 +1896,14 @@ fn test_set_host_converts_unless_url_rewrite_also_sets_it() {
 
 #[test]
 fn test_timeouts_conversion() {
-    let gw = test_gateway();
-    let ns_labels = default_ns_labels();
-    let route = HttpRoute {
-        metadata: ObjectMeta {
-            name: Some("timeout-route".to_string()),
-            namespace: Some("default".to_string()),
-            ..Default::default()
-        },
-        spec: HttpRouteSpec {
-            use_default_gateways: None,
-            parent_refs: Some(vec![HttpRouteParentRefs {
-                name: "test-gw".to_string(),
-                ..Default::default()
-            }]),
-            hostnames: Some(vec!["api.example.com".to_string()]),
-            rules: Some(vec![HttpRouteRules {
-                backend_refs: Some(vec![HttpRouteRulesBackendRefs {
-                    name: "svc".to_string(),
-                    port: Some(80),
-                    ..Default::default()
-                }]),
-                timeouts: Some(HttpRouteRulesTimeouts {
-                    request: Some("30s".to_string()),
-                    backend_request: Some("10s".to_string()),
-                }),
-                ..Default::default()
-            }]),
-        },
-        status: None,
-    };
-
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![route], vec![], vec![], vec![], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
+    let route = route_with_rule(
+        "timeout-route",
+        serde_json::json!({
+            "backendRefs": [{"name": "svc", "port": 80}],
+            "timeouts": {"request": "30s", "backendRequest": "10s"}
+        }),
+    );
+    let result = reconcile_http(vec![route]);
     let timeouts = result.config.http_routes[0].rules[0]
         .timeouts
         .as_ref()
@@ -2611,7 +1920,6 @@ fn test_timeouts_conversion() {
 #[test]
 fn test_mixed_route_types() {
     let gw = multi_listener_gateway();
-    let ns_labels = default_ns_labels();
 
     let http_route = HttpRoute {
         metadata: ObjectMeta {
@@ -2664,20 +1972,7 @@ fn test_mixed_route_types() {
         status: None,
     };
 
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(
-            vec![http_route],
-            vec![tcp_route],
-            vec![],
-            vec![],
-            &ns_labels,
-            vec![],
-        ),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
+    let result = reconcile_on(&gw, &snapshot_of(vec![http_route], vec![tcp_route], vec![]));
 
     assert_eq!(result.config.http_routes.len(), 1);
     assert_eq!(result.config.tcp_routes.len(), 1);
@@ -2697,88 +1992,18 @@ fn test_mixed_route_types() {
 
 #[test]
 fn test_reconcile_to_route_table_http() {
-    let gw = Gateway {
-        metadata: ObjectMeta {
-            name: Some("rt-gw".to_string()),
-            namespace: Some("default".to_string()),
-            ..Default::default()
-        },
-        spec: GatewaySpec {
-            gateway_class_name: "portail".to_string(),
-            listeners: vec![GatewayListeners {
-                name: "http".to_string(),
-                port: 8080,
-                protocol: "HTTP".to_string(),
-                hostname: Some("*.example.com".to_string()),
-                tls: None,
-                allowed_routes: None,
-            }],
-            ..Default::default()
-        },
-        status: None,
-    };
-
-    let route = HttpRoute {
-        metadata: ObjectMeta {
-            name: Some("rt-route".to_string()),
-            namespace: Some("default".to_string()),
-            ..Default::default()
-        },
-        spec: HttpRouteSpec {
-            use_default_gateways: None,
-            parent_refs: Some(vec![HttpRouteParentRefs {
-                name: "rt-gw".to_string(),
-                section_name: Some("http".to_string()),
-                ..Default::default()
-            }]),
-            hostnames: Some(vec!["app.example.com".to_string()]),
-            rules: Some(vec![
-                HttpRouteRules {
-                    matches: Some(vec![HttpRouteRulesMatches {
-                        path: Some(HttpRouteRulesMatchesPath {
-                            r#type: Some(HttpRouteRulesMatchesPathType::PathPrefix),
-                            value: Some("/api".to_string()),
-                        }),
-                        ..Default::default()
-                    }]),
-                    backend_refs: Some(vec![HttpRouteRulesBackendRefs {
-                        name: "127.0.0.1".to_string(),
-                        port: Some(3000),
-                        ..Default::default()
-                    }]),
-                    ..Default::default()
-                },
-                HttpRouteRules {
-                    matches: Some(vec![HttpRouteRulesMatches {
-                        path: Some(HttpRouteRulesMatchesPath {
-                            r#type: Some(HttpRouteRulesMatchesPathType::Exact),
-                            value: Some("/health".to_string()),
-                        }),
-                        ..Default::default()
-                    }]),
-                    backend_refs: Some(vec![HttpRouteRulesBackendRefs {
-                        name: "127.0.0.1".to_string(),
-                        port: Some(3001),
-                        ..Default::default()
-                    }]),
-                    ..Default::default()
-                },
-            ]),
-        },
-        status: None,
-    };
-
-    let ns_labels = default_ns_labels();
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![route], vec![], vec![], vec![], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
+    let mut web = gw_listener("http", 8080, "HTTP");
+    web.hostname = Some("*.example.com".to_string());
+    let gw = attach_gateway(vec![web]);
+    let mut route = app_route("r", "default", vec![http_parent(None, Some("http"))], &[]);
+    route.spec.rules = serde_json::from_value(serde_json::json!([
+        {"matches": [{"path": {"type": "PathPrefix", "value": "/api"}}],
+         "backendRefs": [{"name": "127.0.0.1", "port": 3000}]},
+        {"matches": [{"path": {"type": "Exact", "value": "/health"}}],
+         "backendRefs": [{"name": "127.0.0.1", "port": 3001}]},
+    ]))
     .unwrap();
-    let mut config = result.config;
-    fixup_backends_for_test(&mut config);
-    let rt = config.to_route_table().unwrap();
+    let (_, rt) = reconcile_table(&gw, &snapshot_of(vec![route], vec![], vec![]));
 
     let rule = rt
         .find_http_route("app.example.com", "GET", "/health", &[], "", 8080)
@@ -2796,151 +2021,23 @@ fn test_reconcile_to_route_table_http() {
 }
 
 #[test]
-fn test_reconcile_to_route_table_tcp() {
-    let gw = Gateway {
-        metadata: ObjectMeta {
-            name: Some("tcp-gw".to_string()),
-            namespace: Some("default".to_string()),
-            ..Default::default()
-        },
-        spec: GatewaySpec {
-            gateway_class_name: "portail".to_string(),
-            listeners: vec![GatewayListeners {
-                name: "tcp".to_string(),
-                port: 5432,
-                protocol: "TCP".to_string(),
-                hostname: None,
-                tls: None,
-                allowed_routes: None,
-            }],
-            ..Default::default()
-        },
-        status: None,
-    };
-
-    let tcp_route = TcpRoute {
-        metadata: ObjectMeta {
-            name: Some("db-route".to_string()),
-            namespace: Some("default".to_string()),
-            ..Default::default()
-        },
-        spec: TcpRouteSpec {
-            parent_refs: Some(vec![TcpRouteParentRefs {
-                name: "tcp-gw".to_string(),
-                section_name: Some("tcp".to_string()),
-                ..Default::default()
-            }]),
-            rules: vec![TcpRouteRules {
-                backend_refs: vec![TcpRouteRulesBackendRefs {
-                    name: "127.0.0.1".to_string(),
-                    port: Some(5432),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }],
-            ..Default::default()
-        },
-        status: None,
-    };
-
-    let ns_labels = default_ns_labels();
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![], vec![tcp_route], vec![], vec![], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
-    let mut config = result.config;
-    fixup_backends_for_test(&mut config);
-    let rt = config.to_route_table().unwrap();
-
-    let backends = rt.find_tcp_backends(5432).unwrap();
-    assert_eq!(backends[0].socket_addr.port(), 5432);
-}
-
-#[test]
 fn test_reconcile_to_route_table_with_filters() {
-    let gw = Gateway {
-        metadata: ObjectMeta {
-            name: Some("filter-gw".to_string()),
-            namespace: Some("default".to_string()),
-            ..Default::default()
-        },
-        spec: GatewaySpec {
-            gateway_class_name: "portail".to_string(),
-            listeners: vec![GatewayListeners {
-                name: "http".to_string(),
-                port: 8080,
-                protocol: "HTTP".to_string(),
-                hostname: None,
-                tls: None,
-                allowed_routes: None,
-            }],
-            ..Default::default()
-        },
-        status: None,
-    };
-
-    let route = HttpRoute {
-        metadata: ObjectMeta {
-            name: Some("filter-route".to_string()),
-            namespace: Some("default".to_string()),
-            ..Default::default()
-        },
-        spec: HttpRouteSpec {
-            use_default_gateways: None,
-            parent_refs: Some(vec![HttpRouteParentRefs {
-                name: "filter-gw".to_string(),
-                section_name: Some("http".to_string()),
-                ..Default::default()
-            }]),
-            hostnames: Some(vec!["example.com".to_string()]),
-            rules: Some(vec![HttpRouteRules {
-                matches: Some(vec![HttpRouteRulesMatches {
-                    path: Some(HttpRouteRulesMatchesPath {
-                        r#type: Some(HttpRouteRulesMatchesPathType::PathPrefix),
-                        value: Some("/".to_string()),
-                    }),
-                    ..Default::default()
-                }]),
-                filters: Some(vec![HttpRouteRulesFilters {
-                    r#type: HttpRouteRulesFiltersType::RequestHeaderModifier,
-                    request_header_modifier: Some(HttpRouteRulesFiltersRequestHeaderModifier {
-                        add: Some(vec![HttpRouteRulesFiltersRequestHeaderModifierAdd {
-                            name: "X-Gateway".to_string(),
-                            value: "portail".to_string(),
-                        }]),
-                        set: None,
-                        remove: None,
-                    }),
-                    ..Default::default()
-                }]),
-                backend_refs: Some(vec![HttpRouteRulesBackendRefs {
-                    name: "127.0.0.1".to_string(),
-                    port: Some(8001),
-                    ..Default::default()
-                }]),
-                ..Default::default()
-            }]),
-        },
-        status: None,
-    };
-
-    let ns_labels = default_ns_labels();
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![route], vec![], vec![], vec![], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
+    let gw = attach_gateway(vec![gw_listener("http", 8080, "HTTP")]);
+    let mut route = app_route(
+        "r",
+        "default",
+        vec![http_parent(None, Some("http"))],
+        &[("127.0.0.1", None, 8001, 1)],
+    );
+    route.spec.rules.as_mut().unwrap()[0].filters = serde_json::from_value(serde_json::json!([
+        {"type": "RequestHeaderModifier",
+         "requestHeaderModifier": {"add": [{"name": "X-Gateway", "value": "portail"}]}}
+    ]))
     .unwrap();
-    let mut config = result.config;
-    fixup_backends_for_test(&mut config);
-    let rt = config.to_route_table().unwrap();
+    let (_, rt) = reconcile_table(&gw, &snapshot_of(vec![route], vec![], vec![]));
 
     let rule = rt
-        .find_http_route("example.com", "GET", "/anything", &[], "", 8080)
+        .find_http_route("app.example.com", "GET", "/anything", &[], "", 8080)
         .unwrap();
     assert_eq!(rule.filters.len(), 1);
     assert!(rule.has_filters);
@@ -2948,110 +2045,21 @@ fn test_reconcile_to_route_table_with_filters() {
 
 #[test]
 fn test_reconcile_to_route_table_weighted_backends() {
-    let gw = Gateway {
-        metadata: ObjectMeta {
-            name: Some("wt-gw".to_string()),
-            namespace: Some("default".to_string()),
-            ..Default::default()
-        },
-        spec: GatewaySpec {
-            gateway_class_name: "portail".to_string(),
-            listeners: vec![GatewayListeners {
-                name: "http".to_string(),
-                port: 8080,
-                protocol: "HTTP".to_string(),
-                hostname: None,
-                tls: None,
-                allowed_routes: None,
-            }],
-            ..Default::default()
-        },
-        status: None,
-    };
-
-    let route = HttpRoute {
-        metadata: ObjectMeta {
-            name: Some("wt-route".to_string()),
-            namespace: Some("default".to_string()),
-            ..Default::default()
-        },
-        spec: HttpRouteSpec {
-            use_default_gateways: None,
-            parent_refs: Some(vec![HttpRouteParentRefs {
-                name: "wt-gw".to_string(),
-                section_name: Some("http".to_string()),
-                ..Default::default()
-            }]),
-            hostnames: Some(vec!["app.com".to_string()]),
-            rules: Some(vec![HttpRouteRules {
-                matches: Some(vec![HttpRouteRulesMatches {
-                    path: Some(HttpRouteRulesMatchesPath {
-                        r#type: Some(HttpRouteRulesMatchesPathType::PathPrefix),
-                        value: Some("/".to_string()),
-                    }),
-                    ..Default::default()
-                }]),
-                backend_refs: Some(vec![
-                    HttpRouteRulesBackendRefs {
-                        name: "127.0.0.1".to_string(),
-                        port: Some(8001),
-                        weight: Some(3),
-                        ..Default::default()
-                    },
-                    HttpRouteRulesBackendRefs {
-                        name: "127.0.0.1".to_string(),
-                        port: Some(8002),
-                        weight: Some(1),
-                        ..Default::default()
-                    },
-                ]),
-                ..Default::default()
-            }]),
-        },
-        status: None,
-    };
-
-    let ns_labels = default_ns_labels();
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![route], vec![], vec![], vec![], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
-    let mut config = result.config;
-    fixup_backends_for_test(&mut config);
-    let rt = config.to_route_table().unwrap();
+    let gw = attach_gateway(vec![gw_listener("http", 8080, "HTTP")]);
+    let route = app_route(
+        "r",
+        "default",
+        vec![http_parent(None, Some("http"))],
+        &[("127.0.0.1", None, 8001, 3), ("127.0.0.1", None, 8002, 1)],
+    );
+    let (_, rt) = reconcile_table(&gw, &snapshot_of(vec![route], vec![], vec![]));
 
     let rule = rt
-        .find_http_route("app.com", "GET", "/", &[], "", 8080)
+        .find_http_route("app.example.com", "GET", "/", &[], "", 8080)
         .unwrap();
     assert_eq!(rule.backends.len(), 2);
     assert_eq!(rule.total_weight, 4);
     assert_eq!(rule.cumulative_weights, vec![3, 4]);
-}
-
-// ---- Route acceptance tracking ----
-
-#[test]
-fn test_route_acceptance_tracked() {
-    let gw = test_gateway();
-    let ns_labels = default_ns_labels();
-    let route = test_http_route();
-
-    let result = reconcile_to_config(
-        &gw,
-        &test_snapshot(vec![route], vec![], vec![], vec![], &ns_labels, vec![]),
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
-
-    assert_eq!(result.route_status.len(), 1);
-    assert!(result.route_status[0].accepted);
-    assert_eq!(result.route_status[0].kind, "HTTPRoute");
-    assert_eq!(result.route_status[0].name, "test-route");
-    assert_eq!(result.route_status[0].namespace, "default");
 }
 
 // ---- Attachment: the table serves a route exactly where status attaches it ----
@@ -3524,31 +2532,7 @@ fn https_and_tls_passthrough_share_a_port() {
         vec![http_parent(None, Some("web"))],
         &[("127.0.0.1", None, 8001, 1)],
     );
-    let tls = TlsRoute {
-        metadata: ObjectMeta {
-            name: Some("secure".to_string()),
-            namespace: Some("default".to_string()),
-            ..Default::default()
-        },
-        spec: TlsRouteSpec {
-            parent_refs: Some(vec![TlsRouteParentRefs {
-                name: "gw".to_string(),
-                section_name: Some("db".to_string()),
-                ..Default::default()
-            }]),
-            hostnames: vec!["secure.example.com".to_string()],
-            rules: vec![TlsRouteRules {
-                backend_refs: vec![TlsRouteRulesBackendRefs {
-                    name: "127.0.0.1".to_string(),
-                    port: Some(7001),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }],
-            ..Default::default()
-        },
-        status: None,
-    };
+    let tls = tls_route_on("secure", "db", "secure.example.com", 7001);
     let snapshot = test_snapshot(
         vec![app],
         vec![],
@@ -3696,12 +2680,8 @@ fn tcp_route_first_rule_owns_the_listener() {
     assert_eq!(tcp_backend_port(&table, 5432), Some(7001));
 }
 
-/// k8s #2 for UDPRoute: a bare parentRef is programmed, and the oldest
-/// route owns the listener.
-#[test]
-fn udp_route_attaches_like_tcp() {
-    let gw = attach_gateway(vec![gw_listener("dns", 5353, "UDP")]);
-    let udp = |name: &str, secs: i64, port: i32| UdpRoute {
+fn udp_route(name: &str, secs: i64, parent_port: Option<i32>, port: i32) -> UdpRoute {
+    UdpRoute {
         metadata: ObjectMeta {
             name: Some(name.to_string()),
             namespace: Some("default".to_string()),
@@ -3711,6 +2691,7 @@ fn udp_route_attaches_like_tcp() {
         spec: UdpRouteSpec {
             parent_refs: Some(vec![UdpRouteParentRefs {
                 name: "gw".to_string(),
+                port: parent_port,
                 ..Default::default()
             }]),
             rules: vec![UdpRouteRules {
@@ -3724,13 +2705,23 @@ fn udp_route_attaches_like_tcp() {
             ..Default::default()
         },
         status: None,
-    };
+    }
+}
+
+/// k8s #2 for UDPRoute: a bare parentRef is programmed, and the oldest
+/// route owns the listener.
+#[test]
+fn udp_route_attaches_like_tcp() {
+    let gw = attach_gateway(vec![gw_listener("dns", 5353, "UDP")]);
     let (result, table) = reconcile_table(
         &gw,
         &snapshot_of(
             vec![],
             vec![],
-            vec![udp("newer", 200, 7002), udp("older", 100, 7001)],
+            vec![
+                udp_route("newer", 200, None, 7002),
+                udp_route("older", 100, None, 7001),
+            ],
         ),
     );
     assert_eq!(
@@ -3757,31 +2748,7 @@ fn tcp_and_udp_listeners_on_one_port_both_serve() {
         vec![tcp_parent(None, None)],
         &[&[("127.0.0.1", 7001, 1)]],
     );
-    let udp = UdpRoute {
-        metadata: ObjectMeta {
-            name: Some("u".to_string()),
-            namespace: Some("default".to_string()),
-            creation_timestamp: created(100),
-            ..Default::default()
-        },
-        spec: UdpRouteSpec {
-            parent_refs: Some(vec![UdpRouteParentRefs {
-                name: "gw".to_string(),
-                port: Some(53),
-                ..Default::default()
-            }]),
-            rules: vec![UdpRouteRules {
-                backend_refs: vec![UdpRouteRulesBackendRefs {
-                    name: "127.0.0.1".to_string(),
-                    port: Some(7002),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }],
-            ..Default::default()
-        },
-        status: None,
-    };
+    let udp = udp_route("u", 100, Some(53), 7002);
     let (result, table) = reconcile_table(&gw, &snapshot_of(vec![], vec![tcp], vec![udp]));
 
     let listeners: Vec<(&str, Protocol)> = result
@@ -4217,13 +3184,7 @@ fn a_gateway_backend_resolves_only_when_it_may() {
             &default_ns_labels(),
             grants,
         ));
-        let result = reconcile_to_config(
-            &edge_gateway(on_network),
-            &snapshot,
-            &HashMap::new(),
-            &empty_services(),
-        )
-        .unwrap();
+        let result = reconcile_on(&edge_gateway(on_network), &snapshot);
         let ra = &result.route_status[0];
         let backend = &result.config.http_routes[0].rules[0].backend_refs[0];
         // Past the grant and not itself: the target's own events wake it.
@@ -4275,13 +3236,7 @@ fn only_tcp_borne_forward_refs_name_a_gateway() {
         &default_ns_labels(),
         vec![gateway_grant()],
     ));
-    let result = reconcile_to_config(
-        &edge_gateway(true),
-        &snapshot,
-        &HashMap::new(),
-        &empty_services(),
-    )
-    .unwrap();
+    let result = reconcile_on(&edge_gateway(true), &snapshot);
     let status = |name: &str| {
         result
             .route_status
