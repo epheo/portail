@@ -439,6 +439,7 @@ In Kubernetes mode, HTTP, TCP, UDP and TLS passthrough backends and `RequestMirr
 - A copy goes out with `Connection: close` and waits for its answer, which is dropped. It has 5 s in all: past them its connection closes, and a server may then cancel the work. So it does at once, past 1024 copies waiting.
 - A request its backend refused before its body was in is not mirrored.
 - These single addresses change only when the address set does; a reordered DNS answer changes nothing.
+- A port whose `appProtocol` is `kubernetes.io/h2c` gets h2c from a GRPCRoute only. An HTTPRoute or a mirror sends it HTTP/1.1, and the route's `ResolvedRefs` message warns of it: a server that speaks h2c alone fails those requests.
 
 ## Backend TLS
 

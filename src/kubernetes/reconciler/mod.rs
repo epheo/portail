@@ -839,6 +839,13 @@ fn precedence<R: GatewayRoute>(a: &R, b: &R) -> std::cmp::Ordering {
         .then_with(|| key(a).cmp(key(b)))
 }
 
+fn asks_for_h2c(service: &Service, port: u16) -> bool {
+    let ports = service.spec.iter().flat_map(|s| s.ports.iter().flatten());
+    ports
+        .filter(|p| p.port == i32::from(port))
+        .any(|p| p.app_protocol.as_deref() == Some("kubernetes.io/h2c"))
+}
+
 /// Generic route collection with namespace scoping and acceptance tracking.
 /// Configs come out in precedence order: the table keeps insertion order
 /// among equally specific rules.
@@ -916,22 +923,16 @@ fn check_gateway(
     None
 }
 
-/// A condition's longest message, in characters. The apiserver refuses the
-/// whole status over it.
-const MAX_CONDITION_MESSAGE: usize = 32_768;
-
 /// The PartiallyInvalid message: Gateway API has it start with "Dropped Rule"
 /// and name the rules.
 fn dropped_rules(failed: &FailedRules) -> String {
     let rules: Vec<String> = failed.iter().map(|(i, _)| i.to_string()).collect();
     let errors: Vec<String> = failed.iter().map(|(_, e)| e.to_string()).collect();
-    let message = format!(
+    format!(
         "Dropped Rule(s) {}, whose requests are answered with an error: {}",
         rules.join(", "),
         errors.join("; ")
-    );
-    // The errors quote the route's values.
-    message.chars().take(MAX_CONDITION_MESSAGE).collect()
+    )
 }
 
 fn collect_routes<R: GatewayRoute>(
@@ -1069,6 +1070,7 @@ fn collect_routes<R: GatewayRoute>(
 
         let mut refs_resolved = true;
         let mut refs_messages = Vec::new();
+        let mut as_http1: BTreeSet<String> = BTreeSet::new();
         let mut refs_reason = "ResolvedRefs";
         let mut invalid_mirrors: HashSet<(String, u16)> = HashSet::new();
 
@@ -1149,6 +1151,19 @@ fn collect_routes<R: GatewayRoute>(
             check_gateway(cx, kind, route_ns, backend_name, port)
         };
 
+        // Gateway API has such a ref refused, UnsupportedProtocol. Many of
+        // these servers take HTTP/1.1 on the port too: they are served, and
+        // the status says how.
+        let mut note_h2c = |backend_name: &str, port: u16| {
+            let service = parse_backend_dns_name(backend_name);
+            if let Some((name, ns)) = service.filter(|_| kind == "HTTPRoute") {
+                let service = cx.services.get(&ns, &name);
+                if service.is_some_and(|s| asks_for_h2c(&s, port)) {
+                    as_http1.insert(format!("{name}.{ns}:{port}"));
+                }
+            }
+        };
+
         // An invalid ref keeps its weight so its share fails rather
         // than moving to the valid refs (HTTPRouteRule.backendRefs).
         for backend in R::backend_refs_mut(&mut config) {
@@ -1163,6 +1178,8 @@ fn collect_routes<R: GatewayRoute>(
                 refs_reason = reason;
                 refs_messages.push(message);
                 backend.invalid = true;
+            } else {
+                note_h2c(&backend.name, backend.port);
             }
         }
         for (backend_name, port, group, ref_kind) in R::mirror_backend_refs(&config) {
@@ -1171,6 +1188,8 @@ fn collect_routes<R: GatewayRoute>(
                 refs_reason = reason;
                 refs_messages.push(message);
                 invalid_mirrors.insert((backend_name.to_string(), port));
+            } else {
+                note_h2c(backend_name, port);
             }
         }
 
@@ -1178,11 +1197,17 @@ fn collect_routes<R: GatewayRoute>(
             R::remove_invalid_mirrors(&mut config, &invalid_mirrors);
         }
 
-        let refs_message = if refs_resolved {
-            "All references resolved".to_string()
-        } else {
-            refs_messages.join("; ")
-        };
+        if refs_resolved {
+            refs_messages.push("All references resolved".to_string());
+        }
+        if !as_http1.is_empty() {
+            let ports: Vec<String> = as_http1.into_iter().collect();
+            refs_messages.push(format!(
+                "Warning: these ports ask for h2c, and an HTTPRoute sends them HTTP/1.1: {}",
+                ports.join(", ")
+            ));
+        }
+        let refs_message = refs_messages.join("; ");
 
         // The refs of a refused rule still decide ResolvedRefs, above.
         for (rule, _) in &failed {

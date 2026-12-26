@@ -92,6 +92,10 @@ pub(crate) enum Write {
     Failed,
 }
 
+/// A condition's longest message, in characters. The apiserver refuses the
+/// whole status over it, and messages quote the values they are about.
+const MAX_CONDITION_MESSAGE: usize = 32_768;
+
 /// One condition without `lastTransitionTime`, so a desired status compares
 /// with an observed one; [`stamp_conditions`] adds the time at write.
 pub(crate) fn condition(
@@ -101,6 +105,7 @@ pub(crate) fn condition(
     message: &str,
     generation: Option<i64>,
 ) -> Value {
+    let message: String = message.chars().take(MAX_CONDITION_MESSAGE).collect();
     let mut c = json!({
         "type": cond_type,
         "status": if ok { "True" } else { "False" },
@@ -769,6 +774,15 @@ mod tests {
         let read: Timestamp = written.parse().unwrap();
         let off = Timestamp::now().as_second() - read.as_second();
         assert!((0..=5).contains(&off), "{written} is {off}s from now");
+    }
+
+    #[test]
+    fn a_message_is_cut_to_what_a_condition_takes() {
+        let quoted = "\u{a0}".repeat(MAX_CONDITION_MESSAGE);
+        let c = condition("Accepted", false, "Invalid", &format!("Bad {quoted}"), None);
+        let message = c["message"].as_str().unwrap();
+        assert!(message.starts_with("Bad "));
+        assert_eq!(message.chars().count(), MAX_CONDITION_MESSAGE);
     }
 
     fn kinds_of(protocol: &str) -> Vec<String> {
