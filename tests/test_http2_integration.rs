@@ -87,33 +87,24 @@ async fn h2_get(sr: &h2::client::SendRequest<Bytes>, uri: &str) -> (u16, Vec<u8>
     read_response(resp.await.expect("h2 response")).await
 }
 
-/// Backend that answers every request with a chunked-encoded body, to prove
-/// the bridge de-frames chunked h1 responses into clean DATA frames.
-fn spawn_chunked_backend(parts: &[&str]) -> SocketAddr {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind chunked backend");
-    let addr = listener.local_addr().unwrap();
-    let parts: Vec<String> = parts.iter().map(|s| s.to_string()).collect();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut s) = stream else { continue };
-            let parts = parts.clone();
-            std::thread::spawn(move || {
-                use std::io::{Read, Write};
-                let mut buf = [0u8; 4096];
-                let _ = s.read(&mut buf);
-                let mut resp: Vec<u8> = Vec::new();
-                resp.extend_from_slice(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
-                for p in &parts {
-                    resp.extend_from_slice(format!("{:x}\r\n", p.len()).as_bytes());
-                    resp.extend_from_slice(p.as_bytes());
-                    resp.extend_from_slice(b"\r\n");
-                }
-                resp.extend_from_slice(b"0\r\n\r\n");
-                let _ = s.write_all(&resp);
-            });
-        }
-    });
-    addr
+/// POST `frames`, one DATA frame each. Without a `content_length` the
+/// bridge re-frames them as a chunked h1 body.
+async fn h2_post(
+    sr: &h2::client::SendRequest<Bytes>,
+    content_length: Option<usize>,
+    frames: &[&'static str],
+) -> (u16, Vec<u8>) {
+    let mut sr = sr.clone().ready().await.expect("h2 ready");
+    let mut req = http::Request::post(format!("https://{}/upload", SNI));
+    if let Some(length) = content_length {
+        req = req.header("content-length", length);
+    }
+    let (resp, mut body) = sr.send_request(req.body(()).unwrap(), false).unwrap();
+    for (i, frame) in frames.iter().enumerate() {
+        body.send_data(Bytes::from_static(frame.as_bytes()), i + 1 == frames.len())
+            .unwrap();
+    }
+    read_response(resp.await.expect("h2 response")).await
 }
 
 /// Backend that reads the whole request (until the chunked terminator) and
@@ -160,39 +151,9 @@ fn spawn_request_echo_backend() -> SocketAddr {
     addr
 }
 
-/// Backend that sends a chunked response ALSO carrying a (bogus) Content-Length
-/// header, to prove the bridge strips content-length when it de-frames chunked
-/// so the h2 client does not see a content-length that contradicts the DATA.
-fn spawn_chunked_backend_with_bogus_cl(parts: &[&str]) -> SocketAddr {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind backend");
-    let addr = listener.local_addr().unwrap();
-    let parts: Vec<String> = parts.iter().map(|s| s.to_string()).collect();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut s) = stream else { continue };
-            let parts = parts.clone();
-            std::thread::spawn(move || {
-                use std::io::{Read, Write};
-                let mut buf = [0u8; 4096];
-                let _ = s.read(&mut buf);
-                let mut resp: Vec<u8> =
-                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 999\r\n\r\n"
-                        .to_vec();
-                for p in &parts {
-                    resp.extend_from_slice(format!("{:x}\r\n", p.len()).as_bytes());
-                    resp.extend_from_slice(p.as_bytes());
-                    resp.extend_from_slice(b"\r\n");
-                }
-                resp.extend_from_slice(b"0\r\n\r\n");
-                let _ = s.write_all(&resp);
-            });
-        }
-    });
-    addr
-}
-
 /// Backend that answers one request with `response` verbatim, then closes.
-fn spawn_raw_backend(response: String) -> SocketAddr {
+fn spawn_raw_backend(response: impl Into<String>) -> SocketAddr {
+    let response = response.into();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind raw backend");
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {
@@ -406,52 +367,6 @@ async fn test_h2_get_roundtrip_and_alpn() {
 }
 
 #[tokio::test]
-async fn test_h2_post_content_length_body() {
-    let backend = TestBackend::spawn("posted");
-    let Some(_proxy) = spawn_h2_proxy(h2_port(2), backend.addr) else {
-        return;
-    };
-
-    // Declared content-length: relayed as-is.
-    let sr = h2_handshake(tls_connect(h2_port(2), &[b"h2"]).await).await;
-    let mut s = sr.clone().ready().await.unwrap();
-    let req = http::Request::builder()
-        .method("POST")
-        .uri(format!("https://{}/upload", SNI))
-        .header("content-length", "5")
-        .body(())
-        .unwrap();
-    let (resp, mut body) = s.send_request(req, false).unwrap();
-    body.send_data(Bytes::from_static(b"hello"), true).unwrap();
-    let (status, _) = read_response(resp.await.expect("h2 response")).await;
-    assert_eq!(status, 200);
-}
-
-#[tokio::test]
-async fn test_h2_post_chunked_body() {
-    let backend = TestBackend::spawn("posted");
-    let Some(_proxy) = spawn_h2_proxy(h2_port(8), backend.addr) else {
-        return;
-    };
-
-    // No content-length: the bridge re-frames DATA as a chunked h1 body.
-    let sr = h2_handshake(tls_connect(h2_port(8), &[b"h2"]).await).await;
-    let mut s = sr.clone().ready().await.unwrap();
-    let req = http::Request::builder()
-        .method("POST")
-        .uri(format!("https://{}/upload", SNI))
-        .body(())
-        .unwrap();
-    let (resp, mut body) = s.send_request(req, false).unwrap();
-    body.send_data(Bytes::from_static(b"chunk-a"), false)
-        .unwrap();
-    body.send_data(Bytes::from_static(b"chunk-b"), true)
-        .unwrap();
-    let (status, _) = read_response(resp.await.expect("h2 response")).await;
-    assert_eq!(status, 200);
-}
-
-#[tokio::test]
 async fn test_h2_sequential_posts_one_connection() {
     let backend = TestBackend::spawn("posted");
     let Some(_proxy) = spawn_h2_proxy(h2_port(9), backend.addr) else {
@@ -460,16 +375,7 @@ async fn test_h2_sequential_posts_one_connection() {
 
     let sr = h2_handshake(tls_connect(h2_port(9), &[b"h2"]).await).await;
     for i in 0..2 {
-        let mut s = sr.clone().ready().await.unwrap();
-        let req = http::Request::builder()
-            .method("POST")
-            .uri(format!("https://{}/upload", SNI))
-            .header("content-length", "5")
-            .body(())
-            .unwrap();
-        let (resp, mut body) = s.send_request(req, false).unwrap();
-        body.send_data(Bytes::from_static(b"hello"), true).unwrap();
-        let (status, _) = read_response(resp.await.expect("h2 response")).await;
+        let (status, _) = h2_post(&sr, Some(5), &["hello"]).await;
         assert_eq!(status, 200, "request {} on the shared connection", i);
     }
 }
@@ -484,30 +390,9 @@ async fn test_h2_mixed_body_framings_one_connection() {
     let sr = h2_handshake(tls_connect(h2_port(10), &[b"h2"]).await).await;
 
     // Content-length stream, then a chunk-reframed stream, same connection.
-    let mut s = sr.clone().ready().await.unwrap();
-    let req = http::Request::builder()
-        .method("POST")
-        .uri(format!("https://{}/upload", SNI))
-        .header("content-length", "5")
-        .body(())
-        .unwrap();
-    let (resp, mut body) = s.send_request(req, false).unwrap();
-    body.send_data(Bytes::from_static(b"hello"), true).unwrap();
-    let (status, _) = read_response(resp.await.expect("h2 response")).await;
+    let (status, _) = h2_post(&sr, Some(5), &["hello"]).await;
     assert_eq!(status, 200);
-
-    let mut s = sr.clone().ready().await.unwrap();
-    let req = http::Request::builder()
-        .method("POST")
-        .uri(format!("https://{}/upload", SNI))
-        .body(())
-        .unwrap();
-    let (resp, mut body) = s.send_request(req, false).unwrap();
-    body.send_data(Bytes::from_static(b"chunk-a"), false)
-        .unwrap();
-    body.send_data(Bytes::from_static(b"chunk-b"), true)
-        .unwrap();
-    let (status, _) = read_response(resp.await.expect("h2 response")).await;
+    let (status, _) = h2_post(&sr, None, &["chunk-a", "chunk-b"]).await;
     assert_eq!(status, 200);
 }
 
@@ -522,18 +407,7 @@ async fn test_h2_empty_interior_data_frame_does_not_truncate() {
     };
 
     let sr = h2_handshake(tls_connect(h2_port(11), &[b"h2"]).await).await;
-    let mut s = sr.clone().ready().await.unwrap();
-    let req = http::Request::builder()
-        .method("POST")
-        .uri(format!("https://{}/upload", SNI))
-        .body(())
-        .unwrap();
-    let (resp, mut body) = s.send_request(req, false).unwrap();
-    body.send_data(Bytes::from_static(b"hello"), false).unwrap();
-    body.send_data(Bytes::new(), false).unwrap(); // empty interior frame
-    body.send_data(Bytes::from_static(b"world"), true).unwrap();
-
-    let (status, echoed) = read_response(resp.await.expect("h2 response")).await;
+    let (status, echoed) = h2_post(&sr, None, &["hello", "", "world"]).await;
     assert_eq!(status, 200);
     // The backend echoed the raw chunked body it received; both payloads must
     // be present, i.e. the empty frame did not terminate the body early.
@@ -549,7 +423,10 @@ async fn test_h2_chunked_response_with_content_length_is_clean() {
     // Regression: a chunked response also carrying Content-Length must reach
     // the h2 client cleanly (bridge strips content-length when de-framing);
     // otherwise the h2 crate rejects the CL/DATA mismatch and read errors.
-    let backend = spawn_chunked_backend_with_bogus_cl(&["aa", "bb", "cc"]);
+    let backend = spawn_raw_backend(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 999\r\n\r\n\
+         2\r\naa\r\n2\r\nbb\r\n2\r\ncc\r\n0\r\n\r\n",
+    );
     let Some(_proxy) = spawn_h2_proxy(h2_port(12), backend) else {
         return;
     };
@@ -599,7 +476,10 @@ async fn test_h2_concurrent_streams() {
 
 #[tokio::test]
 async fn test_h2_chunked_response_dechunked() {
-    let backend_addr = spawn_chunked_backend(&["alpha-", "beta-", "gamma"]);
+    let backend_addr = spawn_raw_backend(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+         6\r\nalpha-\r\n5\r\nbeta-\r\n5\r\ngamma\r\n0\r\n\r\n",
+    );
     let Some(_proxy) = spawn_h2_proxy(h2_port(4), backend_addr) else {
         return;
     };
@@ -914,7 +794,7 @@ async fn test_h2_close_delimited_body_cut_by_backend_reset_is_reset() {
 /// The backend's own close still ends a close-delimited body cleanly.
 #[tokio::test]
 async fn test_h2_close_delimited_body_ends_cleanly() {
-    let backend = spawn_raw_backend("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nall of it".into());
+    let backend = spawn_raw_backend("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nall of it");
     let Some(_proxy) = spawn_h2_proxy(h2_port(46), backend) else {
         return;
     };
@@ -939,7 +819,7 @@ async fn test_h2_truncated_or_broken_framed_bodies_are_reset() {
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\npartial\r\nzz\r\n",
         ),
     ] {
-        let backend = spawn_raw_backend(reply.to_string());
+        let backend = spawn_raw_backend(reply);
         let Some(_proxy) = spawn_h2_proxy(h2_port(offset), backend) else {
             return;
         };

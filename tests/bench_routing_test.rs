@@ -18,25 +18,6 @@ fn test_bench_config_route_lookup() {
     //   Path: /bench.txt
     //   server_port: 29100
     let result = rt.find_http_route("127.0.0.1", "GET", "/bench.txt", &[], "", 29100);
-    println!("Route lookup: {:?}", result.is_some());
-    if result.is_none() {
-        // Print route table state
-        println!(
-            "Listener scopes: {:?}",
-            rt.http.listener_scopes.keys().collect::<Vec<_>>()
-        );
-        for (port, scopes) in &rt.http.listener_scopes {
-            for scope in &scopes.scopes {
-                println!(
-                    "  Port {} scope: listener_hostname={:?} http_routes_hosts={:?} catch_all={}",
-                    port,
-                    scope.listener_hostname,
-                    scope.http_routes.keys().collect::<Vec<_>>(),
-                    scope.catch_all_http_routes.is_some()
-                );
-            }
-        }
-    }
     assert!(
         result.is_some(),
         "Route lookup failed — this is the benchmark 404 bug"

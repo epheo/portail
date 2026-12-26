@@ -9,66 +9,20 @@ mod helpers;
 
 use std::io::{Read, Write};
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use helpers::{extract_body, extract_status, generate_test_cert, PortailProcess, TestBackend};
+use helpers::{
+    extract_body, extract_status, generate_test_cert, AcceptAny, PortailProcess, TestBackend,
+};
 
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme};
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{ClientConfig, ClientConnection};
 
 /// Own range, clear of test_proxy_integration (19000+) and benches (29xxx).
 fn tls_port(offset: u16) -> u16 {
     19700 + offset
-}
-
-/// Accepts any server cert (self-signed) while capturing the presented
-/// end-entity DER so tests can assert WHICH cert SNI selected.
-#[derive(Debug)]
-struct AcceptAnyCapture(Mutex<Option<Vec<u8>>>);
-
-impl ServerCertVerifier for AcceptAnyCapture {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        *self.0.lock().unwrap() = Some(end_entity.as_ref().to_vec());
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![
-            SignatureScheme::ECDSA_NISTP256_SHA256,
-            SignatureScheme::ECDSA_NISTP384_SHA384,
-            SignatureScheme::ED25519,
-            SignatureScheme::RSA_PSS_SHA256,
-            SignatureScheme::RSA_PKCS1_SHA256,
-        ]
-    }
 }
 
 /// One HTTPS request. Returns (response bytes, presented end-entity DER),
@@ -80,10 +34,9 @@ fn https_request(
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
     // Dev-deps compile in both ring and aws-lc-rs; pick one explicitly.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let verifier = Arc::new(AcceptAnyCapture(Mutex::new(None)));
     let config = ClientConfig::builder()
         .dangerous()
-        .with_custom_certificate_verifier(verifier.clone())
+        .with_custom_certificate_verifier(Arc::new(AcceptAny))
         .with_no_client_auth();
     let server_name = ServerName::try_from(sni.to_string()).map_err(|e| e.to_string())?;
     let mut conn =
@@ -100,12 +53,8 @@ fn https_request(
     // Strict like OpenSSL 3: a close without close_notify fails the read.
     tls.read_to_end(&mut resp)
         .map_err(|e| format!("read: {} after {:?}", e, String::from_utf8_lossy(&resp)))?;
-    let presented = verifier
-        .0
-        .lock()
-        .unwrap()
-        .take()
-        .ok_or("no cert captured")?;
+    let certs = conn.peer_certificates().ok_or("no cert presented")?;
+    let presented = certs[0].to_vec();
     Ok((resp, presented))
 }
 
