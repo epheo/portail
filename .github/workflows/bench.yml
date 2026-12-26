@@ -6,7 +6,9 @@ name: Bench
 # 1.5-1.6x on every suite purely from baseline-vs-PR runner hardware. The
 # enforcing gate runs locally on owned hardware with a strict threshold:
 #   make bench-baseline   # once per machine
-#   make bench-check      # fails past 1.10x the local instruction counts
+#   make bench-check      # fails past 1.10x the local instruction counts,
+#                         # 1.01x for whole requests, 1.03x for bulk ones
+#                         # (benches/request_bench.rs)
 # (Moving CI itself to owned runners may re-enable blocking here later.)
 #
 # The real-socket throughput bench (benches/proxy_throughput.rs) is likewise
