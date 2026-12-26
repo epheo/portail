@@ -17,8 +17,6 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream as ClientTlsStream;
 use tokio_rustls::server::TlsStream as ServerTlsStream;
-#[cfg(test)]
-use tokio_rustls::TlsAcceptor;
 
 use crate::config::CertificateRef;
 use crate::logging::warn;
@@ -541,45 +539,25 @@ pub(crate) fn offering_h2(config: &Arc<ServerConfig>) -> Arc<ServerConfig> {
     Arc::new(h2)
 }
 
-/// Build a static TLS acceptor (standalone mode).
-/// Supports multiple certificates with SNI-based selection.
-///
-/// In standalone mode, `name` from CertificateRef resolves to:
-///   {cert_dir}/{name}.crt  and  {cert_dir}/{name}.key
-#[cfg(test)]
-pub fn build_tls_acceptor(cert_refs: &[CertificateRef], cert_dir: &Path) -> Result<TlsAcceptor> {
-    let config = build_server_config(cert_refs, cert_dir, false)?;
-    Ok(TlsAcceptor::from(Arc::new(config)))
-}
-
-/// Classification of peeked bytes for SNI-based connection dispatch.
-pub enum ClientHelloPeek {
-    /// First TLS record fully present; SNI value (None = hello without SNI).
-    Complete(Option<String>),
-    /// A TLS handshake record is still arriving; peek again with more bytes.
-    Partial,
-    /// Not a TLS handshake at all.
-    NotTls,
-}
-
 /// Classify peeked bytes without consuming them. Distinguishes "record still
 /// in flight" from "no SNI" so dispatch can wait for fragmented ClientHellos
 /// (post-quantum key shares push hellos past one TCP segment) instead of
-/// misrouting them.
-pub fn classify_client_hello(buf: &[u8]) -> ClientHelloPeek {
+/// misrouting them: `None` until the record is whole.
+fn classify_client_hello(buf: &[u8]) -> Option<Hello> {
     match buf.first() {
         Some(&0x16) => {}
-        Some(_) => return ClientHelloPeek::NotTls,
-        None => return ClientHelloPeek::Partial,
+        Some(_) => return Some(Hello::Unreadable),
+        None => return None,
     }
     if buf.len() < 5 {
-        return ClientHelloPeek::Partial;
+        return None;
     }
     let record_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
     if buf.len() < 5 + record_len {
-        return ClientHelloPeek::Partial;
+        return None;
     }
-    ClientHelloPeek::Complete(extract_sni_handshake(&buf[5..5 + record_len]))
+    let sni = extract_sni_handshake(&buf[5..5 + record_len]);
+    Some(sni.map_or(Hello::Nameless, Hello::Sni))
 }
 
 /// What the peek at a TLS connection's first record found.
@@ -648,21 +626,17 @@ async fn peek_first_record(stream: &TcpStream) -> Hello {
         };
         // SAFETY: the peek filled the first `n` bytes of `buf`.
         let record = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
-        match classify_client_hello(record) {
-            ClientHelloPeek::Complete(Some(sni)) => return Hello::Sni(sni),
-            ClientHelloPeek::Complete(None) => return Hello::Nameless,
-            ClientHelloPeek::NotTls => return Hello::Unreadable,
-            ClientHelloPeek::Partial => {
-                if n == buf.len() {
-                    if n == PEEK_MOST {
-                        return Hello::Nameless;
-                    }
-                    // More may be queued than the buffer showed.
-                    buf.resize(PEEK_MOST, MaybeUninit::uninit());
-                }
-                seen = n;
-            }
+        if let Some(hello) = classify_client_hello(record) {
+            return hello;
         }
+        if n == buf.len() {
+            if n == PEEK_MOST {
+                return Hello::Nameless;
+            }
+            // More may be queued than the buffer showed.
+            buf.resize(PEEK_MOST, MaybeUninit::uninit());
+        }
+        seen = n;
     }
 }
 
@@ -670,24 +644,6 @@ async fn peek_first_record(stream: &TcpStream) -> Hello {
 thread_local! {
     /// The peeks `peek_first_record` made on this thread.
     static HELLO_PEEKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Extract SNI hostname from a TLS ClientHello message.
-///
-/// Parses just enough of the TLS record layer and handshake to find the
-/// server_name extension. Returns None if the data isn't a valid ClientHello
-/// or doesn't contain SNI.
-pub fn extract_sni(buf: &[u8]) -> Option<String> {
-    // TLS record: type(1) + version(2) + length(2) + fragment
-    if buf.len() < 5 || buf[0] != 0x16 {
-        return None; // Not a TLS handshake record
-    }
-
-    let record_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
-    if buf.len() < 5 + record_len {
-        return None;
-    }
-    extract_sni_handshake(&buf[5..5 + record_len])
 }
 
 /// Extract SNI from the record's handshake fragment; the record layer has
@@ -826,58 +782,28 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_sni_valid_client_hello() {
-        // Minimal TLS 1.2 ClientHello with SNI "example.com"
-        let hostname = b"example.com";
-        let sni_ext = build_sni_extension(hostname);
-        let client_hello = build_client_hello(&sni_ext);
-        let record = build_tls_record(&client_hello);
-
-        assert_eq!(extract_sni(&record), Some("example.com".to_string()));
-    }
-
-    #[test]
     fn test_extract_sni_no_sni_extension() {
         let client_hello = build_client_hello(&[]);
         let record = build_tls_record(&client_hello);
-        assert_eq!(extract_sni(&record), None);
-    }
-
-    #[test]
-    fn test_extract_sni_not_tls() {
-        assert_eq!(extract_sni(b"GET / HTTP/1.1\r\n"), None);
-    }
-
-    #[test]
-    fn test_extract_sni_truncated() {
-        assert_eq!(extract_sni(&[0x16, 0x03, 0x01]), None);
+        assert_eq!(classify_client_hello(&record), Some(Hello::Nameless));
     }
 
     #[test]
     fn test_classify_client_hello() {
         let record = build_tls_record(&build_client_hello(&build_sni_extension(b"example.com")));
 
-        // Complete record: SNI extracted.
-        assert!(matches!(
+        assert_eq!(
             classify_client_hello(&record),
-            ClientHelloPeek::Complete(Some(ref h)) if h == "example.com"
-        ));
+            Some(Hello::Sni("example.com".into()))
+        );
         // Any truncation of the record: still arriving.
-        for cut in [1usize, 4, 5, record.len() - 1] {
-            assert!(
-                matches!(
-                    classify_client_hello(&record[..cut]),
-                    ClientHelloPeek::Partial
-                ),
-                "cut at {} should be Partial",
-                cut
-            );
+        for cut in [0, 1, 3, 4, 5, record.len() - 1] {
+            assert_eq!(classify_client_hello(&record[..cut]), None, "cut at {cut}");
         }
-        // Non-TLS first byte: classified immediately, no waiting.
-        assert!(matches!(
-            classify_client_hello(b"GET / HTTP/1.1\r\n"),
-            ClientHelloPeek::NotTls
-        ));
+        // Another first byte, application data's included: no waiting.
+        for other in [&b"GET / HTTP/1.1\r\n"[..], &[0x17, 0x03, 0x01, 0, 5]] {
+            assert_eq!(classify_client_hello(other), Some(Hello::Unreadable));
+        }
     }
 
     #[tokio::test]
@@ -1094,27 +1020,13 @@ mod tests {
         let sni_ext = build_sni_extension(hostname);
         let record = build_tls_record(&build_client_hello(&sni_ext));
         assert_eq!(
-            extract_sni(&record),
-            Some("api.staging.example.com".to_string())
+            classify_client_hello(&record),
+            Some(Hello::Sni("api.staging.example.com".into()))
         );
     }
 
     #[test]
-    fn test_extract_sni_empty_buffer() {
-        assert_eq!(extract_sni(&[]), None);
-    }
-
-    #[test]
-    fn test_extract_sni_not_handshake_type() {
-        // Application data (0x17) instead of handshake (0x16)
-        assert_eq!(
-            extract_sni(&[0x17, 0x03, 0x01, 0x00, 0x05, 0, 0, 0, 0, 0]),
-            None
-        );
-    }
-
-    #[test]
-    fn test_build_tls_acceptor_multiple_certs() {
+    fn test_build_server_config_multiple_certs() {
         let dir = tempfile::tempdir().unwrap();
         let dir_path = dir.path();
 
@@ -1137,27 +1049,27 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let result = build_tls_acceptor(&cert_refs, dir_path);
+        let result = build_server_config(&cert_refs, dir_path, false);
         assert!(
             result.is_ok(),
-            "multi-cert TLS acceptor should succeed: {:?}",
+            "multi-cert TLS config should succeed: {:?}",
             result.err()
         );
     }
 
     #[test]
-    fn test_build_tls_acceptor_empty_refs() {
-        let result = build_tls_acceptor(&[], std::path::Path::new("/nonexistent"));
+    fn test_build_server_config_empty_refs() {
+        let result = build_server_config(&[], Path::new("/nonexistent"), false);
         assert!(result.is_err());
     }
 
     #[test]
-    fn test_build_tls_acceptor_missing_cert_file() {
+    fn test_build_server_config_missing_cert_file() {
         let refs = vec![CertificateRef {
             name: "nonexistent".to_string(),
             ..Default::default()
         }];
-        let result = build_tls_acceptor(&refs, std::path::Path::new("/tmp"));
+        let result = build_server_config(&refs, Path::new("/tmp"), false);
         assert!(result.is_err());
     }
 
@@ -1269,7 +1181,7 @@ mod tests {
             ("other.test", der(&named.0)),
         ] {
             let (client, server) = tokio::io::duplex(64 * 1024);
-            let acceptor = TlsAcceptor::from(config.clone());
+            let acceptor = tokio_rustls::TlsAcceptor::from(config.clone());
             let server = tokio::spawn(async move { acceptor.accept(server).await.map(drop) });
             let connector = tokio_rustls::TlsConnector::from(Arc::new(
                 rustls::ClientConfig::builder()

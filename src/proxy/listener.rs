@@ -229,7 +229,7 @@ pub async fn serve(listener: TcpListener, ctx: ListenerCtx, shutdown: Cancellati
             }
             result = listener.accept() => {
                 match result {
-                    Ok((tcp_stream, peer)) => {
+                    Ok((mut tcp_stream, peer)) => {
                         backoff.reset();
                         let inherited = *options_inherited.get_or_insert_with(|| {
                             carries_client_options((&tcp_stream).into(), cfg.tcp_keepalive_time)
@@ -259,7 +259,6 @@ pub async fn serve(listener: TcpListener, ctx: ListenerCtx, shutdown: Cancellati
                             let drain = shutdown.child_token();
                             tokio::spawn(async move {
                                 let _guard = conn_guard;
-                                let mut tcp_stream = tcp_stream;
                                 let Some((peer, local)) =
                                     ends_of(&mut tcp_stream, peer, &routes, timeout).await
                                 else {
@@ -295,7 +294,6 @@ pub async fn serve(listener: TcpListener, ctx: ListenerCtx, shutdown: Cancellati
                         if tcp_route && !http_routes {
                             tokio::spawn(async move {
                                 let _guard = conn_guard;
-                                let mut tcp_stream = tcp_stream;
                                 let Some(ends) =
                                     ends_of(&mut tcp_stream, peer, &routes, timeout).await
                                 else {
@@ -319,7 +317,6 @@ pub async fn serve(listener: TcpListener, ctx: ListenerCtx, shutdown: Cancellati
                         let drain = shutdown.child_token();
                         tokio::spawn(async move {
                             let _guard = conn_guard;
-                            let mut tcp_stream = tcp_stream;
                             let Some((peer, local)) =
                                 ends_of(&mut tcp_stream, peer, &routes, timeout).await
                             else {
@@ -340,7 +337,7 @@ pub async fn serve(listener: TcpListener, ctx: ListenerCtx, shutdown: Cancellati
                                 drain,
                             );
                             let conn = Connection::Plain { inner: tcp_stream };
-                            if let Ok(Some(h2c)) = http1::serve(conn, peer, state).await {
+                            if let Ok(Some(h2c)) = http1::serve(conn, state).await {
                                 METRICS.http2_connections_total.inc();
                                 let pool = h2_pool(shared_pool, &cfg);
                                 let (client, ctx) = h2c.into_h2(cfg, pool);
@@ -368,40 +365,30 @@ pub async fn serve(listener: TcpListener, ctx: ListenerCtx, shutdown: Cancellati
     }
 }
 
-/// The two ends of an accepted connection: the client it speaks for (see
-/// [`client_of`]) and the address it reached. None closes it.
+/// The two ends of an accepted connection: the client it speaks for and the
+/// address it reached. The client is its peer, or, from a trusted source,
+/// the one its PROXY v2 header names. None closes it: a trusted source that
+/// sends no header, a malformed one, or none in time never falls back to
+/// its own address.
 async fn ends_of(
     stream: &mut TcpStream,
     peer: SocketAddr,
     routes: &ArcSwap<RouteTable>,
     timeout: Duration,
 ) -> Option<(SocketAddr, SocketAddr)> {
-    let client = client_of(stream, peer, routes, timeout).await?;
-    Some((client, stream.local_addr().ok()?))
-}
-
-/// The client a connection speaks for: its peer, or, from a trusted
-/// source, the client its PROXY v2 header names. None closes it: a
-/// trusted source that sends no header, a malformed one, or none in time
-/// never falls back to its own address.
-async fn client_of(
-    stream: &mut TcpStream,
-    peer: SocketAddr,
-    routes: &ArcSwap<RouteTable>,
-    timeout: Duration,
-) -> Option<SocketAddr> {
-    if !routes.load().proxy_sources.trusts(peer.ip()) {
-        return Some(peer);
-    }
-    match tokio::time::timeout(timeout, proxy_protocol::read_header(stream)).await {
-        Ok(Ok(Header::Proxy(client))) => Some(client),
-        Ok(Ok(Header::Local)) => Some(peer),
-        outcome => {
-            METRICS.proxy_protocol_refused_total.inc();
-            debug!("PROXY protocol header from {} refused: {:?}", peer, outcome);
-            None
+    let mut client = peer;
+    if routes.load().proxy_sources.trusts(peer.ip()) {
+        match tokio::time::timeout(timeout, proxy_protocol::read_header(stream)).await {
+            Ok(Ok(Header::Proxy(named))) => client = named,
+            Ok(Ok(Header::Local)) => {}
+            outcome => {
+                METRICS.proxy_protocol_refused_total.inc();
+                debug!("PROXY protocol header from {} refused: {:?}", peer, outcome);
+                return None;
+            }
         }
     }
+    Some((client, stream.local_addr().ok()?))
 }
 
 /// One pool per h2 connection: the process pool when set, else a
@@ -499,15 +486,8 @@ async fn serve_tls_connection(
     .await
     {
         Ok(Ok(s)) => s,
-        outcome => {
-            METRICS.tls_handshake_failures_total.inc();
-            listener_stats.tls_handshake_failures.inc();
-            match outcome {
-                Ok(Err(e)) => debug!("TLS handshake failed from {}: {}", peer, e),
-                _ => debug!("TLS handshake from {} timed out", peer),
-            }
-            return;
-        }
+        Ok(Err(e)) => return refuse(&format!("handshake failed: {e}")),
+        Err(_) => return refuse("its handshake timed out"),
     };
 
     // ALPN decided the protocol during the handshake: h2 only where offered.
@@ -554,7 +534,7 @@ async fn serve_tls_connection(
         listener_stats,
         drain,
     );
-    let _ = Box::pin(http1::serve(conn, peer, state)).await;
+    let _ = Box::pin(http1::serve(conn, state)).await;
 }
 
 #[cfg(test)]

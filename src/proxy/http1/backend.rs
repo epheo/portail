@@ -35,19 +35,17 @@ pub(super) async fn fail_connect(
     again: &mut super::exchange::Again<'_>,
 ) -> Result<()> {
     let label = backend_metric_label(backend_ref);
-    match code {
+    let asked = match code {
         504 => {
             crate::metrics::record_backend_connect_timeout(&label);
             state.listener_stats.upstream_connect_timeouts.inc();
+            again.after_timeout()
         }
         _ => {
             crate::metrics::record_backend_connect_error(&label);
             state.listener_stats.upstream_connect_errors.inc();
+            again.after_refusal()
         }
-    }
-    let asked = match code {
-        504 => again.after_timeout(),
-        _ => again.after_refusal(),
     };
     if asked {
         note_failure(state, backend_ref, why);

@@ -22,10 +22,9 @@ use crate::proxy::backend_pool::{warn_throttled, ConnectError};
 use crate::proxy::chunked::ChunkedStream;
 use crate::proxy::deadline::{clamp_to_deadline, deadline_after, within};
 use crate::proxy::http_filters::{
-    apply_request_header_modifications, apply_response_header_mods, assemble_forward_headers,
-    assemble_forward_headers_slow, dispatch_mirrors, extract_header_mods, extract_url_rewrite,
-    response_header_mods, sanitize_response_headers, ForwardedLines, HeaderModifications,
-    OriginForm,
+    apply_header_mods, assemble_forward_headers, assemble_forward_headers_slow, dispatch_mirrors,
+    extract_header_mods, extract_url_rewrite, response_header_mods, sanitize_response_headers,
+    ForwardedLines, HeaderModifications, OriginForm,
 };
 use crate::proxy::request_processor::{client_done, ClientSent, RequestMeta};
 use crate::proxy::tls::Connection;
@@ -325,7 +324,6 @@ pub(super) async fn proxy_http_request(
         // X-Forwarded-* appended, filter modifications applied. The pool-retry
         // resend and the mirror capture reuse it verbatim.
         build_outgoing_headers(buf, req_header_end, rule, backend_ref, meta, state);
-        let headers_len = state.scratch_buf.len();
         let mirror_header_data: Option<Vec<u8>> = has_mirrors.then(|| state.scratch_buf.clone());
 
         let (mut backend, reused) = match send_request_with_retry(
@@ -334,7 +332,6 @@ pub(super) async fn proxy_http_request(
             backend_ref,
             backend,
             from_pool,
-            headers_len,
             &buf[req_header_end..request_end],
             backend_budget,
             backend_phase_start,
@@ -507,7 +504,6 @@ pub(super) async fn proxy_http_request(
                         client,
                         state,
                         backend_ref,
-                        headers_len,
                         &buf[req_header_end..request_end],
                         backend_budget,
                         backend_phase_start,
@@ -748,7 +744,7 @@ fn build_outgoing_headers(
         let url_rewrite = extract_url_rewrite(&rule.filters, &rule.path, meta.path(raw));
         let backend_mods = extract_header_mods(&backend_ref.filters, false);
         if rule_mods.is_some() || url_rewrite.is_some() || backend_mods.is_some() {
-            apply_request_header_modifications(
+            apply_header_mods(
                 &state.scratch_buf,
                 rule_mods.as_ref(),
                 url_rewrite.as_ref(),
@@ -756,12 +752,7 @@ fn build_outgoing_headers(
             );
             std::mem::swap(&mut state.scratch_buf, &mut state.filter_buf);
             if let Some(bm) = backend_mods {
-                apply_request_header_modifications(
-                    &state.scratch_buf,
-                    Some(&bm),
-                    None,
-                    &mut state.filter_buf,
-                );
+                apply_header_mods(&state.scratch_buf, Some(&bm), None, &mut state.filter_buf);
                 std::mem::swap(&mut state.scratch_buf, &mut state.filter_buf);
             }
         }
@@ -771,32 +762,25 @@ fn build_outgoing_headers(
 /// Tails at or below this ride in the same write as the scratch prefix.
 const COMBINE_MAX: usize = 16 * 1024;
 
-/// Write `scratch[..keep_len]` plus `tail`. Small tails are appended to the
+/// Write `scratch` plus `tail`. Small tails are appended to the
 /// scratch so the common case stays one write; the scratch is truncated back
-/// to `keep_len` afterwards — on error too — so callers can reuse the kept
+/// afterwards — on error too — so callers can reuse the kept
 /// prefix (pool-retry resend, response scratch).
-async fn write_with_tail(
-    conn: &mut Connection,
-    scratch: &mut Vec<u8>,
-    keep_len: usize,
-    tail: &[u8],
-) -> Result<()> {
-    if tail.is_empty() {
-        conn.write_all(&scratch[..keep_len]).await?;
-    } else if tail.len() <= COMBINE_MAX {
-        scratch.truncate(keep_len);
+async fn write_with_tail(conn: &mut Connection, scratch: &mut Vec<u8>, tail: &[u8]) -> Result<()> {
+    if tail.len() <= COMBINE_MAX {
+        let keep_len = scratch.len();
         scratch.extend_from_slice(tail);
         let res = conn.write_all(scratch).await;
         scratch.truncate(keep_len);
         res?;
     } else {
-        conn.write_all(&scratch[..keep_len]).await?;
+        conn.write_all(scratch).await?;
         conn.write_all(tail).await?;
     }
     Ok(())
 }
 
-/// Send the assembled request: headers in `state.scratch_buf[..headers_len]`
+/// Send the assembled request: headers in `state.scratch_buf`
 /// plus the same-read `body` tail (up to the request's framing boundary —
 /// bytes beyond it belong to a pipelined next request and never reach the
 /// backend).
@@ -819,7 +803,6 @@ async fn send_request_with_retry(
     backend_ref: &crate::routing::Backend,
     mut backend: Connection,
     from_pool: bool,
-    headers_len: usize,
     body: &[u8],
     backend_budget: Duration,
     backend_phase_start: std::time::Instant,
@@ -827,7 +810,7 @@ async fn send_request_with_retry(
     again: &mut Again<'_>,
 ) -> Result<Option<(Connection, bool)>> {
     let backend_addr = backend_ref.socket_addr;
-    match write_with_tail(&mut backend, &mut state.scratch_buf, headers_len, body).await {
+    match write_with_tail(&mut backend, &mut state.scratch_buf, body).await {
         Ok(()) => return Ok(Some((backend, from_pool))),
         Err(e) if from_pool => {
             // Pool entry died between probe and write. Reconnect once and
@@ -850,7 +833,6 @@ async fn send_request_with_retry(
         client,
         state,
         backend_ref,
-        headers_len,
         body,
         backend_budget,
         backend_phase_start,
@@ -870,7 +852,6 @@ async fn resend_on_fresh(
     client: &mut Connection,
     state: &mut ConnectionState,
     backend_ref: &crate::routing::Backend,
-    headers_len: usize,
     body: &[u8],
     backend_budget: Duration,
     backend_phase_start: std::time::Instant,
@@ -918,8 +899,7 @@ async fn resend_on_fresh(
             return Ok(None);
         }
     };
-    if let Err(e2) = write_with_tail(&mut backend, &mut state.scratch_buf, headers_len, body).await
-    {
+    if let Err(e2) = write_with_tail(&mut backend, &mut state.scratch_buf, body).await {
         warn_throttled!(
             "Backend {} send failed on fresh conn after pool retry: {}",
             backend_addr,
@@ -1064,7 +1044,7 @@ async fn forward_response_headers(
     // up `scratch`, grown by a large request head, and keeps `filter_buf`.
     let (mut headers, mut spare) = (scratch, filter_buf);
     for mods in resp_mods.iter().flatten() {
-        apply_response_header_mods(headers, mods, spare);
+        apply_header_mods(headers, Some(mods), None, spare);
         std::mem::swap(&mut headers, &mut spare);
     }
     // Last: the rule's CORS filter has the final word on these headers,
@@ -1074,9 +1054,8 @@ async fn forward_response_headers(
     }
     // Hot path: sanitized headers + in-framing tail in a single write when
     // the tail is small enough to append to the scratch.
-    let keep_len = headers.len();
     let tail = &header_buf[resp_header_end..tail_end];
-    write_with_tail(client, headers, keep_len, tail).await?;
+    write_with_tail(client, headers, tail).await?;
     Ok(HeaderPhase::Proxied { framing, keep })
 }
 
@@ -1888,14 +1867,12 @@ mod tests {
                 aborted: Default::default(),
             };
             state.scratch_buf.extend_from_slice(GET_A);
-            let headers_len = state.scratch_buf.len();
             let sent = send_request_with_retry(
                 &mut engine,
                 &mut state,
                 &backend_ref,
                 dead,
                 from_pool,
-                headers_len,
                 body,
                 Duration::from_secs(5),
                 std::time::Instant::now(),
