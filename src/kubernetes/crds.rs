@@ -193,6 +193,16 @@ pub struct GatewayParametersSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_endpoints_on_attached_networks: Option<AttachedNetworkEndpoints>,
 
+    /// Whether a Gateway's `spec.infrastructure` labels and annotations go
+    /// on its data-plane pods too (Managed), as they do on its other
+    /// objects. Set only in the GatewayClass's parameters: on a Gateway's
+    /// own, the Gateway is Accepted=False InvalidParameters. Pod metadata
+    /// may inject a sidecar of any image, attach a network, or make the pod
+    /// an endpoint of another Service: allow it where whoever edits a
+    /// Gateway may create pods in its namespace. Default Refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub infrastructure_metadata_on_pods: Option<InfrastructureMetadataOnPods>,
+
     /// PROXY protocol v2 on the data plane's TCP listeners, Managed or not.
     /// Replaces whole: a Gateway's own list is never added to its class's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -276,6 +286,12 @@ pub enum Http2 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum AttachedNetworkEndpoints {
+    Refused,
+    Allowed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum InfrastructureMetadataOnPods {
     Refused,
     Allowed,
 }

@@ -150,6 +150,7 @@ spec:
     trustedSources:
     - cidr: 10.250.0.0/16
     - gateway: {namespace: portail-edge, name: edge}
+  infrastructureMetadataOnPods: Refused  # Managed; Refused | Allowed; the GatewayClass's only
   accessLog: Disabled        # Managed; Disabled | Stdout
   http2: Disabled            # Managed; Disabled | Enabled
 ```
@@ -185,6 +186,25 @@ Rules:
 - Invalid parameters change nothing that runs: the last configuration and the provisioned objects stay, so a typo never takes a Gateway down.
 
 Multus: the pods get `k8s.v1.cni.cncf.io/networks` with `networks`, then each Network address not already listed.
+
+### Labels and annotations
+
+A Managed Gateway's `spec.infrastructure.labels` and `annotations` go on its Service, Deployment, ServiceAccount and PodDisruptionBudget:
+
+```yaml
+spec:
+  infrastructure:
+    annotations:
+      metallb.io/address-pool: public
+```
+
+- The controller's own labels win over them, and keys under `portail.epheo.eu/` are left out.
+- They stay off the pods, unless the GatewayClass's parameters set `infrastructureMetadataOnPods: Allowed`. A Gateway's own parameters cannot: it would be `Accepted=False`, reason `InvalidParameters`.
+- Pod metadata may inject a sidecar of any image, attach a network, or make the pod an endpoint of another Service. Allow it where whoever edits a Gateway may create pods in its namespace.
+- Allowed, any change to them rolls the pods, a load balancer's annotation included.
+- Multus annotations never go on the pods from there: networks come from `networks` and the Gateway's Network addresses.
+- The Gateway API feature `GatewayInfrastructure` asks for them on the pods, so portail does not claim it.
+- A value the apiserver refuses leaves the object as it was: `Programmed=False`, with its message.
 
 ### externalIPs
 

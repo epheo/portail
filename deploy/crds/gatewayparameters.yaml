@@ -90,6 +90,21 @@ spec:
                 minLength: 1
                 nullable: true
                 type: string
+              infrastructureMetadataOnPods:
+                description: |-
+                  Whether a Gateway's `spec.infrastructure` labels and annotations go
+                  on its data-plane pods too (Managed), as they do on its other
+                  objects. Set only in the GatewayClass's parameters: on a Gateway's
+                  own, the Gateway is Accepted=False InvalidParameters. Pod metadata
+                  may inject a sidecar of any image, attach a network, or make the pod
+                  an endpoint of another Service: allow it where whoever edits a
+                  Gateway may create pods in its namespace. Default Refused.
+                enum:
+                - Refused
+                - Allowed
+                - null
+                nullable: true
+                type: string
               networks:
                 description: |-
                   Multus attachments of the data-plane pods (Managed), as
