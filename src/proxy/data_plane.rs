@@ -48,12 +48,15 @@ impl Endpoint {
         }
     }
 
-    /// The same port and transport on every interface.
-    fn wildcard(&self) -> Self {
-        Self {
+    /// The wildcard whose socket takes this address's traffic. None for
+    /// IPv6: the wildcard binds 0.0.0.0.
+    fn wildcard(&self) -> Option<Self> {
+        let address = self.address.as_ref()?;
+        address.parse::<std::net::Ipv4Addr>().ok()?;
+        Some(Self {
             address: None,
             ..self.clone()
-        }
+        })
     }
 }
 
@@ -461,20 +464,19 @@ impl DataPlane {
     /// listener on its own address, or every interface. A wildcard endpoint
     /// stands for the specific ones on its port and transport: it already
     /// takes their traffic, routing is port-keyed, and Linux refuses a
-    /// specific bind beside a listening wildcard.
+    /// specific bind beside a listening wildcard. One pinned to an interface
+    /// stands for none: the others may be on another.
     fn desired_endpoints(listener_configs: &[ListenerConfig]) -> HashMap<Endpoint, u16> {
         let mut desired: HashMap<Endpoint, u16> = HashMap::new();
         for lc in listener_configs {
             desired.entry(Endpoint::of(lc)).or_insert(lc.port);
         }
-        let wildcards: HashSet<Endpoint> = desired
-            .keys()
-            .filter(|endpoint| endpoint.address.is_none())
-            .cloned()
+        let wildcards: HashSet<Endpoint> = listener_configs
+            .iter()
+            .filter(|lc| lc.address.is_none() && lc.interface.is_none())
+            .map(Endpoint::of)
             .collect();
-        desired.retain(|endpoint, _| {
-            endpoint.address.is_none() || !wildcards.contains(&endpoint.wildcard())
-        });
+        desired.retain(|endpoint, _| endpoint.wildcard().is_none_or(|w| !wildcards.contains(&w)));
         desired
     }
 
@@ -641,6 +643,25 @@ impl DataPlane {
         (opened, errors)
     }
 
+    /// [`Self::add_tcp_listeners`] for file mode, where a listener that does
+    /// not bind fails the startup, one a wildcard stands for included.
+    pub fn bind_all(
+        &mut self,
+        listener_configs: &[ListenerConfig],
+        routes: Arc<ArcSwap<RouteTable>>,
+        performance_config: &PerformanceConfig,
+    ) -> Result<()> {
+        let (opened, errors) = self.add_tcp_listeners(listener_configs, routes, performance_config);
+        if let Some(e) = errors.first() {
+            anyhow::bail!("{}: {}", e.endpoint, e.error);
+        }
+        anyhow::ensure!(
+            opened == listener_configs.len(),
+            "a listener on every interface already takes the port of another"
+        );
+        Ok(())
+    }
+
     /// Bind `listener_cfg`'s UDP `endpoint` and spawn its loop.
     fn bind_udp(
         &mut self,
@@ -685,13 +706,10 @@ impl DataPlane {
         .map_err(|e| format!("TCP bind: {}", e))?;
         let tokio_listener =
             TcpListener::from_std(std_listener).map_err(|e| format!("TCP from_std: {}", e))?;
-        // The controller's perf config takes precedence over the startup
-        // one for dynamic listeners.
-        let cfg = listener::ServeConfig::from_perf(performance_config);
         let ctx = listener::ListenerCtx {
             server_port: listener_cfg.port,
             routes: routes.clone(),
-            cfg,
+            cfg: listener::ServeConfig::from_perf(performance_config),
             plan,
             health: self.health.clone(),
             selector: self.selector.clone(),
@@ -723,11 +741,11 @@ impl DataPlane {
         required.iter().all(|ep| {
             self.endpoint_alive(ep)
                 // A wildcard socket on the port already accepts traffic for
-                // any specific address; routing is keyed on the port. It is
+                // any IPv4 address; routing is keyed on the port. It is
                 // still open only while the spec wants it (close_unwanted).
                 // The reverse does NOT hold: a required wildcard bind is not
                 // satisfied by an address-specific one.
-                || (ep.address.is_some() && self.endpoint_alive(&ep.wildcard()))
+                || ep.wildcard().is_some_and(|w| self.endpoint_alive(&w))
         })
     }
 
@@ -2088,6 +2106,42 @@ mod tests {
         assert_eq!((opened, errors), (0, vec![]), "nothing left to bind");
         assert!(dp.is_ready_for_endpoints(&[tcp(None, port), tcp(Some("127.0.0.1"), port)]));
         assert!(accepts("127.0.0.2", port));
+    }
+
+    /// 0.0.0.0 takes no IPv6 traffic, nor one interface another's: the
+    /// listener left out would serve nothing.
+    #[test]
+    fn a_wildcard_stands_only_for_what_its_socket_takes() {
+        let on = |interface: Option<&str>, address| ListenerConfig {
+            interface: interface.map(str::to_string),
+            ..http_listener(80, address)
+        };
+        let v4 = Some("127.0.0.1");
+        for (wildcard, other, bound) in [
+            (on(None, None), on(None, v4), 1),
+            (on(None, None), on(None, Some("::1")), 2),
+            (on(Some("eth0"), None), on(Some("lo"), v4), 2),
+        ] {
+            let desired = DataPlane::desired_endpoints(&[wildcard, other]);
+            assert_eq!(desired.len(), bound, "{desired:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn file_mode_refuses_a_listener_that_cannot_bind() {
+        let perf = test_perf();
+        let routes = Arc::new(ArcSwap::from_pointee(RouteTable::new()));
+        let port = free_port();
+        let overlap = [None, Some("127.0.0.1")].map(|address| http_listener(port, address));
+        assert!(DataPlane::new(&perf, "/unused")
+            .bind_all(&overlap, routes.clone(), &perf)
+            .is_err());
+
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = taken.local_addr().unwrap().port();
+        assert!(DataPlane::new(&perf, "/unused")
+            .bind_all(&[http_listener(port, Some("127.0.0.1"))], routes, &perf)
+            .is_err());
     }
 
     /// A dead accept loop must drop out of readiness and be rebound by the

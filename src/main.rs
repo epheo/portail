@@ -210,10 +210,7 @@ async fn async_main(args: Args, portail_config: PortailConfig) -> Result<()> {
     );
 
     let mut data_plane = DataPlane::new(&performance_config, cert_dir);
-    let (_, errors) = data_plane.add_tcp_listeners(&listeners, routes.clone(), &performance_config);
-    if let Some(e) = errors.first() {
-        anyhow::bail!("{}: {}", e.endpoint, e.error);
-    }
+    data_plane.bind_all(&listeners, routes.clone(), &performance_config)?;
     info!("Portail ready: {} listeners", listeners.len());
     let drain = data_plane.drain_handle();
 
