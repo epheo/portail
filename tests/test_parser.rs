@@ -44,22 +44,54 @@ fn stripped<'a>(req: &'a [u8], info: &HttpRequestInfo<'_>) -> Vec<&'a [u8]> {
 }
 
 #[test]
-fn test_parse_http_headers_fast() {
-    let request =
-        b"GET /api/v1/users HTTP/1.1\r\nHost: example.com\r\nUser-Agent: curl/7.68.0\r\n\r\n";
-
-    let result = extract_routing_info(request).unwrap();
-    assert_eq!(result.path, "/api/v1/users");
-    assert_eq!(result.host, "example.com");
-}
-
-#[test]
-fn test_parse_http_headers_fast_post() {
-    let request = b"POST /api/data HTTP/1.1\r\nHost: api.example.com\r\nContent-Type: application/json\r\n\r\n";
-
-    let result = extract_routing_info(request).unwrap();
-    assert_eq!(result.path, "/api/data");
-    assert_eq!(result.host, "api.example.com");
+fn path_query_and_host_are_extracted() {
+    for (request, expected) in [
+        (
+            "GET /api/v1/users HTTP/1.1\r\nHost: example.com\r\nUser-Agent: curl/7.68.0\r\n\r\n",
+            ("/api/v1/users", "", "example.com"),
+        ),
+        (
+            "POST /api/data HTTP/1.1\r\nHost: api.example.com\r\nContent-Type: application/json\r\n\r\n",
+            ("/api/data", "", "api.example.com"),
+        ),
+        (
+            "GET /api/v1/users/123?filter=active&sort=name HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+            ("/api/v1/users/123", "filter=active&sort=name", "api.example.com"),
+        ),
+        (
+            "GET /api/users HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            ("/api/users", "", "example.com"),
+        ),
+        (
+            "GET /api/users? HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            ("/api/users", "", "example.com"),
+        ),
+        (
+            "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            ("/", "", "example.com"),
+        ),
+        // Gateway API matches the host without its port.
+        (
+            "GET /api HTTP/1.1\r\nHost: example.com:8080\r\n\r\n",
+            ("/api", "", "example.com"),
+        ),
+        (
+            "GET /api HTTP/1.1\r\nHOST: example.com\r\n\r\n",
+            ("/api", "", "example.com"),
+        ),
+        (
+            "GET /api HTTP/1.1\r\nUser-Agent: test\r\nHost: example.com\r\nAccept: application/json\r\n\r\n",
+            ("/api", "", "example.com"),
+        ),
+        (
+            "GET /api HTTP/1.1\r\nHost:    example.com   \r\n\r\n",
+            ("/api", "", "example.com"),
+        ),
+    ] {
+        let info = extract_routing_info(request.as_bytes()).unwrap();
+        let got = (info.path, info.query_string, info.host);
+        assert_eq!(got, expected, "{request:?}");
+    }
 }
 
 #[test]
@@ -71,80 +103,6 @@ fn test_parse_http_headers_fast_no_host() {
         result.is_err(),
         "HTTP/1.1 without Host header should be rejected"
     );
-}
-
-#[test]
-fn test_parse_http_headers_fast_complex_path() {
-    let request =
-        b"GET /api/v1/users/123?filter=active&sort=name HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
-
-    let result = extract_routing_info(request).unwrap();
-    assert_eq!(result.path, "/api/v1/users/123");
-    assert_eq!(result.query_string, "filter=active&sort=name");
-    assert_eq!(result.host, "api.example.com");
-}
-
-#[test]
-fn test_parse_path_without_query_string() {
-    let request = b"GET /api/users HTTP/1.1\r\nHost: example.com\r\n\r\n";
-
-    let result = extract_routing_info(request).unwrap();
-    assert_eq!(result.path, "/api/users");
-    assert_eq!(result.query_string, "");
-}
-
-#[test]
-fn test_parse_path_with_empty_query_string() {
-    let request = b"GET /api/users? HTTP/1.1\r\nHost: example.com\r\n\r\n";
-
-    let result = extract_routing_info(request).unwrap();
-    assert_eq!(result.path, "/api/users");
-    assert_eq!(result.query_string, "");
-}
-
-#[test]
-fn test_parse_http_headers_fast_root_path() {
-    let request = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
-
-    let result = extract_routing_info(request).unwrap();
-    assert_eq!(result.path, "/");
-    assert_eq!(result.host, "example.com");
-}
-
-#[test]
-fn test_parse_http_headers_fast_host_with_port() {
-    let request = b"GET /api HTTP/1.1\r\nHost: example.com:8080\r\n\r\n";
-
-    let result = extract_routing_info(request).unwrap();
-    assert_eq!(result.path, "/api");
-    assert_eq!(result.host, "example.com"); // Normalized - port removed for Gateway API compliance
-}
-
-#[test]
-fn test_parse_http_headers_fast_case_insensitive_host() {
-    let request = b"GET /api HTTP/1.1\r\nHOST: example.com\r\n\r\n";
-
-    let result = extract_routing_info(request).unwrap();
-    assert_eq!(result.path, "/api");
-    assert_eq!(result.host, "example.com");
-}
-
-#[test]
-fn test_parse_http_headers_fast_multiple_headers() {
-    let request = b"GET /api HTTP/1.1\r\nUser-Agent: test\r\nHost: example.com\r\nAccept: application/json\r\n\r\n";
-
-    let result = extract_routing_info(request).unwrap();
-    assert_eq!(result.path, "/api");
-    assert_eq!(result.host, "example.com");
-}
-
-#[test]
-fn test_parse_http_headers_fast_whitespace_in_headers() {
-    let request = b"GET /api HTTP/1.1\r\nHost:    example.com   \r\n\r\n";
-
-    let result = extract_routing_info(request).unwrap();
-    assert_eq!(result.path, "/api");
-    assert_eq!(result.host, "example.com");
 }
 
 #[test]
@@ -208,16 +166,6 @@ fn test_connection_keep_alive_header() {
 }
 
 #[test]
-fn test_connection_default_behavior() {
-    let request = b"GET /api HTTP/1.1\r\nHost: example.com\r\n\r\n";
-
-    let result = extract_routing_info(request).unwrap();
-    assert!(result.keepalive);
-    assert_eq!(result.host, "example.com");
-    assert_eq!(result.path, "/api");
-}
-
-#[test]
 fn test_http10_default_close_behavior() {
     let request = b"GET /api HTTP/1.0\r\nHost: example.com\r\n\r\n";
 
@@ -258,50 +206,23 @@ fn te_chunked_alone_is_accepted() {
 }
 
 #[test]
-fn te_with_cl_is_a_violation() {
-    let request =
-        b"POST /up HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n";
-    let result = extract_routing_info(request).unwrap();
-    assert!(result.header_violation);
-}
-
-#[test]
-fn te_gzip_chunked_is_a_violation() {
-    // `gzip, chunked` used to slip past the exact-match check, leaving the
-    // body framed by CL here while a TE-aware backend frames it chunked
-    // (TE.CL desync).
-    let request = b"POST /up HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\nTransfer-Encoding: gzip, chunked\r\n\r\nabcd";
-    let result = extract_routing_info(request).unwrap();
-    assert!(result.header_violation);
-}
-
-#[test]
-fn te_identity_is_a_violation() {
-    let request = b"POST /up HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: identity\r\n\r\n";
-    let result = extract_routing_info(request).unwrap();
-    assert!(result.header_violation);
-}
-
-#[test]
-fn te_repeated_chunked_is_a_violation() {
-    let request = b"POST /up HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n";
-    let result = extract_routing_info(request).unwrap();
-    assert!(result.header_violation);
-}
-
-#[test]
-fn duplicate_conflicting_cl_is_a_violation() {
-    let request = b"POST /up HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\n";
-    let result = extract_routing_info(request).unwrap();
-    assert!(result.header_violation);
-}
-
-#[test]
-fn duplicate_equal_cl_is_a_violation() {
-    // A backend that merges the lines into `4, 4` cannot parse a length.
-    let request = b"POST /up HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\n";
-    let result = extract_routing_info(request).unwrap();
-    assert!(result.header_violation);
+fn ambiguous_framing_is_a_violation() {
+    for framing in [
+        "Content-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n",
+        // `gzip, chunked` used to slip past the exact-match check, leaving the
+        // body framed by CL here while a TE-aware backend frames it chunked
+        // (TE.CL desync).
+        "Content-Length: 4\r\nTransfer-Encoding: gzip, chunked\r\n\r\nabcd",
+        "Transfer-Encoding: identity\r\n\r\n",
+        "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "Content-Length: 4\r\nContent-Length: 5\r\n\r\n",
+        // A backend that merges the lines into `4, 4` cannot parse a length.
+        "Content-Length: 4\r\nContent-Length: 4\r\n\r\n",
+    ] {
+        let request = format!("POST /up HTTP/1.1\r\nHost: h\r\n{framing}");
+        let info = extract_routing_info(request.as_bytes()).unwrap();
+        assert!(info.header_violation, "{framing:?}");
+    }
 }
 
 #[test]

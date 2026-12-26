@@ -107,24 +107,6 @@ fn test_http_keepalive_reuse() {
 }
 
 #[test]
-fn test_http_connection_close() {
-    let backend = TestBackend::spawn("close-response");
-    let port = proxy_port(3);
-    let proxy = PortailProcess::spawn(&[("localhost", "/", backend.addr)], port);
-
-    let request = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-    let response =
-        http_request(proxy.proxy_addr, request).expect("should get response before close");
-
-    let status = extract_status(&response).expect("valid HTTP status");
-    assert_eq!(status, 200);
-    assert_eq!(
-        std::str::from_utf8(extract_body(&response)).unwrap().trim(),
-        "close-response"
-    );
-}
-
-#[test]
 fn test_multiple_backends() {
     let backend_a = TestBackend::spawn("backend-A");
     let backend_b = TestBackend::spawn("backend-B");
@@ -267,7 +249,7 @@ fn test_concurrent_requests() {
 #[test]
 fn test_large_response_forwarding() {
     let size = 645 * 1024; // 645KB — matches HA frontend JS bundle size
-    let backend = TestBackend::spawn_large(size);
+    let backend = TestBackend::spawn(&"x".repeat(size));
     let port = proxy_port(7);
     let proxy = PortailProcess::spawn(&[("localhost", "/", backend.addr)], port);
 
@@ -481,18 +463,6 @@ fn extract_request_path(raw_request: &[u8]) -> Option<String> {
     Some(path.to_string())
 }
 
-fn extract_request_header_value(raw_request: &[u8], name: &str) -> Option<String> {
-    let req_str = std::str::from_utf8(raw_request).ok()?;
-    for line in req_str.lines().skip(1) {
-        if let Some(colon) = line.find(':') {
-            if line[..colon].eq_ignore_ascii_case(name) {
-                return Some(line[colon + 1..].trim().to_string());
-            }
-        }
-    }
-    None
-}
-
 #[test]
 fn test_url_rewrite_full_path_e2e() {
     let backend = InspectingBackend::spawn("ok");
@@ -549,7 +519,7 @@ fn test_url_rewrite_hostname_e2e() {
     thread::sleep(Duration::from_millis(100));
     let requests = backend.received_requests();
     assert!(!requests.is_empty());
-    let host = extract_request_header_value(&requests[0], "Host").unwrap();
+    let host = extract_header_value(&requests[0], "Host").unwrap();
     assert_eq!(host, "rewritten.example.com");
 }
 
@@ -736,37 +706,11 @@ fn test_exact_vs_prefix_path_e2e() {
         backend_prefix.addr.port()
     );
 
-    let config_file = tempfile::Builder::new()
-        .suffix(".json")
-        .tempfile()
-        .expect("create temp config");
-    std::fs::write(config_file.path(), config).expect("write temp config");
-
-    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_portail"));
-
-    let mut child = std::process::Command::new(&bin)
-        .arg("--config")
-        .arg(config_file.path())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|e| panic!("Failed to spawn {:?}: {}", bin, e));
-
-    let proxy_addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        if std::time::Instant::now() > deadline {
-            panic!("timeout waiting for proxy");
-        }
-        if std::net::TcpStream::connect_timeout(&proxy_addr, Duration::from_millis(100)).is_ok() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
+    let proxy = PortailProcess::spawn_config(config, port);
 
     // GET /foo → exact match → backend_exact
     let req = b"GET /foo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-    let resp = http_request(proxy_addr, req).expect("exact request");
+    let resp = http_request(proxy.proxy_addr, req).expect("exact request");
     assert_eq!(
         std::str::from_utf8(extract_body(&resp)).unwrap().trim(),
         "exact"
@@ -774,14 +718,11 @@ fn test_exact_vs_prefix_path_e2e() {
 
     // GET /foo/bar → prefix match → backend_prefix
     let req = b"GET /foo/bar HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-    let resp = http_request(proxy_addr, req).expect("prefix request");
+    let resp = http_request(proxy.proxy_addr, req).expect("prefix request");
     assert_eq!(
         std::str::from_utf8(extract_body(&resp)).unwrap().trim(),
         "prefix"
     );
-
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 // === POST Body Forwarding Tests ===
@@ -1052,61 +993,14 @@ fn test_websocket_upgrade_through_proxy() {
 
 // === HEAD / smuggling regressions ===
 
-/// Backend that responds to every request with a fixed headers-only payload —
-/// declares `Content-Length: N` but sends zero body bytes. Models a correct
-/// HEAD-aware backend; also models a backend that announces a body and never
-/// sends it (the today's-bug scenario: proxy hangs waiting for those N bytes).
-fn spawn_headers_only_backend(
-    content_length: usize,
-) -> (SocketAddr, std::sync::Arc<std::sync::atomic::AtomicBool>) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().unwrap();
-    let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let shutdown_clone = shutdown.clone();
-    listener.set_nonblocking(true).unwrap();
-
-    thread::spawn(move || {
-        while !shutdown_clone.load(std::sync::atomic::Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
-                    stream.set_write_timeout(Some(Duration::from_secs(2))).ok();
-                    let mut buf = [0u8; 4096];
-                    let mut accum = Vec::new();
-                    loop {
-                        let n = match stream.read(&mut buf) {
-                            Ok(0) => break,
-                            Ok(n) => n,
-                            Err(_) => break,
-                        };
-                        accum.extend_from_slice(&buf[..n]);
-                        if accum.windows(4).any(|w| w == b"\r\n\r\n") {
-                            break;
-                        }
-                    }
-                    let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        content_length,
-                    );
-                    let _ = stream.write_all(response.as_bytes());
-                }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => break,
-            }
-        }
-    });
-
-    (addr, shutdown)
-}
-
 #[test]
 fn test_head_no_body_does_not_hang() {
     // Backend advertises a 100-byte body then sends none — correct HEAD semantics.
     // Before the fix, the proxy would block in forward_response_body waiting for
     // 100 bytes the backend (correctly) never sends, and the test would time out.
-    let (backend_addr, shutdown) = spawn_headers_only_backend(100);
+    let (backend_addr, shutdown) = spawn_raw_response_backend(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n",
+    );
     let port = proxy_port(40);
     let proxy = PortailProcess::spawn(&[("localhost", "/", backend_addr)], port);
 
@@ -1462,7 +1356,7 @@ fn test_refused_upgrade_stays_http() {
         .write_all(upgrade_request.as_bytes())
         .expect("send upgrade request");
 
-    let first = read_complete_response(&mut stream);
+    let first = read_one_response(&mut stream).expect("response");
     assert_eq!(extract_status(&first), Some(200));
     assert_eq!(
         std::str::from_utf8(extract_body(&first)).unwrap().trim(),
@@ -1474,7 +1368,7 @@ fn test_refused_upgrade_stays_http() {
     stream
         .write_all(b"GET /other HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .expect("send second request");
-    let second = read_complete_response(&mut stream);
+    let second = read_one_response(&mut stream).expect("response");
     assert_eq!(extract_status(&second), Some(200));
     assert_eq!(
         std::str::from_utf8(extract_body(&second)).unwrap().trim(),
@@ -1633,45 +1527,6 @@ fn test_latency_histograms_exposed_on_metrics() {
     }
 }
 
-/// Read one HTTP response: headers plus a Content-Length-framed body.
-fn read_complete_response(stream: &mut std::net::TcpStream) -> Vec<u8> {
-    let mut response = Vec::new();
-    let mut buf = [0u8; 4096];
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        if std::time::Instant::now() > deadline {
-            panic!(
-                "timeout reading response, got {} bytes: {:?}",
-                response.len(),
-                String::from_utf8_lossy(&response)
-            );
-        }
-        if let Some(header_end) = response.windows(4).position(|w| w == b"\r\n\r\n") {
-            let headers = String::from_utf8_lossy(&response[..header_end]);
-            let content_length: usize = headers
-                .lines()
-                .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
-                .and_then(|l| l.split(':').nth(1))
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(0);
-            if response.len() >= header_end + 4 + content_length {
-                return response;
-            }
-        }
-        match stream.read(&mut buf) {
-            Ok(0) => return response,
-            Ok(n) => response.extend_from_slice(&buf[..n]),
-            Err(ref e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                continue
-            }
-            Err(e) => panic!("read error: {}", e),
-        }
-    }
-}
-
 /// Hop-by-hop request headers must not reach the backend (RFC 7230 6.1);
 /// X-Forwarded-For / X-Forwarded-Proto must be appended.
 #[test]
@@ -1763,7 +1618,7 @@ fn test_backend_connection_header_not_relayed_to_client() {
     stream
         .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         .expect("send");
-    let response = read_complete_response(&mut stream);
+    let response = read_one_response(&mut stream).expect("response");
     assert_eq!(extract_status(&response), Some(200));
     let headers = String::from_utf8_lossy(&response).to_ascii_lowercase();
     assert!(
@@ -1776,7 +1631,7 @@ fn test_backend_connection_header_not_relayed_to_client() {
     stream
         .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .expect("send second");
-    let second = read_complete_response(&mut stream);
+    let second = read_one_response(&mut stream).expect("response");
     assert_eq!(extract_status(&second), Some(200));
     let headers = String::from_utf8_lossy(&second).to_ascii_lowercase();
     assert!(
@@ -1837,7 +1692,7 @@ fn test_expect_100_continue_upload() {
     );
 
     stream.write_all(body.as_bytes()).expect("send body");
-    let response = read_complete_response(&mut stream);
+    let response = read_one_response(&mut stream).expect("response");
     assert_eq!(extract_status(&response), Some(200));
     assert_eq!(
         std::str::from_utf8(extract_body(&response)).unwrap().trim(),

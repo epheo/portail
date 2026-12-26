@@ -879,8 +879,8 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 3);
     }
 
-    /// How a test controller answers one poll.
-    type Reply = Box<dyn Fn(&SyncRequest) -> Response<Full<Bytes>> + Send + Sync>;
+    /// How a test controller, holding this key, answers one poll.
+    type Reply = fn(&rustls::sign::CertifiedKey, &SyncRequest) -> Response<Full<Bytes>>;
 
     /// An answer of `status` with `body`, signed by `key` as `kind` over
     /// `nonce` when given.
@@ -899,7 +899,20 @@ mod tests {
         response
     }
 
-    fn gone_body(gateway: GatewayKey) -> Vec<u8> {
+    /// A 204 has no body: `over` is what its signature covers.
+    fn signed_204(
+        key: &rustls::sign::CertifiedKey,
+        kind: Signed,
+        nonce: &str,
+        over: &[u8],
+    ) -> Response<Full<Bytes>> {
+        let mut response = answer(StatusCode::NO_CONTENT, b"", None);
+        *response.headers_mut() = signed(key, kind, nonce, over);
+        response
+    }
+
+    fn gone_body(name: &str) -> Vec<u8> {
+        let gateway = GatewayKey::new("ns", name);
         serde_json::to_vec(&Gone { gateway }).unwrap()
     }
 
@@ -910,185 +923,112 @@ mod tests {
     /// another: each refused, and nothing served changes.
     #[tokio::test]
     async fn only_answers_the_controller_signed_for_this_poll_are_taken() {
-        let ca = TestCa::new();
-        let leaf = std::sync::Arc::new(ca.leaf(&["127.0.0.1"]));
-        let rogue = std::sync::Arc::new(TestCa::new().leaf(&["127.0.0.1"]));
         const SNAPSHOT: &[u8] = br#"{"version":"v1"}"#;
-        let own = || GatewayKey::new("ns", "gw");
-        let ok = StatusCode::OK;
-        let gone = StatusCode::NOT_FOUND;
-        let unchanged = StatusCode::NO_CONTENT;
-        let reply = |f: Reply| f;
-        let (l, r) = (leaf.clone(), rogue.clone());
-        let cases: Vec<(&str, Reply, fn(&Answer) -> bool)> = vec![
+        const OK: StatusCode = StatusCode::OK;
+        const GONE: StatusCode = StatusCode::NOT_FOUND;
+        const EARLIER: &str = "an earlier poll";
+        let cases: [(&str, Reply, fn(&Answer) -> bool); 15] = [
             (
                 "signed snapshot",
-                reply(Box::new({
-                    let l = l.clone();
-                    move |p| answer(ok, SNAPSHOT, Some((&l, Signed::Snapshot, &p.nonce)))
-                })),
+                |key, p| answer(OK, SNAPSHOT, Some((key, Signed::Snapshot, &p.nonce))),
                 |a| matches!(a, Answer::Snapshot(_)),
             ),
             (
                 "unsigned snapshot",
-                reply(Box::new(move |_| answer(ok, SNAPSHOT, None))),
+                |_, _| answer(OK, SNAPSHOT, None),
                 unverified,
             ),
             (
                 "tampered snapshot",
-                reply(Box::new({
-                    let l = l.clone();
-                    move |p| {
-                        let mut response = answer(ok, br#"{"version":"v2"}"#, None);
-                        *response.headers_mut() = signed(&l, Signed::Snapshot, &p.nonce, SNAPSHOT);
-                        response
-                    }
-                })),
+                |key, p| {
+                    let mut response = answer(OK, br#"{"version":"v2"}"#, None);
+                    *response.headers_mut() = signed(key, Signed::Snapshot, &p.nonce, SNAPSHOT);
+                    response
+                },
                 unverified,
             ),
             (
                 "another CA's snapshot",
-                reply(Box::new(move |p| {
-                    answer(ok, SNAPSHOT, Some((&r, Signed::Snapshot, &p.nonce)))
-                })),
+                |_, p| {
+                    let rogue = TestCa::new().leaf(&["127.0.0.1"]);
+                    answer(OK, SNAPSHOT, Some((&rogue, Signed::Snapshot, &p.nonce)))
+                },
                 unverified,
             ),
             (
                 "a snapshot replayed from another poll",
-                reply(Box::new({
-                    let l = l.clone();
-                    move |_| {
-                        answer(
-                            ok,
-                            SNAPSHOT,
-                            Some((&l, Signed::Snapshot, "an earlier poll")),
-                        )
-                    }
-                })),
+                |key, _| answer(OK, SNAPSHOT, Some((key, Signed::Snapshot, EARLIER))),
                 unverified,
             ),
             (
                 "signed 204",
-                reply(Box::new({
-                    let l = l.clone();
-                    move |p| {
-                        let mut response = answer(unchanged, b"", None);
-                        *response.headers_mut() =
-                            signed(&l, Signed::Unchanged, &p.nonce, p.have.as_bytes());
-                        response
-                    }
-                })),
+                |key, p| signed_204(key, Signed::Unchanged, &p.nonce, p.have.as_bytes()),
                 |a| matches!(a, Answer::Unchanged),
             ),
             (
                 "unsigned 204",
-                reply(Box::new(move |_| answer(unchanged, b"", None))),
+                |_, _| answer(StatusCode::NO_CONTENT, b"", None),
                 unverified,
             ),
             (
                 "a 204 over another version",
-                reply(Box::new({
-                    let l = l.clone();
-                    move |p| {
-                        let mut response = answer(unchanged, b"", None);
-                        *response.headers_mut() = signed(&l, Signed::Unchanged, &p.nonce, b"v0");
-                        response
-                    }
-                })),
+                |key, p| signed_204(key, Signed::Unchanged, &p.nonce, b"v0"),
                 unverified,
             ),
             (
                 "signed pending",
-                reply(Box::new({
-                    let l = l.clone();
-                    move |p| {
-                        let mut response = answer(unchanged, b"", None);
-                        *response.headers_mut() = signed(&l, Signed::Pending, &p.nonce, b"");
-                        response
-                    }
-                })),
+                |key, p| signed_204(key, Signed::Pending, &p.nonce, b""),
                 |a| matches!(a, Answer::Pending),
             ),
             (
                 "a leave acknowledgement to a poll not leaving",
-                reply(Box::new({
-                    let l = l.clone();
-                    move |p| {
-                        let mut response = answer(unchanged, b"", None);
-                        *response.headers_mut() = signed(&l, Signed::Leave, &p.nonce, b"");
-                        response
-                    }
-                })),
+                |key, p| signed_204(key, Signed::Leave, &p.nonce, b""),
                 unverified,
             ),
             (
                 "signed gone",
-                reply(Box::new({
-                    let l = l.clone();
-                    move |p| answer(gone, &gone_body(own()), Some((&l, Signed::Gone, &p.nonce)))
-                })),
+                |key, p| answer(GONE, &gone_body("gw"), Some((key, Signed::Gone, &p.nonce))),
                 |a| matches!(a, Answer::Gone),
             ),
             (
                 "a gone replayed from another poll",
-                reply(Box::new({
-                    let l = l.clone();
-                    move |_| {
-                        answer(
-                            gone,
-                            &gone_body(own()),
-                            Some((&l, Signed::Gone, "an earlier poll")),
-                        )
-                    }
-                })),
+                |key, _| answer(GONE, &gone_body("gw"), Some((key, Signed::Gone, EARLIER))),
                 unverified,
             ),
             (
                 "another Gateway's gone",
-                reply(Box::new({
-                    let l = l.clone();
-                    move |p| {
-                        answer(
-                            gone,
-                            &gone_body(GatewayKey::new("ns", "other")),
-                            Some((&l, Signed::Gone, &p.nonce)),
-                        )
-                    }
-                })),
+                |key, p| {
+                    answer(
+                        GONE,
+                        &gone_body("other"),
+                        Some((key, Signed::Gone, &p.nonce)),
+                    )
+                },
                 unverified,
             ),
             (
                 "a gone signed as a snapshot",
-                reply(Box::new({
-                    let l = l.clone();
-                    move |p| {
-                        answer(
-                            gone,
-                            &gone_body(own()),
-                            Some((&l, Signed::Snapshot, &p.nonce)),
-                        )
-                    }
-                })),
+                |key, p| {
+                    answer(
+                        GONE,
+                        &gone_body("gw"),
+                        Some((key, Signed::Snapshot, &p.nonce)),
+                    )
+                },
                 unverified,
             ),
             (
                 "unsigned 404",
-                reply(Box::new(move |_| {
-                    answer(gone, b"gateway not served\n", None)
-                })),
+                |_, _| answer(GONE, b"gateway not served\n", None),
                 unverified,
             ),
         ];
-        let (names, rest): (Vec<_>, Vec<_>) =
-            cases.into_iter().map(|(n, f, e)| (n, (f, e))).unzip();
-        let (replies, expected): (Vec<_>, Vec<_>) = rest.into_iter().unzip();
-        let replies = std::sync::Arc::new(replies);
-        let (addr, seen) = stub::serve((*leaf).clone(), true, {
-            let replies = replies.clone();
-            move |n, seen| {
-                let response = replies[n - 1](&polled(&seen));
-                Box::pin(async move { Some(response) })
-            }
+        let ca = TestCa::new();
+        let leaf = ca.leaf(&["127.0.0.1"]);
+        let key = leaf.clone();
+        let (addr, seen) = stub::serve(leaf, true, move |n, seen| {
+            let response = cases[n - 1].1(&key, &polled(&seen));
+            Box::pin(async move { Some(response) })
         })
         .await;
         let dir = tempfile::tempdir().unwrap();
@@ -1097,7 +1037,7 @@ mod tests {
             have: "v1".into(),
             ..poll()
         };
-        for (name, expect) in names.into_iter().zip(expected) {
+        for (name, _, expect) in cases {
             let got = client.poll(&request).await;
             assert!(expect(&got), "{name}: {got:?}");
         }
@@ -1107,7 +1047,7 @@ mod tests {
             .iter()
             .map(|s| polled(s).nonce)
             .collect();
-        assert_eq!(nonces.len(), replies.len(), "a fresh nonce per poll");
+        assert_eq!(nonces.len(), cases.len(), "a fresh nonce per poll");
     }
 
     /// An answer bigger than the largest snapshot is refused unread: by
@@ -1171,10 +1111,9 @@ mod tests {
         let key = leaf.clone();
         let (addr, _) = stub::serve(leaf, true, move |n, seen| {
             let polled = polled(&seen);
-            let mut response = answer(StatusCode::NO_CONTENT, b"", None);
-            *response.headers_mut() = match n {
-                1 => signed(&key, Signed::Leave, &polled.nonce, b""),
-                _ => signed(
+            let response = match n {
+                1 => signed_204(&key, Signed::Leave, &polled.nonce, b""),
+                _ => signed_204(
                     &key,
                     Signed::Unchanged,
                     &polled.nonce,
