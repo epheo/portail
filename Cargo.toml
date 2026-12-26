@@ -103,6 +103,10 @@ name = "end_to_end_bench"
 harness = false
 
 [[bench]]
+name = "request_bench"
+harness = false
+
+[[bench]]
 name = "proxy_throughput"
 harness = false
 

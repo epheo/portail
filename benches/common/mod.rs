@@ -5,7 +5,8 @@
 
 use criterion::measurement::{Measurement, ValueFormatter};
 use criterion::Throughput;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+mod counter;
 
 /// Whether `BENCH_MEASURE` asks for instructions. Anything but the two
 /// known values panics: a typo must not gate on the wrong unit.
@@ -63,97 +64,13 @@ macro_rules! bench_main {
     };
 }
 
-/// `perf_event_attr` up to `PERF_ATTR_SIZE_VER0`, which every kernel since
-/// 2.6.31 accepts; the fields past it stay zero.
-#[repr(C)]
-#[derive(Default)]
-struct PerfEventAttr {
-    kind: u32,
-    size: u32,
-    config: u64,
-    sample_period: u64,
-    sample_type: u64,
-    read_format: u64,
-    flags: u64,
-    wakeup_events: u32,
-    bp_type: u32,
-    config1: u64,
-}
-
-const PERF_TYPE_HARDWARE: u32 = 0;
-const PERF_COUNT_HW_INSTRUCTIONS: u64 = 1;
-const PERF_FORMAT_TOTAL_TIME_ENABLED: u64 = 1;
-const PERF_FORMAT_TOTAL_TIME_RUNNING: u64 = 2;
-// perf_event_paranoid 2 admits a thread counting itself only with both.
-const EXCLUDE_KERNEL: u64 = 1 << 5;
-const EXCLUDE_HV: u64 = 1 << 6;
-const PERF_FLAG_FD_CLOEXEC: libc::c_ulong = 1 << 3;
-
 /// Instructions this thread retires in user space. Criterion runs every
 /// routine on the thread that opened the counter.
-pub struct Instructions {
-    fd: OwnedFd,
-}
+pub struct Instructions(counter::Counter);
 
 impl Instructions {
-    /// Panics where the PMU cannot be read (no counters in a VM,
-    /// perf_event_paranoid above 2): a gate must not fall back silently.
     pub fn open() -> Self {
-        let attr = PerfEventAttr {
-            kind: PERF_TYPE_HARDWARE,
-            size: std::mem::size_of::<PerfEventAttr>() as u32,
-            config: PERF_COUNT_HW_INSTRUCTIONS,
-            read_format: PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING,
-            flags: EXCLUDE_KERNEL | EXCLUDE_HV,
-            ..PerfEventAttr::default()
-        };
-        // SAFETY: attr outlives the call; pid 0 and cpu -1 count the calling
-        // thread on any CPU, group -1 opens a lone counter.
-        let fd = unsafe {
-            libc::syscall(
-                libc::SYS_perf_event_open,
-                &attr as *const PerfEventAttr,
-                0 as libc::pid_t,
-                -1 as libc::c_int,
-                -1 as libc::c_int,
-                PERF_FLAG_FD_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            panic!(
-                "perf_event_open(instructions) failed: {}; \
-                 BENCH_MEASURE=instructions needs a readable PMU",
-                std::io::Error::last_os_error()
-            );
-        }
-        // SAFETY: the kernel just returned this fd, owned by nothing else.
-        let fd = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
-        Self { fd }
-    }
-
-    fn read(&self) -> u64 {
-        let mut values = [0u64; 3];
-        // SAFETY: values is 24 writable bytes, the size read_format asks for.
-        let n = unsafe {
-            libc::read(
-                self.fd.as_raw_fd(),
-                values.as_mut_ptr().cast(),
-                std::mem::size_of_val(&values),
-            )
-        };
-        assert_eq!(
-            n,
-            24,
-            "perf counter read: {}",
-            std::io::Error::last_os_error()
-        );
-        let [count, enabled, running] = values;
-        // A multiplexed counter reports a scaled estimate, not a count.
-        assert_eq!(
-            enabled, running,
-            "instruction counter was multiplexed: another perf user shares the PMU"
-        );
-        count
+        Self(counter::Counter::open(0))
     }
 }
 
@@ -162,11 +79,11 @@ impl Measurement for Instructions {
     type Value = u64;
 
     fn start(&self) -> u64 {
-        self.read()
+        self.0.read()
     }
 
     fn end(&self, start: u64) -> u64 {
-        self.read() - start
+        self.0.read() - start
     }
 
     fn add(&self, a: &u64, b: &u64) -> u64 {
