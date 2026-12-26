@@ -2307,6 +2307,56 @@ fn a_bad_filter_fails_its_rule_alone() {
     assert!(result.config.http_routes.is_empty());
 }
 
+/// A port asking for h2c is served HTTP/1.1 by an HTTPRoute, and the status
+/// says so; by a GRPCRoute it gets what it asks for.
+#[test]
+fn an_h2c_port_of_an_http_route_is_served_and_noted() {
+    let mut services = empty_services();
+    let spec = serde_json::json!({"clusterIP": "10.0.0.7", "ports": [
+        {"name": "h2c", "port": 8080, "appProtocol": "kubernetes.io/h2c"},
+        {"name": "web", "port": 80},
+    ]});
+    services.put("api", "default", serde_json::from_value(spec).unwrap());
+    let mirror = serde_json::json!([{"type": "RequestMirror",
+        "requestMirror": {"backendRef": {"name": "api", "port": 8080}}}]);
+    let to = |port: u16| serde_json::json!([{"name": "api", "port": port}]);
+    let routes = vec![
+        route_with_rule("h2c", serde_json::json!({"backendRefs": to(8080)})),
+        route_with_rule(
+            "mirror",
+            serde_json::json!({"filters": mirror, "backendRefs": to(80)}),
+        ),
+        route_with_rule("plain", serde_json::json!({"backendRefs": to(80)})),
+    ];
+    let mut snapshot = test_snapshot(routes, vec![], vec![], vec![], &default_ns_labels(), vec![]);
+    let grpc = serde_json::json!({
+        "metadata": {"name": "grpc", "namespace": "default"},
+        "spec": {"parentRefs": [{"name": "test-gw"}], "rules": [{"backendRefs": to(8080)}]},
+    });
+    snapshot.grpc_routes = vec![Arc::new(serde_json::from_value(grpc).unwrap())];
+    let result =
+        reconcile_to_config(&test_gateway(), &snapshot, &HashMap::new(), &services).unwrap();
+
+    for (name, noted) in [
+        ("h2c", true),
+        ("mirror", true),
+        ("plain", false),
+        ("grpc", false),
+    ] {
+        let ra = status_of(&result, name);
+        assert!(ra.accepted && ra.refs_resolved, "{name}: {}", ra.message);
+        assert_eq!(ra.refs_reason, "ResolvedRefs");
+        let message = &ra.refs_message;
+        assert!(message.starts_with("All references resolved"), "{message}");
+        assert_eq!(
+            message.ends_with("only: api.default:8080"),
+            noted,
+            "{message}"
+        );
+    }
+    assert!(!result.config.http_routes[0].rules[0].backend_refs[0].invalid);
+}
+
 /// Gateway API v1.4.1 RouteReasonIncompatibleFilters: "incompatible filters
 /// present on a route rule (for example if the URLRewrite and
 /// RequestRedirect are both present on an HTTPRoute)".
