@@ -1875,8 +1875,8 @@ fn reconcile_http(routes: Vec<HttpRoute>) -> ReconcileResult {
 
 /// The CRD patterns header names but not values, and nothing on this path
 /// runs `PortailConfig::validate()`: a CRLF value used to reach the backend
-/// as an injected header. The route must stay out of the data plane and
-/// say why in status, while its siblings keep serving.
+/// as an injected header. Its rule must reach the data plane without
+/// it and say why in status, while the other routes keep serving.
 #[test]
 fn test_crlf_header_value_fails_its_rule_and_reports_it() {
     let crlf_set = HttpRouteRulesFilters {
@@ -4370,4 +4370,19 @@ fn a_listener_loses_to_an_earlier_object_before_its_siblings() {
             ("ls/ns/c/y", "HostnameConflict"),
         ]
     );
+}
+
+/// Errors quote the route's values: a status over the message's limit is
+/// refused whole, and the route would keep an old one.
+#[test]
+fn a_dropped_rules_message_fits_a_condition() {
+    let quoted = "\u{a0}".repeat(MAX_CONDITION_MESSAGE);
+    let failed = vec![(3, RouteError::unsupported(quoted))];
+    let message = dropped_rules(&failed);
+    assert!(
+        message.starts_with("Dropped Rule(s) 3,"),
+        "{}",
+        &message[..40]
+    );
+    assert_eq!(message.chars().count(), MAX_CONDITION_MESSAGE);
 }

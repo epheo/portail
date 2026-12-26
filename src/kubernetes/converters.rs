@@ -1279,7 +1279,7 @@ mod tests {
 
     /// A rule's retry reaches the config as the API means it: attempts one
     /// when not written, none at zero; anything outside the API's bounds
-    /// fails the route rather than retry otherwise than asked.
+    /// fails its rule rather than retry otherwise than asked.
     #[test]
     fn a_retry_converts_within_the_apis_bounds() {
         let convert = |retry: serde_json::Value| {

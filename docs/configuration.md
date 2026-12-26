@@ -347,12 +347,17 @@ Filters:
 
 A route that breaks one of these rules:
 
-- Kubernetes: every other route keeps serving.
-- A match that cannot be read rejects the whole route, `Accepted=False`: no request can be told to be that rule's.
-- Anything else, a filter, a `retry` or `sessionPersistence`, fails its rule alone: its requests get a 500, and never go by a broader rule.
-- The route stays `Accepted=True` while another of its rules is served. `PartiallyInvalid=True` names the failed rules and why. With none left it is `Accepted=False`, and still answers 500.
-- The reason is `UnsupportedValue` for a value portail cannot apply, `IncompatibleFilters` for filters that cannot share a rule.
 - Standalone: the config fails to load; a SIGHUP reload keeps the running routes.
+- Kubernetes: every other route keeps serving, and the route's status says why.
+
+On Kubernetes, what broke decides how much of the route is lost:
+
+- A match that cannot be read rejects the whole route, `Accepted=False`: no request can be told to be that rule's.
+- Anything else, a filter, a `retry` or `sessionPersistence`, fails its rule alone.
+- A failed rule's requests get a 500: they never go by a broader rule, or by a newer route with the same match.
+- The route stays `Accepted=True` while another of its rules is served, and `PartiallyInvalid=True` names the failed ones.
+- With no rule left it is `Accepted=False`, and still answers 500.
+- The reason is `UnsupportedValue` for a value portail cannot apply, `IncompatibleFilters` for filters that cannot share a rule.
 
 A backend or mirror name DNS says has no address:
 

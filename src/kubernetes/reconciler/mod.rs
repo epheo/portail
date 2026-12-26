@@ -916,16 +916,22 @@ fn check_gateway(
     None
 }
 
+/// A condition's longest message, in characters. The apiserver refuses the
+/// whole status over it.
+const MAX_CONDITION_MESSAGE: usize = 32_768;
+
 /// The PartiallyInvalid message: Gateway API has it start with "Dropped Rule"
 /// and name the rules.
 fn dropped_rules(failed: &FailedRules) -> String {
     let rules: Vec<String> = failed.iter().map(|(i, _)| i.to_string()).collect();
     let errors: Vec<String> = failed.iter().map(|(_, e)| e.to_string()).collect();
-    format!(
+    let message = format!(
         "Dropped Rule(s) {}, whose requests are answered with an error: {}",
         rules.join(", "),
         errors.join("; ")
-    )
+    );
+    // The errors quote the route's values.
+    message.chars().take(MAX_CONDITION_MESSAGE).collect()
 }
 
 fn collect_routes<R: GatewayRoute>(

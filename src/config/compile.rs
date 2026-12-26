@@ -1,7 +1,7 @@
-//! One HTTP route, checked and compiled. Standalone `validate()`, the
-//! Kubernetes route acceptance and the route-table build all call
-//! [`compile_http_route`]: every path judges a route by the same rules, and a
-//! table build compiles each regex once, however many hostnames and
+//! One HTTP route, checked and compiled. Standalone `validate()` and the
+//! route-table build call [`compile_http_route`], the Kubernetes route
+//! acceptance [`judge_http_route`]: every path judges a route by the same
+//! rules, and a table build compiles each regex once, however many hostnames and
 //! listeners the route attaches to.
 
 use std::fmt;
