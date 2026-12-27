@@ -163,8 +163,8 @@ fn unbounded_if_zero(timeout: Duration) -> Duration {
 /// - `backend_request_timeout` - single shared budget per attempt, from pool
 ///   acquire to the last byte of the response. Up to its first byte we are in
 ///   the SAFE zone (no client bytes written), so a `504` is well-formed; past
-///   it the client is reset. Not set, 30 s from the request's last byte
-///   to the answer's first, no bound on the body; `0s`, none at all.
+///   it the client is reset. Not set, 30 s to the first byte, anew at
+///   the end of an upload, and no bound on the body; `0s`, none at all.
 /// - `request_timeout` — total request lifetime, every attempt included,
 ///   applied as an absolute `Instant` deadline. Clamps the SAFE-zone phases
 ///   too, then bounds the body stream. On body-phase expiry we are in the
@@ -1568,7 +1568,7 @@ mod tests {
         for (budget, request, upload, wait, rest, want) in [
             (Some(s(5)), None, s(0), s(1), s(1), whole),
             (Some(s(5)), None, s(0), s(1), s(9), cut),
-            (Some(s(5)), None, s(0), s(3), s(4), cut),
+            (Some(s(5)), None, s(2), s(3), s(3), cut),
             (Some(s(5)), None, s(0), s(9), s(0), late),
             (Some(s(5)), None, s(4), s(6), s(0), late),
             (Some(s(5)), Some(s(2)), s(0), s(1), s(3), cut),
