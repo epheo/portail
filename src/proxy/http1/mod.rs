@@ -164,7 +164,7 @@ pub(crate) struct ConnectionState {
     linger: Linger,
     /// The upload was cut short by its backend, and its request's deadline:
     /// see [`Linger::Upload`]. Never reset: the connection closes.
-    upload_cut: Option<Option<std::time::Instant>>,
+    upload_cut: Option<Option<tokio::time::Instant>>,
     /// This request's client sends nothing more (see [`client_done`]), so a
     /// closing reply has nothing to linger for. Reset as each request
     /// starts: nothing is known yet of its client.
@@ -258,7 +258,7 @@ enum Linger {
     Buffer,
     /// The rest of an upload its backend refused, until its request's
     /// deadline: many clients look for an answer only once all is sent.
-    Upload(Option<std::time::Instant>),
+    Upload(Option<tokio::time::Instant>),
 }
 
 /// Whether a connection may take another request after this one.
@@ -726,9 +726,7 @@ async fn close_connection(client: &mut Connection, buf: &mut Vec<u8>, state: &Co
     match state.linger {
         Linger::No => {}
         Linger::Buffer => read_off(client, buf, CLIENT_BUF, Some(deadline)).await,
-        Linger::Upload(until) => {
-            read_off(client, buf, usize::MAX, until.map(Into::into)).await;
-        }
+        Linger::Upload(until) => read_off(client, buf, usize::MAX, until).await,
     }
 }
 

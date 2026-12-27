@@ -88,15 +88,14 @@ fn expired(
 /// `budget` after `start`, or `deadline` when sooner. `None`, no bound, when
 /// past the clock's range, as tokio's `timeout` takes such a budget.
 pub(super) fn deadline_after(
-    start: std::time::Instant,
+    start: tokio::time::Instant,
     budget: Duration,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<tokio::time::Instant>,
 ) -> Option<tokio::time::Instant> {
-    let end = match (start.checked_add(budget), deadline) {
-        (Some(end), Some(deadline)) => end.min(deadline),
-        (end, deadline) => end.or(deadline)?,
-    };
-    Some(tokio::time::Instant::from_std(end))
+    match (start.checked_add(budget), deadline) {
+        (Some(end), Some(deadline)) => Some(end.min(deadline)),
+        (end, deadline) => end.or(deadline),
+    }
 }
 
 /// `fut`'s output, or `None` once `deadline` passes first; no deadline, no
