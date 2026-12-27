@@ -9,6 +9,14 @@
 - An older controller ignores GRPCRoute and ListenerSet: their traffic stops, and their statuses stay as last written.
 - 0.4.0 and older set a Gateway with no `replicas` back to one pod, whatever an autoscaler made it: write `replicas` first.
 
+## From 0.5.0
+
+- A listener with no address, the admin endpoint and the controller's sync port take IPv6 connections too. They took IPv4 only: on a host with a public IPv6 address, check that its firewall covers IPv6.
+- To stay on IPv4, write `address: 0.0.0.0` on a config file's listener, and `--admin-address 0.0.0.0`. A Gateway without a Service stays on it where its pod holds an IPv4 address named in `spec.addresses`: a pod that holds none binds every interface.
+- A load balancer that sends PROXY headers may now connect over IPv6: add its IPv6 range to the trusted sources.
+- A config file with a listener without `address` and one on an IPv6 address, same port, no longer starts, as for an IPv4 address. `--validate-only` does not catch it. Give each its address.
+- A port that another process holds on an IPv6 address can no longer be bound on every interface.
+
 ## From 0.4.0
 
 - An HTTPS listener whose Gateway sets a client certificate `validation` in `spec.tls.frontend` was served to any client. It is now `Accepted=False`, reason `UnsupportedValue`, and closed, in mode `AllowInsecureFallback` too.

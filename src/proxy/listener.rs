@@ -370,7 +370,9 @@ async fn ends_of(
     routes: &ArcSwap<RouteTable>,
     timeout: Duration,
 ) -> Option<(SocketAddr, SocketAddr)> {
-    let mut client = peer;
+    // An IPv4 client of a socket for both families comes IPv4-mapped.
+    let canonical = |a: SocketAddr| SocketAddr::new(a.ip().to_canonical(), a.port());
+    let mut client = canonical(peer);
     if routes.load().proxy_sources.trusts(peer.ip()) {
         match tokio::time::timeout(timeout, proxy_protocol::read_header(stream)).await {
             Ok(Ok(Header::Proxy(named))) => client = named,
@@ -382,7 +384,7 @@ async fn ends_of(
             }
         }
     }
-    Some((client, stream.local_addr().ok()?))
+    Some((client, canonical(stream.local_addr().ok()?)))
 }
 
 /// One accepted connection on a TLS port: its SNI selects a listener by
@@ -627,14 +629,10 @@ mod tests {
     async fn accepted_sockets_get_the_client_options() {
         let time = Duration::from_secs(61);
         let want = Some((time, TCP_KEEPALIVE_INTERVAL, TCP_KEEPALIVE_RETRIES));
-        let data_plane = crate::proxy::data_plane::create_tcp_listener(
-            0,
-            Some("127.0.0.1"),
-            None,
-            &tcp_keepalive(time),
-        )
-        .unwrap();
-        let data_plane = TcpListener::from_std(data_plane).unwrap();
+        let loopback = Some(std::net::Ipv4Addr::LOCALHOST.into());
+        let keepalive = tcp_keepalive(time);
+        let data_plane =
+            crate::proxy::data_plane::listen(loopback, 0, None, Some(&keepalive)).unwrap();
         assert!(carries_client_options((&data_plane).into(), time));
         let plain = TcpListener::bind("127.0.0.1:0").await.unwrap();
         assert!(!carries_client_options((&plain).into(), time));
@@ -678,13 +676,13 @@ mod tests {
         }
     }
 
-    /// An accept loop on loopback over `rt`, trusting `sources` for PROXY
-    /// v2 headers, with a short header budget.
+    /// An accept loop on every interface over `rt`, trusting `sources` for
+    /// PROXY v2 headers, with a short header budget; its IPv4 loopback end.
     async fn listening(mut rt: RouteTable, sources: &[&str]) -> SocketAddr {
         rt.proxy_sources =
             TrustedSources::new(sources.iter().map(|s| Cidr::parse(s).unwrap()).collect());
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let listener = crate::proxy::data_plane::listen(None, 0, None, None).unwrap();
+        let addr = SocketAddr::from(([127, 0, 0, 1], listener.local_addr().unwrap().port()));
         let ctx = ListenerCtx {
             server_port: addr.port(),
             routes: Arc::new(ArcSwap::from_pointee(rt)),
@@ -734,31 +732,29 @@ mod tests {
         String::from_utf8_lossy(&out).into_owned()
     }
 
-    /// The forwarded request a trusted source's `header` brings about.
-    async fn forwarded_with(header: Vec<u8>) -> String {
-        let (backend_addr, mut rx) = backend(REFUSED).await;
-        let addr = listening(routes(backend_addr), &["127.0.0.0/8"]).await;
-        let out = answer(addr, &[header, CLOSING_GET.to_vec()].concat()).await;
-        assert!(out.starts_with("HTTP/1.1 200 OK\r\n"), "{out}");
-        delivered(&mut rx).await
-    }
-
+    /// The client of a trusted source is the one it names, or, after a
+    /// LOCAL header, itself: an IPv4 one as such, not IPv4-mapped.
     #[tokio::test]
     async fn a_trusted_source_names_the_client_it_forwards() {
-        let seen = forwarded_with(proxy_v2(Some("203.0.113.7:50000".parse().unwrap()))).await;
-        assert!(
-            seen.contains("\r\nX-Forwarded-For: 203.0.113.7\r\n"),
-            "{seen}"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_trusted_sources_local_header_keeps_its_own_address() {
-        let seen = forwarded_with(proxy_v2(None)).await;
-        assert!(
-            seen.contains("\r\nX-Forwarded-For: 127.0.0.1\r\n"),
-            "{seen}"
-        );
+        let named = Some("203.0.113.7:50000".parse().unwrap());
+        for (source, header, client) in [
+            ("127.0.0.1", named, "203.0.113.7"),
+            ("127.0.0.1", None, "127.0.0.1"),
+            ("::1", None, "::1"),
+        ] {
+            // A host may have no IPv6 loopback.
+            if std::net::TcpListener::bind((source, 0)).is_err() {
+                continue;
+            }
+            let (backend_addr, mut rx) = backend(REFUSED).await;
+            let mut addr = listening(routes(backend_addr), &["127.0.0.0/8", "::1/128"]).await;
+            addr.set_ip(source.parse().unwrap());
+            let out = answer(addr, &[&proxy_v2(header), CLOSING_GET].concat()).await;
+            assert!(out.starts_with("HTTP/1.1 200 OK\r\n"), "{out}");
+            let seen = delivered(&mut rx).await;
+            let line = format!("\r\nX-Forwarded-For: {client}\r\n");
+            assert!(seen.contains(&line), "{seen}");
+        }
     }
 
     /// No fallback to the transport address: the source vouches for
